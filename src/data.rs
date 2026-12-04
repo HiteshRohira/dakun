@@ -1,7 +1,6 @@
 //! Domain 4: Structured Data, SQLite, UTF-8 Encoding Repair & Fast Math/Stats.
 
-use crate::cli::{Args, print_json, read_input_bytes, read_input_string, run_cmd_capture};
-use crate::crypto::{base64_decode, base64_encode, from_hex, to_hex};
+use crate::cli::{Args, print_json, read_input_string, run_cmd_capture};
 use crate::envmgr::resolve_tool;
 use crate::json::{self, Value};
 use std::fmt::Write as _;
@@ -14,17 +13,15 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
         "sqlite" => cmd_sqlite(args),
         "utf8" => cmd_utf8(args),
         "calc" => cmd_calc(args),
-        "encode" => cmd_encode(args),
         "help" | "--help" | "-h" => {
             println!(
                 "dakun data <subcommand>
-  json [expr] [file]       Query, format, minify, sort-keys, validate JSON/JSONL
-  diff <a.json> <b.json>   Structural JSON diff
+  json [expr] [file]        Query, format, minify, sort-keys, validate JSON/JSONL
+  diff <a.json> <b.json>    Structural JSON diff
   convert <file> --to <fmt> Convert between json, yaml, toml, csv, tsv, plist
-  sqlite <db> [sql]        Inspect SQLite tables/header or run read-only query to JSON
-  utf8 <file> [--fix]      Detect/fix BOM, UTF-16LE/BE, cp1252, and CRLF/LF line endings
-  calc <expr>              Math evaluator, stats (--stats), unit & base conversions
-  encode <b64|hex|url>     Encode/decode base64, hex, or URL strings"
+  sqlite <db> [sql]         Inspect SQLite tables/header or run read-only query to JSON
+  utf8 <file> [--fix]       Detect/fix BOM, UTF-16LE/BE, cp1252, and CRLF/LF line endings
+  calc <expr>               Math evaluator, stats (--stats), unit & base conversions"
             );
             Ok(())
         }
@@ -1228,64 +1225,4 @@ impl<'a> MathParser<'a> {
         }
         Ok(val)
     }
-}
-
-fn cmd_encode(args: &Args) -> Result<(), String> {
-    let mode = args.req_pos(0, "b64|hex|url")?;
-    let decode = args.has("decode") || args.pos(1) == Some("decode");
-    let data = if let Some(text) = args.opt("text") {
-        text.as_bytes().to_vec()
-    } else if let Some(p) = args.pos(if args.pos(1) == Some("decode") || args.pos(1) == Some("encode") { 2 } else { 1 }) {
-        if std::path::Path::new(p).exists() {
-            std::fs::read(p).map_err(|e| format!("failed reading '{p}': {e}"))?
-        } else {
-            p.as_bytes().to_vec()
-        }
-    } else {
-        read_input_bytes(None)?
-    };
-
-    match (mode, decode) {
-        ("b64" | "base64", false) => println!("{}", base64_encode(&data)),
-        ("b64" | "base64", true) => {
-            let dec = base64_decode(&String::from_utf8_lossy(&data))?;
-            print!("{}", String::from_utf8_lossy(&dec));
-        }
-        ("hex", false) => println!("{}", to_hex(&data)),
-        ("hex", true) => {
-            let dec = from_hex(&String::from_utf8_lossy(&data))?;
-            print!("{}", String::from_utf8_lossy(&dec));
-        }
-        ("url", false) => {
-            let mut out = String::new();
-            for &b in &data {
-                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-                    out.push(b as char);
-                } else {
-                    let _ = write!(out, "%{b:02X}");
-                }
-            }
-            println!("{out}");
-        }
-        ("url", true) => {
-            let s = String::from_utf8_lossy(&data);
-            let bytes = s.as_bytes();
-            let mut out = Vec::new();
-            let mut i = 0;
-            while i < bytes.len() {
-                if bytes[i] == b'%' && i + 2 < bytes.len() {
-                    if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                        out.push(v);
-                        i += 3;
-                        continue;
-                    }
-                }
-                out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
-                i += 1;
-            }
-            print!("{}", String::from_utf8_lossy(&out));
-        }
-        _ => return Err(format!("unknown encode mode '{mode}' (use b64, hex, url)")),
-    }
-    Ok(())
 }

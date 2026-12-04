@@ -4,15 +4,14 @@ mod binutil;
 mod cli;
 mod crypto;
 mod data;
-mod device;
 mod envmgr;
 mod img;
 mod json;
 mod media;
 mod net;
+mod ops;
 mod screen;
 mod sys;
-mod vcs;
 
 use cli::{Args, print_json};
 use json::Value;
@@ -30,14 +29,11 @@ fn main() {
 
     let domain = raw[0].as_str();
     let result = match domain {
-        "list" | "schema" => {
-            let args = Args::parse(&raw[1..]);
-            cmd_schema(&args)
-        }
-        "doctor" => {
-            let args = Args::parse(&raw[1..]);
-            envmgr::cmd_doctor(&args)
-        }
+        "list" | "schema" => cmd_schema(&Args::parse(&raw[1..])),
+        "doctor" => envmgr::cmd_doctor(&Args::parse(&raw[1..])),
+        "bench" => ops::cmd_bench(&raw[1..]),
+        "run" => ops::cmd_run(&raw[1..]),
+        "log" => ops::cmd_log(&Args::parse(&raw[1..])),
         "img" => dispatch_domain(&raw[1..], img::dispatch),
         "media" => dispatch_domain(&raw[1..], media::dispatch),
         "screen" => dispatch_domain(&raw[1..], screen::dispatch),
@@ -46,8 +42,6 @@ fn main() {
         "net" => dispatch_domain(&raw[1..], net::dispatch),
         "bin" => dispatch_domain(&raw[1..], binutil::dispatch),
         "env" => dispatch_domain(&raw[1..], envmgr::dispatch),
-        "device" => dispatch_domain(&raw[1..], device::dispatch),
-        "git" => dispatch_domain(&raw[1..], vcs::dispatch),
         other => Err(format!(
             "unknown domain '{other}' (run 'dakun list' or 'dakun --help')"
         )),
@@ -77,17 +71,20 @@ fn print_help() {
     println!(
         "dakun {} - ultra-fast agent utility CLI (JSON-first, cross-platform)
 
+TOP-LEVEL POWER TOOLS:
+  bench    Benchmark any command (warmup + N runs -> min/p50/p95/p99/mean/stddev ms)
+  run      Managed server start-wait-test-teardown or hard-timeout command runner
+  log      Extract & deduplicate errors/panics from noisy build/test/server logs
+
 DOMAINS:
-  img      Visual QA: info, resize, convert, crop, diff, blank, grid, annotate, pixel
-  media    Media QA: probe, frames, fixture, analyze, trim, transcode, gif
-  screen   Desktop: displays, windows, focus, move, capture, record, clip
-  data     Data & UTF-8: json, diff, convert, sqlite, utf8, calc, encode
-  sys      System: ports, free-port, ps, kill, info, settings, doctor
-  net      Network: fetch, probe, extract, serve, echo, ftp, wait, cdp
+  img      Visual QA: info, resize, crop, diff, blank, grid, annotate, raster
+  media    Media QA: probe, frames, fixture, analyze, trim, transcode
+  screen   Desktop: displays, windows, focus, move, capture, record
+  data     Data & UTF-8: json, diff, convert, sqlite, utf8, calc
+  sys      System: ports, free-port, ps, kill, du, info, settings, doctor
+  net      Network: fetch, probe, extract, serve, wait, cdp
   bin      Archives & Forensics: list, unpack, pack, info, strings, hash, sign
-  env      Tool Cache: list, which, ensure, path, doctor
-  device   Mobile & VMs: list, apk, adb-screen, adb-logs, vm
-  git      VCS Helpers: summary, release-download
+  env      Tool Cache & Config: list, which, ensure, dotenv, path, doctor
 
 DISCOVERY:
   dakun list [domain]    Compact machine-readable JSON catalog for agents
@@ -99,16 +96,17 @@ DISCOVERY:
 fn cmd_schema(args: &Args) -> Result<(), String> {
     let filter = args.pos(0);
     let domains = vec![
-        ("img", "Visual QA & Image Toolkit", vec!["info", "resize", "convert", "crop", "diff", "blank", "grid", "annotate", "pixel"]),
-        ("media", "Media Probing, Frames & Test Fixtures", vec!["probe", "frames", "fixture", "analyze", "trim", "transcode", "gif"]),
-        ("screen", "Screen Capture, Recording, Windows & Clipboard", vec!["displays", "windows", "focus", "move", "capture", "record", "clip"]),
-        ("data", "JSON/YAML/TOML/CSV/Plist, SQLite, UTF-8 & Math", vec!["json", "diff", "convert", "sqlite", "utf8", "calc", "encode"]),
-        ("sys", "Processes, Ports, Hardware & OS Diagnostics", vec!["ports", "free-port", "ps", "kill", "info", "settings", "doctor"]),
-        ("net", "HTTP Probing, HTML Extract, Local HTTP/FTP/Echo Servers & CDP", vec!["fetch", "probe", "extract", "serve", "echo", "ftp", "wait", "cdp"]),
-        ("bin", "Universal Archives (ZIP/TAR/ASAR/APK/7z/Inno) & Binary Forensics", vec!["list", "unpack", "pack", "info", "strings", "hash", "sign"]),
-        ("env", "Portable Tool Cache (~/.dakun/tools) & Doctor", vec!["list", "which", "ensure", "path", "doctor"]),
-        ("device", "Android ADB, iOS Simulators, VMs & APK Audit", vec!["list", "apk", "adb-screen", "adb-logs", "vm"]),
-        ("git", "Git Repo Snapshot & Verified Release Download", vec!["summary", "release-download"]),
+        ("bench", "Built-in Command Benchmarker (min/p50/p95/p99/mean/stddev)", vec!["bench"]),
+        ("run", "Managed Start-Wait-Test-Teardown & Hard Timeout Runner", vec!["run"]),
+        ("log", "Smart Log Error Extractor & Deduplicator", vec!["log"]),
+        ("img", "Visual QA & Image Toolkit (+ SVG/Icon Rasterizer)", vec!["info", "resize", "crop", "diff", "blank", "grid", "annotate", "raster"]),
+        ("media", "Media Probing, Frames & Test Fixtures", vec!["probe", "frames", "fixture", "analyze", "trim", "transcode"]),
+        ("screen", "Desktop Displays, Windows, Capture & Recording", vec!["displays", "windows", "focus", "move", "capture", "record"]),
+        ("data", "JSON/YAML/TOML/CSV/Plist, SQLite, UTF-8 & Math", vec!["json", "diff", "convert", "sqlite", "utf8", "calc"]),
+        ("sys", "Processes, Ports, Disk Usage, Hardware & OS Diagnostics", vec!["ports", "free-port", "ps", "kill", "du", "info", "settings", "doctor"]),
+        ("net", "HTTP Probing, HTML Extract, Range Server, Port Wait & CDP", vec!["fetch", "probe", "extract", "serve", "wait", "cdp"]),
+        ("bin", "Archives (ZIP/TAR/ASAR/APK/7z) & Binary Forensics", vec!["list", "unpack", "pack", "info", "strings", "hash", "sign"]),
+        ("env", "Portable Tool Cache (~/.dakun/tools), Dotenv Audit & Doctor", vec!["list", "which", "ensure", "dotenv", "path", "doctor"]),
     ];
 
     let entries: Vec<Value> = domains

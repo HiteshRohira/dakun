@@ -2,33 +2,33 @@
 
 An ultra-small, ultra-fast cross-platform utility CLI built in Rust specifically for AI agents.
 
-Built directly from empirical audits of real macOS and Windows agent transcripts, `dakun` replaces recurring ad-hoc Python, PowerShell, AppleScript, and Win32 scripts with one native, JSON-first binary plus a self-managed portable tool cache (`~/.dakun/tools`).
+Every command in `dakun` is backed by empirical recurrence across real macOS and Windows agent transcripts, replacing recurring multi-line Python, PowerShell, AppleScript, and Win32 scripts with one native, JSON-first binary plus a self-managed portable tool cache (`~/.dakun/tools`).
+
+## Top-Level Power Tools
+
+| Command | Purpose |
+| :--- | :--- |
+| `dakun bench` | Built-in command benchmarker (`--runs`, `--warmup` -> `min`, `p50`, `p95`, `p99`, `mean`, `stddev` ms) |
+| `dakun run` | Managed start-wait-test-teardown server runner (`--kill-port`, `--wait`, `--then`) and hard-timeout command runner |
+| `dakun log` | Smart log error/panic/exception extractor and deduplicator with counts, line numbers, and context |
 
 ## Domains
 
 | Domain | Commands | Purpose |
 | :--- | :--- | :--- |
-| `img` | `info`, `resize`, `convert`, `crop`, `diff`, `blank`, `grid`, `annotate`, `pixel` | Visual QA for vision models: downscaling, pixel diffs, diff heatmaps, blank-screen checks, contact sheets, and bounding-box/crosshair annotations |
-| `media` | `probe`, `frames`, `fixture`, `analyze`, `trim`, `transcode`, `gif` | Stream probing, timestamped frame contact sheets, synthetic test videos/audio, loudness/silence/black-frame/SSIM checks |
-| `screen` | `displays`, `windows`, `focus`, `move`, `capture`, `record`, `clip` | Native CoreGraphics (macOS) & Win32 (Windows) window/display inspection, screenshots, bounded recording, clipboard |
-| `data` | `json`, `diff`, `convert`, `sqlite`, `utf8`, `calc`, `encode` | Cross-platform JSON query/diff, YAML/TOML/CSV/TSV/Plist conversion, SQLite inspection, UTF-16LE/BOM/cp1252 repair, math/stats |
-| `sys` | `ports`, `free-port`, `ps`, `kill`, `info`, `settings`, `doctor` | Listening port lookup, safe process termination by PID/port/name, hardware inventory, OS defaults/Registry |
-| `net` | `fetch`, `probe`, `extract`, `serve`, `echo`, `ftp`, `wait`, `cdp` | HTTP/HTTPS timing probes, structured HTML/OG/JSON-LD extraction, local HTTP (with byte Range) / FTP / Echo fixture servers, port readiness wait, Chrome/WebView2 CDP probe |
-| `bin` | `list`, `unpack`, `pack`, `info`, `strings`, `hash`, `sign` | Universal ZIP/TAR.GZ/ASAR/APK/7z/Inno unpacking, Mach-O/PE/ELF/APK inspection with section entropy, ASCII + UTF-16LE strings, hashing, code signatures |
-| `env` | `list`, `which`, `ensure`, `path`, `doctor` | Portable on-demand tool cache (`~/.dakun/tools`) for `rg`, `ffmpeg`, `adb`, `jadx`, `innoextract`, `7z`, `gh`, `sqlite3` |
-| `device` | `list`, `apk`, `adb-screen`, `adb-logs`, `vm` | Unified Android ADB, iOS Simulator, VirtualBox/Tart VM, Docker inventory, and pure-Rust APK inspection |
-| `git` | `summary`, `release-download` | Single-JSON repo/worktree/branch snapshot and GitHub release asset download with automatic SHA-256 verification |
+| `img` | `info`, `resize`, `crop`, `diff`, `blank`, `grid`, `annotate`, `raster` | Visual QA: downscaling, format conversion (PNG/JPEG/WebP), pixel diffs, heatmaps, blank checks, contact grids, annotations, SVG/icon rasterization |
+| `media` | `probe`, `frames`, `fixture`, `analyze`, `trim`, `transcode` | Stream probing, timestamped frame contact sheets, synthetic test media, loudness/silence/black-frame/SSIM checks, H.264/WebM/GIF transcode |
+| `screen` | `displays`, `windows`, `focus`, `move`, `capture`, `record` | Native CoreGraphics (macOS) & Win32 (Windows) display/window queries, focus/move, screenshots, bounded recording |
+| `data` | `json`, `diff`, `convert`, `sqlite`, `utf8`, `calc` | Cross-platform JSON query/diff, YAML/TOML/CSV/TSV/Plist conversion, SQLite JSON queries, UTF-16LE/BOM/cp1252 repair, math/stats |
+| `sys` | `ports`, `free-port`, `ps`, `kill`, `du`, `info`, `settings`, `doctor` | Listening port lookup, safe process termination, fast parallel disk usage, hardware info, OS settings, PATH doctor |
+| `net` | `fetch`, `probe`, `extract`, `serve`, `wait`, `cdp` | Native-TLS HTTP timing probes, HTML/OG/JSON-LD extraction, byte-range static HTTP server, readiness waiter, Chrome/WebView2 CDP probe |
+| `bin` | `list`, `unpack`, `pack`, `info`, `strings`, `hash`, `sign` | Pure-Rust ZIP/TAR.GZ/ASAR/APK handling, Mach-O/PE/ELF/APK inspection with entropy, ASCII + UTF-16LE strings, digests, code signatures |
+| `env` | `list`, `which`, `ensure`, `dotenv`, `path`, `doctor` | Portable on-demand tool cache (`~/.dakun/tools`), secret-safe `.env` auditing, PATH diagnostics |
 
 ## Agent Self-Discovery
 
 ```bash
-dakun list           # Compact JSON catalog of all domains and commands
+dakun list           # Compact JSON catalog of all commands
 dakun list img       # Filter to one domain
-dakun <domain> help  # Detailed flags and usage for one domain
-```
-
-## Build (Smallest & Fastest Release)
-
-```bash
-cargo build --release
+dakun <domain> help  # Detailed flags and usage
 ```

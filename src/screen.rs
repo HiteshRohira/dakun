@@ -4,8 +4,6 @@
 use crate::cli::{Args, print_json, run_cmd_capture};
 use crate::envmgr::resolve_tool;
 use crate::json::Value;
-use std::io::Write;
-use std::process::{Command, Stdio};
 
 pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
     match sub {
@@ -15,7 +13,6 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
         "move" => cmd_move(args),
         "capture" => cmd_capture(args),
         "record" => cmd_record(args),
-        "clip" => cmd_clip(args),
         "help" | "--help" | "-h" => {
             println!(
                 "dakun screen <subcommand>
@@ -24,8 +21,7 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
   focus <app_or_title>         Bring application or window to front
   move <app> --box x,y,w,h     Move and resize an application's front window
   capture -o <out.png>         Capture display (--display N), window (--window ID), or region (--box x,y,w,h)
-  record -o <out.mp4> --duration 5  Bounded screen recording via FFmpeg
-  clip <get|set> [text]        Cross-platform UTF-8 clipboard read/write"
+  record -o <out.mp4> --duration 5  Bounded screen recording via FFmpeg"
             );
             Ok(())
         }
@@ -524,49 +520,4 @@ fn cmd_record(args: &Args) -> Result<(), String> {
         !args.has("minify"),
     );
     Ok(())
-}
-
-fn cmd_clip(args: &Args) -> Result<(), String> {
-    let op = args.req_pos(0, "get|set")?;
-    match op {
-        "get" => {
-            #[cfg(target_os = "macos")]
-            let (_, stdout, _) = run_cmd_capture("pbpaste", &[])?;
-            #[cfg(target_os = "windows")]
-            let (_, stdout, _) = run_cmd_capture(
-                "powershell.exe",
-                &["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "Get-Clipboard -Raw"],
-            )?;
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            let stdout = String::new();
-            if args.has("json") {
-                print_json(&Value::obj(vec![("text", Value::str_val(stdout))]), !args.has("minify"));
-            } else {
-                print!("{stdout}");
-            }
-            Ok(())
-        }
-        "set" => {
-            let text = args.req_pos(1, "text")?;
-            #[cfg(target_os = "macos")]
-            let prog: (&str, &[&str]) = ("pbcopy", &[]);
-            #[cfg(target_os = "windows")]
-            let prog: (&str, &[&str]) = ("clip.exe", &[]);
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            return Err("clipboard set is supported on macOS and Windows".to_string());
-
-            let mut child = Command::new(prog.0)
-                .args(prog.1)
-                .stdin(Stdio::piped())
-                .spawn()
-                .map_err(|e| format!("clipboard spawn failed: {e}"))?;
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            let _ = child.wait();
-            print_json(&Value::obj(vec![("ok", Value::Bool(true)), ("bytes", Value::uint(text.len() as u64))]), !args.has("minify"));
-            Ok(())
-        }
-        other => Err(format!("unknown clip op '{other}' (use get or set)")),
-    }
 }

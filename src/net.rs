@@ -18,8 +18,6 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
         "probe" => cmd_probe(args),
         "extract" => cmd_extract(args),
         "serve" => cmd_serve(args),
-        "echo" => cmd_echo(args),
-        "ftp" => cmd_ftp(args),
         "wait" => cmd_wait(args),
         "cdp" => cmd_cdp(args),
         "help" | "--help" | "-h" => {
@@ -27,10 +25,8 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
                 "dakun net <subcommand>
   fetch <url> [-o file]        HTTP/HTTPS fetch with redirects, custom method/headers (no PS curl alias!)
   probe <url>                  Measure exact DNS, TCP connect, TLS, TTFB, total ms, headers, and byte-range support
-  extract <url>                Extract page title, OpenGraph meta, JSON-LD, __NEXT_DATA__, links, and readable text
+  extract <url>                Extract page title, OpenGraph meta, JSON-LD, links, and readable text
   serve <dir> [--port 0]       Disposable static HTTP/1.1 server WITH Range (206 Partial Content) support
-  echo [--port 0]              Disposable HTTP webhook/request logger printing each request as JSONL
-  ftp <dir> [--port 2121]      Disposable local RFC 959 FTP fixture server (replaces pyftpdlib!)
   wait <host:port|url>         Wait until a TCP port or HTTP endpoint is ready (--timeout 30)
   cdp <list|eval> [--port 9222] Probe local Chrome/Edge/WebView2 DevTools targets or evaluate JS over WebSocket"
             );
@@ -613,187 +609,26 @@ fn guess_mime(p: &Path) -> &'static str {
     }
 }
 
-// --- Disposable HTTP Echo / Webhook Logger ---
-
-fn cmd_echo(args: &Args) -> Result<(), String> {
-    let port = args.opt_u32("port", 0)? as u16;
-    let listener = TcpListener::bind(("127.0.0.1", port))
-        .map_err(|e| format!("failed binding echo server: {e}"))?;
-    let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
-    print_json(
-        &Value::obj(vec![
-            ("ready", Value::Bool(true)),
-            ("kind", Value::str_val("http-echo")),
-            ("url", Value::str_val(format!("http://127.0.0.1:{actual_port}/"))),
-            ("port", Value::uint(actual_port as u64)),
-        ]),
-        false,
-    );
-    for mut stream in listener.incoming().flatten() {
-        let mut buf = [0u8; 16384];
-        let n = stream.read(&mut buf).unwrap_or(0);
-        let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
-        let first = raw.lines().next().unwrap_or("").to_string();
-        let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-        let log = Value::obj(vec![
-            ("request_line", Value::str_val(first)),
-            ("bytes", Value::uint(n as u64)),
-            ("body", Value::str_val(body)),
-        ]);
-        print_json(&log, false);
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            log.to_compact_string().len(),
-            log.to_compact_string()
-        );
-        let _ = stream.write_all(resp.as_bytes());
-    }
-    Ok(())
-}
-
-// --- Disposable Local RFC 959 FTP Fixture Server (replaces pyftpdlib!) ---
-
-fn cmd_ftp(args: &Args) -> Result<(), String> {
-    let dir = PathBuf::from(args.pos(0).unwrap_or("."));
-    let port = args.opt_u32("port", 2121)? as u16;
-    let listener = TcpListener::bind(("127.0.0.1", port))
-        .map_err(|e| format!("failed binding FTP server on 127.0.0.1:{port}: {e}"))?;
-    let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
-    print_json(
-        &Value::obj(vec![
-            ("ready", Value::Bool(true)),
-            ("kind", Value::str_val("ftp-fixture")),
-            ("url", Value::str_val(format!("ftp://127.0.0.1:{actual_port}/"))),
-            ("port", Value::uint(actual_port as u64)),
-            ("root", Value::str_val(dir.to_string_lossy())),
-        ]),
-        false,
-    );
-    let root = Arc::new(dir);
-    for stream in listener.incoming().flatten() {
-        let rc = Arc::clone(&root);
-        std::thread::spawn(move || handle_ftp_session(stream, &rc));
-    }
-    Ok(())
-}
-
-fn handle_ftp_session(mut ctrl: TcpStream, root: &Path) {
-    let _ = ctrl.write_all(b"220 dakun FTP fixture server ready\r\n");
-    let mut reader = BufReader::new(match ctrl.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
-    });
-    let mut pasv_listener: Option<TcpListener> = None;
-    let mut cwd = PathBuf::new();
-
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 {
-            break;
-        }
-        let trimmed = line.trim();
-        let (verb, arg) = trimmed.split_once(' ').unwrap_or((trimmed, ""));
-        match verb.to_ascii_uppercase().as_str() {
-            "USER" => {
-                let _ = ctrl.write_all(b"331 Anonymous login ok\r\n");
-            }
-            "PASS" => {
-                let _ = ctrl.write_all(b"230 Logged in\r\n");
-            }
-            "SYST" => {
-                let _ = ctrl.write_all(b"215 UNIX Type: L8\r\n");
-            }
-            "FEAT" => {
-                let _ = ctrl.write_all(b"211-Features:\r\n SIZE\r\n UTF8\r\n211 End\r\n");
-            }
-            "OPTS" | "TYPE" => {
-                let _ = ctrl.write_all(b"200 OK\r\n");
-            }
-            "PWD" => {
-                let p = format!("/{}", cwd.to_string_lossy().replace('\\', "/"));
-                let _ = ctrl.write_all(format!("257 \"{p}\"\r\n").as_bytes());
-            }
-            "CWD" => {
-                let target = arg.trim_start_matches('/');
-                if target.is_empty() {
-                    cwd.clear();
-                    let _ = ctrl.write_all(b"250 OK\r\n");
-                } else if !target.contains("..") && root.join(target).is_dir() {
-                    cwd = PathBuf::from(target);
-                    let _ = ctrl.write_all(b"250 OK\r\n");
-                } else {
-                    let _ = ctrl.write_all(b"550 Not found\r\n");
-                }
-            }
-            "PASV" => {
-                if let Ok(dl) = TcpListener::bind("127.0.0.1:0") {
-                    let dp = dl.local_addr().map(|a| a.port()).unwrap_or(0);
-                    let p1 = dp / 256;
-                    let p2 = dp % 256;
-                    pasv_listener = Some(dl);
-                    let _ = ctrl.write_all(
-                        format!("227 Entering Passive Mode (127,0,0,1,{p1},{p2})\r\n").as_bytes(),
-                    );
-                } else {
-                    let _ = ctrl.write_all(b"425 Cannot open passive socket\r\n");
-                }
-            }
-            "SIZE" => {
-                let rel = arg.trim_start_matches('/');
-                let p = root.join(&cwd).join(rel);
-                if let Ok(meta) = std::fs::metadata(&p) {
-                    let _ = ctrl.write_all(format!("213 {}\r\n", meta.len()).as_bytes());
-                } else {
-                    let _ = ctrl.write_all(b"550 File not found\r\n");
-                }
-            }
-            "LIST" => {
-                if let Some(dl) = pasv_listener.take() {
-                    let _ = ctrl.write_all(b"150 Opening ASCII data connection\r\n");
-                    if let Ok((mut ds, _)) = dl.accept() {
-                        if let Ok(rd) = std::fs::read_dir(root.join(&cwd)) {
-                            for ent in rd.flatten() {
-                                let name = ent.file_name().to_string_lossy().into_owned();
-                                let sz = ent.metadata().map(|m| m.len()).unwrap_or(0);
-                                let is_d = ent.path().is_dir();
-                                let perms = if is_d { "drwxr-xr-x" } else { "-rw-r--r--" };
-                                let _ = ds.write_all(
-                                    format!("{perms} 1 ftp ftp {sz:10} Jan 01 00:00 {name}\r\n")
-                                        .as_bytes(),
-                                );
-                            }
-                        }
-                    }
-                    let _ = ctrl.write_all(b"226 Transfer complete\r\n");
-                } else {
-                    let _ = ctrl.write_all(b"425 Use PASV first\r\n");
-                }
-            }
-            "RETR" => {
-                let rel = arg.trim_start_matches('/');
-                let p = root.join(&cwd).join(rel);
-                if let (Some(dl), Ok(bytes)) = (pasv_listener.take(), std::fs::read(&p)) {
-                    let _ = ctrl.write_all(b"150 Opening BINARY data connection\r\n");
-                    if let Ok((mut ds, _)) = dl.accept() {
-                        let _ = ds.write_all(&bytes);
-                    }
-                    let _ = ctrl.write_all(b"226 Transfer complete\r\n");
-                } else {
-                    let _ = ctrl.write_all(b"550 Cannot retrieve file\r\n");
-                }
-            }
-            "QUIT" => {
-                let _ = ctrl.write_all(b"221 Goodbye\r\n");
-                break;
-            }
-            _ => {
-                let _ = ctrl.write_all(b"502 Command not implemented\r\n");
-            }
-        }
-    }
-}
-
 // --- TCP / HTTP Readiness Waiter ---
+
+pub fn probe_ready_once(target: &str) -> bool {
+    if target.starts_with("http://") || target.starts_with("https://") {
+        http_request("GET", target, &[], None, 2, true)
+            .map(|r| r.status > 0 && r.status < 500)
+            .unwrap_or(false)
+    } else {
+        let addr = if target.contains(':') {
+            target.to_string()
+        } else {
+            format!("127.0.0.1:{target}")
+        };
+        addr.to_socket_addrs()
+            .ok()
+            .and_then(|mut it| it.next())
+            .and_then(|sa| TcpStream::connect_timeout(&sa, Duration::from_millis(500)).ok())
+            .is_some()
+    }
+}
 
 fn cmd_wait(args: &Args) -> Result<(), String> {
     let target = args.req_pos(0, "host:port_or_url")?;
@@ -802,24 +637,7 @@ fn cmd_wait(args: &Args) -> Result<(), String> {
     let deadline = start + Duration::from_secs(timeout);
 
     loop {
-        let ready = if target.starts_with("http://") || target.starts_with("https://") {
-            http_request("GET", target, &[], None, 2, true)
-                .map(|r| r.status > 0 && r.status < 500)
-                .unwrap_or(false)
-        } else {
-            let addr = if target.contains(':') {
-                target.to_string()
-            } else {
-                format!("127.0.0.1:{target}")
-            };
-            addr.to_socket_addrs()
-                .ok()
-                .and_then(|mut it| it.next())
-                .and_then(|sa| TcpStream::connect_timeout(&sa, Duration::from_millis(500)).ok())
-                .is_some()
-        };
-
-        if ready {
+        if probe_ready_once(target) {
             print_json(
                 &Value::obj(vec![
                     ("ready", Value::Bool(true)),
@@ -833,7 +651,7 @@ fn cmd_wait(args: &Args) -> Result<(), String> {
         if Instant::now() >= deadline {
             return Err(format!("timed out after {timeout}s waiting for '{target}'"));
         }
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(150));
     }
 }
 

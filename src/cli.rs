@@ -144,7 +144,6 @@ fn is_bool_flag(k: &str) -> bool {
             | "sort-keys"
             | "jsonl"
             | "in-place"
-            | "wait"
             | "fix"
             | "verify"
             | "utf16"

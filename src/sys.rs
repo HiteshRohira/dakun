@@ -7,11 +7,12 @@ use crate::json::Value;
 pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
     match sub {
         "ports" => cmd_ports(args),
+        "free-port" => cmd_free_port(args),
         "ps" => cmd_ps(args),
         "kill" => cmd_kill(args),
+        "du" => cmd_du(args),
         "info" => cmd_info(args),
         "settings" => cmd_settings(args),
-        "free-port" => cmd_free_port(args),
         "doctor" => envmgr::cmd_doctor(args),
         "help" | "--help" | "-h" => {
             println!(
@@ -20,7 +21,8 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
   free-port                    Find and print an available ephemeral localhost TCP port
   ps [--match text]            List running processes with PID, PPID, memory, and command line
   kill <pid|:port|name>        Cleanly terminate process(es) by PID, port, or name (--force)
-  info                         Hardware, OS, CPU, memory, GPU, and host summary as JSON
+  du [dir] [--top 20]          Fast cross-OS disk & build-artifact size breakdown as JSON
+  info                         Hardware, OS, CPU, memory, and host summary as JSON
   settings <domain> [key]      Read macOS defaults/plist or Windows Registry key
   doctor                       Check PATH, runtimes, Windows policy traps, and managed tools"
             );
@@ -203,6 +205,120 @@ fn cmd_ps(args: &Args) -> Result<(), String> {
         !args.has("minify"),
     );
     Ok(())
+}
+
+pub fn kill_by_port(port: u16, force: bool) -> Result<Vec<u64>, String> {
+    let mut pids = Vec::new();
+    for row in list_ports(Some(port))? {
+        if let Some(p) = row.get("pid").and_then(|v| v.as_f64()) {
+            let pid = p as u64;
+            if pid > 0 && !pids.contains(&pid) {
+                pids.push(pid);
+            }
+        }
+    }
+    let mut killed = Vec::new();
+    for pid in &pids {
+        let p_str = pid.to_string();
+        #[cfg(not(target_os = "windows"))]
+        let ok = run_cmd_capture("kill", &[if force { "-9" } else { "-15" }, &p_str])
+            .map(|(c, _, _)| c == 0)
+            .unwrap_or(false);
+        #[cfg(target_os = "windows")]
+        let ok = run_cmd_capture("taskkill", if force { &["/PID", &p_str, "/F"] } else { &["/PID", &p_str] })
+            .map(|(c, _, _)| c == 0)
+            .unwrap_or(false);
+        if ok {
+            killed.push(*pid);
+        }
+    }
+    Ok(killed)
+}
+
+fn cmd_du(args: &Args) -> Result<(), String> {
+    let root = std::path::Path::new(args.pos(0).unwrap_or("."));
+    let top = args.opt_usize("top", 20)?;
+    let rd = std::fs::read_dir(root)
+        .map_err(|e| format!("cannot read directory '{}': {e}", root.display()))?;
+
+    let mut entries: Vec<(String, u64, u64, bool)> = Vec::new();
+    let mut grand_total = 0u64;
+    let mut grand_files = 0u64;
+
+    for ent in rd.flatten() {
+        let p = ent.path();
+        let name = ent.file_name().to_string_lossy().into_owned();
+        let meta = match std::fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let (bytes, files, is_dir) = if meta.is_dir() {
+            let (b, f) = dir_size(&p);
+            (b, f, true)
+        } else {
+            (meta.len(), 1, false)
+        };
+        grand_total += bytes;
+        grand_files += files;
+        entries.push((name, bytes, files, is_dir));
+    }
+
+    entries.sort_by(|a, b| b.1.cmp(&a.1));
+    entries.truncate(top);
+
+    let items: Vec<Value> = entries
+        .into_iter()
+        .map(|(name, bytes, files, is_dir)| {
+            Value::obj(vec![
+                ("name", Value::str_val(name)),
+                ("kind", Value::str_val(if is_dir { "dir" } else { "file" })),
+                ("bytes", Value::uint(bytes)),
+                ("mb", Value::num(((bytes as f64 / 1_048_576.0) * 100.0).round() / 100.0)),
+                ("files", Value::uint(files)),
+            ])
+        })
+        .collect();
+
+    print_json(
+        &Value::obj(vec![
+            ("path", Value::str_val(root.to_string_lossy())),
+            ("total_bytes", Value::uint(grand_total)),
+            ("total_mb", Value::num(((grand_total as f64 / 1_048_576.0) * 100.0).round() / 100.0)),
+            ("total_files", Value::uint(grand_files)),
+            ("entries", Value::Array(items)),
+        ]),
+        !args.has("minify"),
+    );
+    Ok(())
+}
+
+fn dir_size(dir: &std::path::Path) -> (u64, u64) {
+    let mut bytes = 0u64;
+    let mut files = 0u64;
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            let (b, f) = dir_size(&p);
+            bytes += b;
+            files += f;
+        } else {
+            bytes += meta.len();
+            files += 1;
+        }
+    }
+    (bytes, files)
 }
 
 fn cmd_kill(args: &Args) -> Result<(), String> {

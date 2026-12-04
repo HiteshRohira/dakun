@@ -15,7 +15,6 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
         "analyze" => cmd_analyze(args),
         "trim" => cmd_trim(args),
         "transcode" => cmd_transcode(args),
-        "gif" => cmd_gif(args),
         "help" | "--help" | "-h" => {
             println!(
                 "dakun media <subcommand>
@@ -23,9 +22,8 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
   frames <file> --at 0,2,5         Extract frames to dir and/or --grid contact.png
   fixture <video|audio|silence>    Generate deterministic test media (-o out.mp4 --duration 5)
   analyze <file> [--loudness|--silence|--black|--ssim ref] Audio/video QA metrics
-  trim <in> -o <out> --start 2 --duration 5  Fast stream/re-encode clip trim
-  transcode <in> -o <out>          Compact H.264/WebM/MP3 conversion (--crf 26 --width 1280)
-  gif <in> -o <out.gif>            High-quality palette-optimized GIF (--fps 12 --width 720)"
+  trim <in> -o <out> --start 2 --duration 5  Fast stream clip trim
+  transcode <in> -o <out>          Compact H.264/WebM/GIF conversion (--crf 26 --width 1280 --fps 12)"
             );
             Ok(())
         }
@@ -373,44 +371,29 @@ fn cmd_trim(args: &Args) -> Result<(), String> {
 fn cmd_transcode(args: &Args) -> Result<(), String> {
     let inp = args.req_pos(0, "input")?;
     let out_path = args.opt("out").ok_or_else(|| "missing --out <file>".to_string())?;
-    let crf = args.opt("crf").unwrap_or("26");
     let ffmpeg = require_ffmpeg()?;
-    let mut ff_args = vec!["-y", "-i", inp, "-c:v", "libx264", "-crf", crf, "-pix_fmt", "yuv420p", "-c:a", "aac"];
-    let scale_vf;
-    if let Some(w) = args.opt("width") {
-        scale_vf = format!("scale={w}:-2");
-        ff_args.push("-vf");
-        ff_args.push(&scale_vf);
-    }
-    ff_args.push(out_path);
-    let (code, _, stderr) = run_cmd_capture(&ffmpeg, &ff_args)?;
+
+    let (code, _, stderr) = if out_path.to_ascii_lowercase().ends_with(".gif") {
+        let fps = args.opt("fps").unwrap_or("12");
+        let width = args.opt("width").unwrap_or("720");
+        let vf = format!(
+            "fps={fps},scale={width}:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse"
+        );
+        run_cmd_capture(&ffmpeg, &["-y", "-i", inp, "-vf", &vf, out_path])?
+    } else {
+        let crf = args.opt("crf").unwrap_or("26");
+        let mut ff_args = vec!["-y", "-i", inp, "-c:v", "libx264", "-crf", crf, "-pix_fmt", "yuv420p", "-c:a", "aac"];
+        let scale_vf;
+        if let Some(w) = args.opt("width") {
+            scale_vf = format!("scale={w}:-2");
+            ff_args.push("-vf");
+            ff_args.push(&scale_vf);
+        }
+        ff_args.push(out_path);
+        run_cmd_capture(&ffmpeg, &ff_args)?
+    };
     if code != 0 {
         return Err(format!("ffmpeg transcode failed: {}", stderr.trim()));
-    }
-    let size = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
-    print_json(
-        &Value::obj(vec![
-            ("ok", Value::Bool(true)),
-            ("out", Value::str_val(out_path)),
-            ("size_bytes", Value::uint(size)),
-        ]),
-        !args.has("minify"),
-    );
-    Ok(())
-}
-
-fn cmd_gif(args: &Args) -> Result<(), String> {
-    let inp = args.req_pos(0, "input")?;
-    let out_path = args.opt("out").ok_or_else(|| "missing --out <file.gif>".to_string())?;
-    let fps = args.opt("fps").unwrap_or("12");
-    let width = args.opt("width").unwrap_or("720");
-    let ffmpeg = require_ffmpeg()?;
-    let vf = format!(
-        "fps={fps},scale={width}:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse"
-    );
-    let (code, _, stderr) = run_cmd_capture(&ffmpeg, &["-y", "-i", inp, "-vf", &vf, out_path])?;
-    if code != 0 {
-        return Err(format!("ffmpeg gif failed: {}", stderr.trim()));
     }
     let size = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
     print_json(

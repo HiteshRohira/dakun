@@ -1,0 +1,479 @@
+//! High-impact agent execution tools:
+//! - `dakun bench`: Built-in command benchmarker (warmup + N runs -> min/p50/p95/p99/mean/stddev)
+//! - `dakun run`: Managed start-wait-test-teardown runner with hard timeout & port cleanup
+//! - `dakun log`: Smart log error/panic extractor & deduplicator with line numbers and counts
+
+use crate::cli::{Args, print_json, read_input_string};
+use crate::json::Value;
+use crate::net;
+use crate::sys;
+use std::collections::BTreeMap;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+// --- 1. dakun bench ---
+
+pub fn cmd_bench(raw: &[String]) -> Result<(), String> {
+    if raw.is_empty() || matches!(raw[0].as_str(), "help" | "--help" | "-h") {
+        println!(
+            "dakun bench [--runs 5] [--warmup 1] [--minify] -- <command...>
+  Benchmark any command natively and return min/p50/p95/p99/mean/stddev ms as JSON"
+        );
+        return Ok(());
+    }
+
+    let (opt_slice, cmd_slice) = split_command_args(raw);
+    let args = Args::parse(opt_slice);
+    if cmd_slice.is_empty() {
+        return Err("missing command to benchmark (e.g. dakun bench --runs 5 -- echo hi)".to_string());
+    }
+
+    let runs = args.opt_usize("runs", 5)?.max(1);
+    let warmup = args.opt_usize("warmup", 1)?;
+
+    for _ in 0..warmup {
+        let _ = run_one_cmd(cmd_slice);
+    }
+
+    let mut times_ms = Vec::with_capacity(runs);
+    let mut failures = 0u64;
+    let mut last_code = 0i32;
+
+    for _ in 0..runs {
+        let t0 = Instant::now();
+        let code = run_one_cmd(cmd_slice)?;
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        times_ms.push(ms);
+        last_code = code;
+        if code != 0 {
+            failures += 1;
+        }
+    }
+
+    times_ms.sort_by(|a, b| a.total_cmp(b));
+    let n = times_ms.len() as f64;
+    let mean = times_ms.iter().sum::<f64>() / n;
+    let var = times_ms.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n;
+    let pct = |p: f64| -> f64 {
+        let idx = ((p / 100.0) * (times_ms.len().saturating_sub(1)) as f64).round() as usize;
+        times_ms[idx.min(times_ms.len() - 1)]
+    };
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+
+    print_json(
+        &Value::obj(vec![
+            ("command", Value::str_val(cmd_slice.join(" "))),
+            ("runs", Value::uint(runs as u64)),
+            ("warmup", Value::uint(warmup as u64)),
+            ("failures", Value::uint(failures)),
+            ("last_exit_code", Value::int(last_code as i64)),
+            ("min_ms", Value::num(r2(times_ms[0]))),
+            ("p50_ms", Value::num(r2(pct(50.0)))),
+            ("p95_ms", Value::num(r2(pct(95.0)))),
+            ("p99_ms", Value::num(r2(pct(99.0)))),
+            ("max_ms", Value::num(r2(*times_ms.last().unwrap()))),
+            ("mean_ms", Value::num(r2(mean))),
+            ("stddev_ms", Value::num(r2(var.sqrt()))),
+        ]),
+        !args.has("minify"),
+    );
+    Ok(())
+}
+
+fn split_command_args(raw: &[String]) -> (&[String], &[String]) {
+    if let Some(pos) = raw.iter().position(|a| a == "--") {
+        return (&raw[..pos], &raw[pos + 1..]);
+    }
+    // Otherwise split at first positional that is not a flag or flag value
+    let mut i = 0;
+    while i < raw.len() {
+        let a = raw[i].as_str();
+        if a.starts_with("--") {
+            if a.contains('=') || matches!(a, "--minify" | "--pretty" | "--json" | "--quiet") {
+                i += 1;
+            } else {
+                i += 2;
+            }
+        } else if a.starts_with('-') && a.len() == 2 {
+            i += 2;
+        } else {
+            return (&raw[..i], &raw[i..]);
+        }
+    }
+    (raw, &[])
+}
+
+fn run_one_cmd(cmd_slice: &[String]) -> Result<i32, String> {
+    let status = if cmd_slice.len() == 1 && cmd_slice[0].contains(' ') {
+        spawn_shell(&cmd_slice[0])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+    } else {
+        Command::new(&cmd_slice[0])
+            .args(&cmd_slice[1..])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+    }
+    .map_err(|e| format!("failed running '{}': {e}", cmd_slice[0]))?;
+    Ok(status.code().unwrap_or(-1))
+}
+
+fn spawn_shell(cmdline: &str) -> Command {
+    #[cfg(target_os = "windows")]
+    {
+        let mut c = Command::new("cmd.exe");
+        c.args(["/C", cmdline]);
+        c
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", cmdline]);
+        c
+    }
+}
+
+// --- 2. dakun run (managed server + readiness wait + test + guaranteed teardown & hard timeout) ---
+
+pub fn cmd_run(raw: &[String]) -> Result<(), String> {
+    if raw.is_empty() || matches!(raw[0].as_str(), "help" | "--help" | "-h") {
+        println!(
+            "dakun run [options] -- <command...>
+  Run a command with a hard timeout OR manage a server lifecycle cleanly:
+  --timeout <sec>       Hard timeout in seconds (default 60); kills process on expiry
+  --kill-port <port>    Kill any stale listener on this port before starting
+  --wait <url|port>     Start <command> in background, wait until URL/port is ready
+  --wait-timeout <sec>  Max seconds to wait for readiness (default 30)
+  --then <shell_cmd>    Command to execute once --wait target is ready (tears down server after)"
+        );
+        return Ok(());
+    }
+
+    let (opt_slice, cmd_slice) = split_command_args(raw);
+    let args = Args::parse(opt_slice);
+    if cmd_slice.is_empty() {
+        return Err("missing command after --".to_string());
+    }
+
+    let timeout_sec = args.opt_u32("timeout", 60)? as u64;
+    let wait_timeout_sec = args.opt_u32("wait-timeout", 30)? as u64;
+
+    if let Some(kp) = args.opt("kill-port") {
+        let port: u16 = kp
+            .trim_start_matches(':')
+            .parse()
+            .map_err(|_| format!("invalid --kill-port '{kp}'"))?;
+        let _ = sys::kill_by_port(port, true);
+    }
+
+    let t0 = Instant::now();
+
+    // Mode A: Managed background server + readiness poll + --then test command + teardown
+    if let Some(wait_target) = args.opt("wait") {
+        let mut server = start_child(cmd_slice, true)?;
+        let srv_pid = server.id();
+        let ready_res = wait_until_ready_or_exit(wait_target, wait_timeout_sec, &mut server);
+        if let Err(e) = ready_res {
+            kill_child(&mut server);
+            return Err(e);
+        }
+        let ready_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+
+        let then_result = if let Some(then_cmd) = args.opt("then") {
+            let mut tc = spawn_shell(then_cmd);
+            tc.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let child = tc.spawn().map_err(|e| format!("failed spawning --then: {e}"))?;
+            let (code, timed_out, stdout, stderr) = wait_with_timeout(child, timeout_sec)?;
+            Some((code, timed_out, stdout, stderr))
+        } else {
+            None
+        };
+
+        // Guaranteed server teardown
+        kill_child(&mut server);
+
+        if let Some((code, timed_out, stdout, stderr)) = then_result {
+            print_json(
+                &Value::obj(vec![
+                    ("ok", Value::Bool(code == 0 && !timed_out)),
+                    ("server_pid", Value::uint(srv_pid as u64)),
+                    ("ready_ms", Value::num(ready_ms)),
+                    ("exit_code", Value::int(code as i64)),
+                    ("timed_out", Value::Bool(timed_out)),
+                    ("total_ms", Value::num((t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0)),
+                    ("stdout", Value::str_val(trim_output(&stdout, 6000))),
+                    ("stderr", Value::str_val(trim_output(&stderr, 4000))),
+                ]),
+                !args.has("minify"),
+            );
+            if timed_out {
+                return Err(format!("--then command timed out after {timeout_sec}s"));
+            }
+            if code != 0 {
+                return Err(format!("--then command exited with code {code}"));
+            }
+        } else {
+            print_json(
+                &Value::obj(vec![
+                    ("ok", Value::Bool(true)),
+                    ("ready", Value::Bool(true)),
+                    ("target", Value::str_val(wait_target)),
+                    ("ready_ms", Value::num(ready_ms)),
+                    ("server_torn_down", Value::Bool(true)),
+                ]),
+                !args.has("minify"),
+            );
+        }
+        return Ok(());
+    }
+
+    // Mode B: Simple command with guaranteed hard timeout
+    let child = start_child(cmd_slice, false)?;
+    let (code, timed_out, stdout, stderr) = wait_with_timeout(child, timeout_sec)?;
+    print_json(
+        &Value::obj(vec![
+            ("ok", Value::Bool(code == 0 && !timed_out)),
+            ("exit_code", Value::int(code as i64)),
+            ("timed_out", Value::Bool(timed_out)),
+            ("elapsed_ms", Value::num((t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0)),
+            ("stdout", Value::str_val(trim_output(&stdout, 6000))),
+            ("stderr", Value::str_val(trim_output(&stderr, 4000))),
+        ]),
+        !args.has("minify"),
+    );
+    if timed_out {
+        return Err(format!("command timed out after {timeout_sec}s"));
+    }
+    if code != 0 {
+        return Err(format!("command exited with code {code}"));
+    }
+    Ok(())
+}
+
+fn start_child(cmd_slice: &[String], silence_stdio: bool) -> Result<Child, String> {
+    let mut cmd = if cmd_slice.len() == 1 && cmd_slice[0].contains(' ') {
+        spawn_shell(&cmd_slice[0])
+    } else {
+        let mut c = Command::new(&cmd_slice[0]);
+        c.args(&cmd_slice[1..]);
+        c
+    };
+    if silence_stdio {
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    } else {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    }
+    cmd.spawn()
+        .map_err(|e| format!("failed spawning '{}': {e}", cmd_slice[0]))
+}
+
+fn wait_until_ready_or_exit(target: &str, timeout_sec: u64, server: &mut Child) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(timeout_sec.max(1));
+    loop {
+        if let Ok(Some(status)) = server.try_wait() {
+            return Err(format!(
+                "server exited prematurely (code {}) before '{target}' became ready",
+                status.code().unwrap_or(-1)
+            ));
+        }
+        if net::probe_ready_once(target) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("timed out after {timeout_sec}s waiting for '{target}'"));
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+fn wait_with_timeout(mut child: Child, timeout_sec: u64) -> Result<(i32, bool, String, String), String> {
+    let deadline = Instant::now() + Duration::from_secs(timeout_sec.max(1));
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(ref mut p) = out_pipe {
+            let _ = std::io::Read::read_to_string(p, &mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(ref mut p) = err_pipe {
+            let _ = std::io::Read::read_to_string(p, &mut buf);
+        }
+        buf
+    });
+
+    let mut timed_out = false;
+    let code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code().unwrap_or(-1),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    kill_child(&mut child);
+                    break -1;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(e) => return Err(format!("wait failed: {e}")),
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok((code, timed_out, stdout, stderr))
+}
+
+fn kill_child(child: &mut Child) {
+    let pid = child.id();
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = Command::new("pkill")
+            .args(["-9", "-P", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn trim_output(s: &str, max_chars: usize) -> String {
+    if s.len() <= max_chars {
+        s.to_string()
+    } else {
+        let start = s.len().saturating_sub(max_chars);
+        format!("...[truncated]...\n{}", &s[start..])
+    }
+}
+
+// --- 3. dakun log (Smart Error / Panic Extractor & Deduplicator) ---
+
+pub fn cmd_log(args: &Args) -> Result<(), String> {
+    if args.has("help") || args.pos(0) == Some("help") {
+        println!(
+            "dakun log [file] [--match text] [--context 2] [--limit 30]
+  Extract and deduplicate errors, panics, failures, and warnings from noisy logs into compact JSON"
+        );
+        return Ok(());
+    }
+
+    let file = args.pos(0);
+    let context = args.opt_usize("context", 1)?;
+    let limit = args.opt_usize("limit", 30)?;
+    let custom_match = args.opt("match").map(|s| s.to_ascii_lowercase());
+    let include_warnings = args.has("all");
+
+    let text = read_input_string(file)?;
+    let lines: Vec<&str> = text.lines().collect();
+
+    // Map normalized signature -> (count, first_line, last_line, sample_block)
+    let mut groups: BTreeMap<String, (u64, usize, usize, Vec<String>)> = BTreeMap::new();
+    let mut total_matches = 0u64;
+
+    for (idx, &line) in lines.iter().enumerate() {
+        let lc = line.to_ascii_lowercase();
+        let matched = if let Some(ref m) = custom_match {
+            lc.contains(m)
+        } else {
+            is_error_line(&lc, include_warnings)
+        };
+        if !matched {
+            continue;
+        }
+        total_matches += 1;
+        let sig = normalize_log_signature(line);
+        let entry = groups.entry(sig).or_insert_with(|| {
+            let start = idx.saturating_sub(context);
+            let end = (idx + context + 1).min(lines.len());
+            let snippet: Vec<String> = lines[start..end].iter().map(|s| s.to_string()).collect();
+            (0, idx + 1, idx + 1, snippet)
+        });
+        entry.0 += 1;
+        entry.2 = idx + 1;
+    }
+
+    let mut ranked: Vec<(String, u64, usize, usize, Vec<String>)> = groups
+        .into_iter()
+        .map(|(sig, (cnt, first, last, snip))| (sig, cnt, first, last, snip))
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+    ranked.truncate(limit);
+
+    let items: Vec<Value> = ranked
+        .into_iter()
+        .map(|(sig, cnt, first, last, snip)| {
+            Value::obj(vec![
+                ("count", Value::uint(cnt)),
+                ("first_line", Value::uint(first as u64)),
+                ("last_line", Value::uint(last as u64)),
+                ("signature", Value::str_val(sig)),
+                ("sample", Value::Array(snip.into_iter().map(Value::String).collect())),
+            ])
+        })
+        .collect();
+
+    print_json(
+        &Value::obj(vec![
+            ("source", Value::str_val(file.unwrap_or("stdin"))),
+            ("total_lines", Value::uint(lines.len() as u64)),
+            ("matched_lines", Value::uint(total_matches)),
+            ("unique_errors", Value::uint(items.len() as u64)),
+            ("errors", Value::Array(items)),
+        ]),
+        !args.has("minify"),
+    );
+    Ok(())
+}
+
+fn is_error_line(lc: &str, include_warnings: bool) -> bool {
+    let err = lc.contains("error")
+        || lc.contains("panic")
+        || lc.contains("exception")
+        || lc.contains("traceback")
+        || lc.contains("fatal:")
+        || lc.contains("failed")
+        || lc.contains("segfault")
+        || lc.contains("eaddrinuse")
+        || lc.contains("enoent")
+        || lc.contains("assertion");
+    if err {
+        return true;
+    }
+    include_warnings && (lc.contains("warn") || lc.contains("deprecated"))
+}
+
+/// Strip timestamps, hex pointers, and variable numbers so duplicate log errors collapse cleanly.
+fn normalize_log_signature(line: &str) -> String {
+    let trimmed = line.trim();
+    let mut out = String::with_capacity(trimmed.len().min(140));
+    let mut in_num = false;
+    for ch in trimmed.chars() {
+        if out.len() >= 140 {
+            break;
+        }
+        if ch.is_ascii_digit() {
+            if !in_num {
+                out.push('#');
+                in_num = true;
+            }
+        } else {
+            in_num = false;
+            out.push(ch);
+        }
+    }
+    out
+}

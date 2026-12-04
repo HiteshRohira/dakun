@@ -17,12 +17,10 @@ const MANAGED_TOOLS: &[&str] = &[
     "7z",
     "adb",
     "jadx",
-    "innoextract",
+    "resvg",
     "cua-driver",
     "agent-device",
     "docker",
-    "VBoxManage",
-    "tart",
 ];
 
 pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
@@ -30,6 +28,7 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
         "list" => cmd_list(args),
         "which" => cmd_which(args),
         "ensure" => cmd_ensure(args),
+        "dotenv" => cmd_dotenv(args),
         "path" => cmd_path(args),
         "doctor" => cmd_doctor(args),
         "help" | "--help" | "-h" => {
@@ -37,7 +36,8 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
                 "dakun env <subcommand>
   list                         Show all managed/known tools and their resolved locations
   which <tool>                 Resolve tool in ~/.dakun/tools or system PATH (skips Windows stubs)
-  ensure <tool>                Install/cache portable tool (rg, ffmpeg, adb, jadx, innoextract, 7z, gh)
+  ensure <tool>                Install/cache portable tool (rg, ffmpeg, adb, jadx, 7z, gh, sqlite3)
+  dotenv [file] [--example ex] Secret-safe .env audit (masked previews, never prints raw secret values)
   path                         Print ~/.dakun/tools/bin directory for PATH export
   doctor                       Full environment diagnostic (OS, PATH, tools, Windows policy/stub checks)"
             );
@@ -234,7 +234,6 @@ fn cmd_ensure(args: &Args) -> Result<(), String> {
         ("adb", "windows", _) => Some("https://dl.google.com/android/repository/platform-tools-latest-windows.zip"),
         ("adb", "linux", _) => Some("https://dl.google.com/android/repository/platform-tools-latest-linux.zip"),
         ("jadx", _, _) => Some("https://github.com/skylot/jadx/releases/download/v1.5.1/jadx-1.5.1.zip"),
-        ("innoextract", "windows", _) => Some("https://github.com/dscharrer/innoextract/releases/download/1.9/innoextract-1.9-windows.zip"),
         ("ffmpeg" | "ffprobe", "windows", _) => Some("https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"),
         ("rg", "macos", "aarch64") => Some("https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-aarch64-apple-darwin.tar.gz"),
         ("rg", "macos", "x86_64") => Some("https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-x86_64-apple-darwin.tar.gz"),
@@ -366,4 +365,73 @@ pub fn cmd_doctor(args: &Args) -> Result<(), String> {
     ]);
     print_json(&out, !args.has("minify"));
     Ok(())
+}
+
+fn cmd_dotenv(args: &Args) -> Result<(), String> {
+    let env_path = args.pos(0).unwrap_or(".env");
+    let present = parse_dotenv_file(env_path)?;
+    let mut keys_out = Vec::new();
+    let mut empty_keys = Vec::new();
+
+    for (k, v) in &present {
+        let is_empty = v.is_empty();
+        if is_empty {
+            empty_keys.push(Value::str_val(k));
+        }
+        let preview = if is_empty {
+            "".to_string()
+        } else if v.len() <= 4 {
+            "*".repeat(v.len())
+        } else {
+            format!("{}*** (len={})", &v[..2], v.len())
+        };
+        keys_out.push(Value::obj(vec![
+            ("key", Value::str_val(k)),
+            ("set", Value::Bool(!is_empty)),
+            ("masked", Value::str_val(preview)),
+        ]));
+    }
+
+    let mut missing = Vec::new();
+    if let Some(ex_path) = args.opt("example") {
+        let expected = parse_dotenv_file(ex_path)?;
+        for (ek, _) in expected {
+            if !present.iter().any(|(k, _)| k == &ek) {
+                missing.push(Value::str_val(ek));
+            }
+        }
+    }
+
+    print_json(
+        &Value::obj(vec![
+            ("path", Value::str_val(env_path)),
+            ("total_keys", Value::uint(present.len() as u64)),
+            ("empty_count", Value::uint(empty_keys.len() as u64)),
+            ("missing_from_example", Value::Array(missing)),
+            ("empty_keys", Value::Array(empty_keys)),
+            ("keys", Value::Array(keys_out)),
+        ]),
+        !args.has("minify"),
+    );
+    Ok(())
+}
+
+fn parse_dotenv_file(path: &str) -> Result<Vec<(String, String)>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read '{path}': {e}"))?;
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim().strip_prefix("export ").unwrap_or(raw.trim()).trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim().to_string();
+            let val = v.trim().trim_matches(|c| c == '"' || c == '\'').to_string();
+            if !key.is_empty() {
+                out.push((key, val));
+            }
+        }
+    }
+    Ok(out)
 }

@@ -19,11 +19,11 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
             println!(
                 "dakun bin <subcommand>
   list <archive>               List contents of ZIP, TAR.GZ, ASAR, APK, 7Z
-  unpack <archive> [--out dir] Extract ZIP, TAR.GZ, ASAR, APK, 7Z, DMG, Inno Setup
-  pack <dir|files...> -o out   Create a ZIP or TAR.GZ archive
+  unpack <archive> [--out dir] Extract ZIP, TAR.GZ, ASAR, APK, 7Z
+  pack <dir|files...> -o out   Create a ZIP archive
   info <binary>                Inspect Mach-O, PE, ELF, APK, ZIP format, arch, sections, entropy
   strings <file> [--min 4]     Extract ASCII and UTF-16LE printable strings (cross-platform!)
-  hash <file> [--verify sums]  Compute SHA-256, SHA-1, MD5, CRC32 or verify checksum file
+  hash <file> [--expect sum]   Compute SHA-256, SHA-1, MD5, CRC32 or verify digest
   sign <file>                  Inspect macOS codesign/xattr or Windows Authenticode/MOTW"
             );
             Ok(())
@@ -486,25 +486,6 @@ fn cmd_unpack(args: &Args) -> Result<(), String> {
         );
         return Ok(());
     }
-    if path.ends_with(".exe") {
-        if let Some(inno) = resolve_tool("innoextract") {
-            std::fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir failed: {e}"))?;
-            let out_s = out_dir.to_string_lossy().into_owned();
-            let (code, _, stderr) = run_cmd_capture(&inno, &["-d", &out_s, path])?;
-            if code == 0 {
-                print_json(
-                    &Value::obj(vec![
-                        ("ok", Value::Bool(true)),
-                        ("format", Value::str_val("inno-setup")),
-                        ("out", Value::str_val(out_s)),
-                    ]),
-                    !args.has("minify"),
-                );
-                return Ok(());
-            }
-            return Err(format!("innoextract failed: {}", stderr.trim()));
-        }
-    }
     if let Some(bin7z) = resolve_tool("7z") {
         let out_arg = format!("-o{}", out_dir.to_string_lossy());
         let (code, _, stderr) = run_cmd_capture(&bin7z, &["x", "-y", &out_arg, path])?;
@@ -521,7 +502,7 @@ fn cmd_unpack(args: &Args) -> Result<(), String> {
         );
         return Ok(());
     }
-    Err("unsupported archive format (install 7z or innoextract via 'dakun env ensure 7z')".to_string())
+    Err("unsupported archive format (install 7z via 'dakun env ensure 7z')".to_string())
 }
 
 fn cmd_pack(args: &Args) -> Result<(), String> {
@@ -654,6 +635,23 @@ fn cmd_binary_info(args: &Args) -> Result<(), String> {
         let is_apk = entries.iter().any(|e| e.name == "AndroidManifest.xml");
         pairs.push(("format", Value::str_val(if is_apk { "APK" } else { "ZIP" })));
         pairs.push(("entry_count", Value::uint(entries.len() as u64)));
+        if is_apk {
+            let mut dex = Vec::new();
+            let mut abis = Vec::new();
+            for e in &entries {
+                if e.name.ends_with(".dex") {
+                    dex.push(Value::str_val(&e.name));
+                } else if let Some(rest) = e.name.strip_prefix("lib/") {
+                    if let Some((abi, _)) = rest.split_once('/') {
+                        if !abis.iter().any(|v: &Value| v.as_str() == Some(abi)) {
+                            abis.push(Value::str_val(abi));
+                        }
+                    }
+                }
+            }
+            pairs.push(("dex_files", Value::Array(dex)));
+            pairs.push(("native_abis", Value::Array(abis)));
+        }
     } else if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         pairs.push(("format", Value::str_val("PNG")));
     } else if data.starts_with(b"%PDF-") {

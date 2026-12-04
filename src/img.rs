@@ -11,25 +11,23 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
     match sub {
         "info" => cmd_info(args),
         "resize" => cmd_resize(args),
-        "convert" => cmd_convert(args),
         "crop" => cmd_crop(args),
         "diff" => cmd_diff(args),
         "blank" => cmd_blank(args),
         "grid" => cmd_grid(args),
         "annotate" => cmd_annotate(args),
-        "pixel" => cmd_pixel(args),
+        "raster" => cmd_raster(args),
         "help" | "--help" | "-h" => {
             println!(
                 "dakun img <subcommand>
   info <img...>                Dimensions, aspect ratio, luma, variance, and file size
-  resize <in> -o <out>         Downscale/resize (--max 1280 or --width W --height H)
-  convert <in> -o <out>        Convert PNG, JPEG, WebP, BMP, GIF, ICO
+  resize <in> -o <out>         Downscale/convert (--max 1280 or --width W --height H; converts format by extension)
   crop <in> -o <out>           Crop region (--box x,y,w,h)
   diff <a> <b> [--out diff.png] Pixel diff score, changed %, bounding box, and optional diff heatmap
   blank <img...>               Detect blank, solid-color, black, or white screens
   grid <img...> -o <out.png>   Stitch before/after strips or labeled contact sheets (--cols N)
   annotate <in> -o <out.png>   Draw bounding boxes (--box x,y,w,h:label) or crosshairs (--point x,y)
-  pixel <in> <x> <y>           Sample exact RGBA and hex color at pixel (x, y)"
+  raster <svg|icns> -o out.png Rasterize SVG or app icon into a PNG for visual verification (--size 512)"
             );
             Ok(())
         }
@@ -51,9 +49,6 @@ fn save_img(img: &DynamicImage, out_path: &str) -> Result<(), String> {
         "png" => ImageFormat::Png,
         "jpg" | "jpeg" => ImageFormat::Jpeg,
         "webp" => ImageFormat::WebP,
-        "bmp" => ImageFormat::Bmp,
-        "gif" => ImageFormat::Gif,
-        "ico" => ImageFormat::Ico,
         _ => ImageFormat::Png,
     };
     match fmt {
@@ -162,14 +157,18 @@ fn cmd_resize(args: &Args) -> Result<(), String> {
         let rw = args.opt_u32("width", 0)?;
         let rh = args.opt_u32("height", 0)?;
         match (rw, rh) {
-            (0, 0) => return Err("specify --max N, --width W, or --height H".to_string()),
+            (0, 0) => (w, h), // Pure format conversion when no dimensions given
             (tw, 0) => (tw, ((h as f64 * tw as f64) / w.max(1) as f64).round().max(1.0) as u32),
             (0, th) => (((w as f64 * th as f64) / h.max(1) as f64).round().max(1.0) as u32, th),
             (tw, th) => (tw, th),
         }
     };
 
-    let resized = img.resize_exact(nw, nh, imageops::FilterType::Triangle);
+    let resized = if (nw, nh) == (w, h) {
+        img
+    } else {
+        img.resize_exact(nw, nh, imageops::FilterType::Triangle)
+    };
     save_img(&resized, out_path)?;
     let size = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
     print_json(
@@ -179,24 +178,6 @@ fn cmd_resize(args: &Args) -> Result<(), String> {
             ("out", Value::str_val(out_path)),
             ("old_dims", Value::Array(vec![Value::uint(w as u64), Value::uint(h as u64)])),
             ("new_dims", Value::Array(vec![Value::uint(nw as u64), Value::uint(nh as u64)])),
-            ("size_bytes", Value::uint(size)),
-        ]),
-        !args.has("minify"),
-    );
-    Ok(())
-}
-
-fn cmd_convert(args: &Args) -> Result<(), String> {
-    let inp = args.req_pos(0, "input")?;
-    let out_path = args.opt("out").ok_or_else(|| "missing --out <path>".to_string())?;
-    let img = load_img(inp)?;
-    save_img(&img, out_path)?;
-    let size = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
-    print_json(
-        &Value::obj(vec![
-            ("ok", Value::Bool(true)),
-            ("in", Value::str_val(inp)),
-            ("out", Value::str_val(out_path)),
             ("size_bytes", Value::uint(size)),
         ]),
         !args.has("minify"),
@@ -475,21 +456,79 @@ fn cmd_annotate(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_pixel(args: &Args) -> Result<(), String> {
-    let inp = args.req_pos(0, "input")?;
-    let x: u32 = args.req_pos(1, "x")?.parse().map_err(|_| "invalid x")?;
-    let y: u32 = args.req_pos(2, "y")?.parse().map_err(|_| "invalid y")?;
-    let rgba = load_img(inp)?.to_rgba8();
-    if x >= rgba.width() || y >= rgba.height() {
-        return Err(format!("pixel ({x},{y}) out of bounds ({}x{})", rgba.width(), rgba.height()));
+fn cmd_raster(args: &Args) -> Result<(), String> {
+    let inp = args.req_pos(0, "svg_or_icon")?;
+    let out_path = args.opt("out").ok_or_else(|| "missing --out <out.png>".to_string())?;
+    let size_px = args.opt_u32("size", 512)?;
+    let size_s = size_px.to_string();
+
+    // 1. Prefer resvg or rsvg-convert if available on PATH / cache
+    if let Some(resvg) = crate::envmgr::resolve_tool("resvg") {
+        let (code, _, err) = crate::cli::run_cmd_capture(&resvg, &["-w", &size_s, inp, out_path])?;
+        if code == 0 {
+            return finish_raster(inp, out_path, "resvg", args);
+        }
+        return Err(format!("resvg failed: {}", err.trim()));
     }
-    let [r, g, b, a] = rgba.get_pixel(x, y).0;
+    if let Some(rsvg) = crate::envmgr::resolve_tool("rsvg-convert") {
+        let (code, _, err) = crate::cli::run_cmd_capture(&rsvg, &["-w", &size_s, "-o", out_path, inp])?;
+        if code == 0 {
+            return finish_raster(inp, out_path, "rsvg-convert", args);
+        }
+        return Err(format!("rsvg-convert failed: {}", err.trim()));
+    }
+
+    // 2. macOS native zero-install fallback: sips for .icns/.pdf or qlmanage for .svg
+    #[cfg(target_os = "macos")]
+    {
+        if inp.ends_with(".icns") || inp.ends_with(".pdf") {
+            let (code, _, err) = crate::cli::run_cmd_capture(
+                "sips",
+                &["-s", "format", "png", "-Z", &size_s, inp, "--out", out_path],
+            )?;
+            if code == 0 {
+                return finish_raster(inp, out_path, "sips", args);
+            }
+            return Err(format!("sips raster failed: {}", err.trim()));
+        }
+        let tmp_dir = std::env::temp_dir().join(format!("dakun_ql_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let tmp_s = tmp_dir.to_string_lossy().into_owned();
+        let (code, _, err) = crate::cli::run_cmd_capture(
+            "qlmanage",
+            &["-t", "-s", &size_s, "-o", &tmp_s, inp],
+        )?;
+        let fname = Path::new(inp)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("input");
+        let generated = tmp_dir.join(format!("{fname}.png"));
+        if code == 0 && generated.exists() {
+            std::fs::copy(&generated, out_path)
+                .map_err(|e| format!("failed copying rasterized PNG: {e}"))?;
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return finish_raster(inp, out_path, "qlmanage", args);
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(format!("qlmanage raster failed: {}", err.trim()));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    Err("SVG rasterization requires resvg or rsvg-convert on PATH".to_string())
+}
+
+fn finish_raster(inp: &str, out_path: &str, backend: &str, args: &Args) -> Result<(), String> {
+    let bytes = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+    let dims = load_img(out_path).map(|i| i.dimensions()).unwrap_or((0, 0));
     print_json(
         &Value::obj(vec![
-            ("x", Value::uint(x as u64)),
-            ("y", Value::uint(y as u64)),
-            ("rgba", Value::Array(vec![Value::uint(r as u64), Value::uint(g as u64), Value::uint(b as u64), Value::uint(a as u64)])),
-            ("hex", Value::str_val(format!("#{:02x}{:02x}{:02x}", r, g, b))),
+            ("ok", Value::Bool(true)),
+            ("in", Value::str_val(inp)),
+            ("out", Value::str_val(out_path)),
+            ("backend", Value::str_val(backend)),
+            ("width", Value::uint(dims.0 as u64)),
+            ("height", Value::uint(dims.1 as u64)),
+            ("size_bytes", Value::uint(bytes)),
         ]),
         !args.has("minify"),
     );
