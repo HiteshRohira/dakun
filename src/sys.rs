@@ -1,0 +1,362 @@
+//! Domain 5: Cross-Platform Processes, Ports, System Hardware Info, OS Settings & Doctor.
+
+use crate::cli::{Args, print_json, run_cmd_capture};
+use crate::envmgr;
+use crate::json::Value;
+
+pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
+    match sub {
+        "ports" => cmd_ports(args),
+        "ps" => cmd_ps(args),
+        "kill" => cmd_kill(args),
+        "info" => cmd_info(args),
+        "settings" => cmd_settings(args),
+        "free-port" => cmd_free_port(args),
+        "doctor" => envmgr::cmd_doctor(args),
+        "help" | "--help" | "-h" => {
+            println!(
+                "dakun sys <subcommand>
+  ports [--port N]             List listening TCP/UDP ports with PID and process name
+  free-port                    Find and print an available ephemeral localhost TCP port
+  ps [--match text]            List running processes with PID, PPID, memory, and command line
+  kill <pid|:port|name>        Cleanly terminate process(es) by PID, port, or name (--force)
+  info                         Hardware, OS, CPU, memory, GPU, and host summary as JSON
+  settings <domain> [key]      Read macOS defaults/plist or Windows Registry key
+  doctor                       Check PATH, runtimes, Windows policy traps, and managed tools"
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown sys subcommand '{other}' (try 'dakun sys help')")),
+    }
+}
+
+fn cmd_free_port(args: &Args) -> Result<(), String> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("failed to bind ephemeral port: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("local_addr failed: {e}"))?
+        .port();
+    if args.has("raw") {
+        println!("{port}");
+    } else {
+        print_json(&Value::obj(vec![("port", Value::uint(port as u64))]), !args.has("minify"));
+    }
+    Ok(())
+}
+
+pub fn list_ports(filter_port: Option<u16>) -> Result<Vec<Value>, String> {
+    let mut rows = Vec::new();
+    #[cfg(not(target_os = "windows"))]
+    {
+        let (code, stdout, _) = run_cmd_capture("lsof", &["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"])?;
+        if code == 0 || !stdout.is_empty() {
+            let mut cur_pid = 0u64;
+            let mut cur_cmd = String::new();
+            for line in stdout.lines() {
+                if let Some(p) = line.strip_prefix('p') {
+                    cur_pid = p.parse().unwrap_or(0);
+                } else if let Some(c) = line.strip_prefix('c') {
+                    cur_cmd = c.to_string();
+                } else if let Some(addr) = line.strip_prefix('n') {
+                    let port = addr
+                        .rsplit(':')
+                        .next()
+                        .and_then(|s| s.parse::<u16>().ok());
+                    if let (Some(fp), Some(p)) = (filter_port, port) {
+                        if fp != p {
+                            continue;
+                        }
+                    } else if filter_port.is_some() && port.is_none() {
+                        continue;
+                    }
+                    rows.push(Value::obj(vec![
+                        ("pid", Value::uint(cur_pid)),
+                        ("process", Value::str_val(&cur_cmd)),
+                        ("address", Value::str_val(addr)),
+                        ("port", port.map(|p| Value::uint(p as u64)).unwrap_or(Value::Null)),
+                    ]));
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let (_, stdout, _) = run_cmd_capture("netstat", &["-ano", "-p", "TCP"])?;
+        for line in stdout.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 5 && parts[3].eq_ignore_ascii_case("LISTENING") {
+                let addr = parts[1];
+                let port = addr.rsplit(':').next().and_then(|s| s.parse::<u16>().ok());
+                let pid = parts[4].parse::<u64>().unwrap_or(0);
+                if let (Some(fp), Some(p)) = (filter_port, port) {
+                    if fp != p {
+                        continue;
+                    }
+                } else if filter_port.is_some() {
+                    continue;
+                }
+                rows.push(Value::obj(vec![
+                    ("pid", Value::uint(pid)),
+                    ("address", Value::str_val(addr)),
+                    ("port", port.map(|p| Value::uint(p as u64)).unwrap_or(Value::Null)),
+                ]));
+            }
+        }
+    }
+    Ok(rows)
+}
+
+fn cmd_ports(args: &Args) -> Result<(), String> {
+    let filter_port = match args.opt("port").or_else(|| args.pos(0)) {
+        Some(s) => Some(
+            s.trim_start_matches(':')
+                .parse::<u16>()
+                .map_err(|_| format!("invalid port '{s}'"))?,
+        ),
+        None => None,
+    };
+    let rows = list_ports(filter_port)?;
+    print_json(
+        &Value::obj(vec![
+            ("count", Value::uint(rows.len() as u64)),
+            ("listeners", Value::Array(rows)),
+        ]),
+        !args.has("minify"),
+    );
+    Ok(())
+}
+
+fn cmd_ps(args: &Args) -> Result<(), String> {
+    let filter = args
+        .opt("match")
+        .or_else(|| args.pos(0))
+        .map(|s| s.to_ascii_lowercase());
+    let limit = args.opt_usize("limit", 100)?;
+    let mut procs = Vec::new();
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let (_, stdout, _) = run_cmd_capture("ps", &["-axo", "pid=,ppid=,rss=,%cpu=,comm=,args="])?;
+        for line in stdout.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() < 5 {
+                continue;
+            }
+            let pid = parts[0].parse::<u64>().unwrap_or(0);
+            let ppid = parts[1].parse::<u64>().unwrap_or(0);
+            let rss_kb = parts[2].parse::<u64>().unwrap_or(0);
+            let cpu = parts[3].parse::<f64>().unwrap_or(0.0);
+            let name = parts[4];
+            let cmd = parts[5..].join(" ");
+            if let Some(ref f) = filter {
+                if !name.to_ascii_lowercase().contains(f) && !cmd.to_ascii_lowercase().contains(f) {
+                    continue;
+                }
+            }
+            procs.push(Value::obj(vec![
+                ("pid", Value::uint(pid)),
+                ("ppid", Value::uint(ppid)),
+                ("rss_mb", Value::num(((rss_kb as f64 / 1024.0) * 10.0).round() / 10.0)),
+                ("cpu_pct", Value::num(cpu)),
+                ("name", Value::str_val(name)),
+                ("command", Value::str_val(cmd)),
+            ]));
+            if procs.len() >= limit {
+                break;
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let ps_cmd = "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,WorkingSetSize,CommandLine | ConvertTo-Json -Compress";
+        let (_, stdout, _) = run_cmd_capture(
+            "powershell.exe",
+            &["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+        )?;
+        if let Ok(parsed) = crate::json::parse(stdout.trim()) {
+            let items = match parsed {
+                Value::Array(a) => a,
+                other => vec![other],
+            };
+            for item in items {
+                let name = item.get("Name").and_then(|v| v.as_str()).unwrap_or("");
+                let cmd = item.get("CommandLine").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(ref f) = filter {
+                    if !name.to_ascii_lowercase().contains(f) && !cmd.to_ascii_lowercase().contains(f) {
+                        continue;
+                    }
+                }
+                procs.push(item);
+                if procs.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+
+    print_json(
+        &Value::obj(vec![
+            ("count", Value::uint(procs.len() as u64)),
+            ("processes", Value::Array(procs)),
+        ]),
+        !args.has("minify"),
+    );
+    Ok(())
+}
+
+fn cmd_kill(args: &Args) -> Result<(), String> {
+    let target = args.req_pos(0, "pid|:port|name")?;
+    let force = args.has("force");
+    let mut pids: Vec<u64> = Vec::new();
+
+    if let Some(port_s) = target.strip_prefix(':') {
+        let port: u16 = port_s.parse().map_err(|_| format!("invalid port '{target}'"))?;
+        for row in list_ports(Some(port))? {
+            if let Some(p) = row.get("pid").and_then(|v| v.as_f64()) {
+                let pid = p as u64;
+                if pid > 0 && !pids.contains(&pid) {
+                    pids.push(pid);
+                }
+            }
+        }
+    } else if let Ok(pid) = target.parse::<u64>() {
+        pids.push(pid);
+    } else {
+        #[cfg(not(target_os = "windows"))]
+        {
+            let (_, stdout, _) = run_cmd_capture("pgrep", &["-f", target])?;
+            let me = std::process::id() as u64;
+            for l in stdout.lines() {
+                if let Ok(pid) = l.trim().parse::<u64>() {
+                    if pid != me {
+                        pids.push(pid);
+                    }
+                }
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let (_, _, _) = run_cmd_capture("taskkill", &["/IM", target, "/F"])?;
+            print_json(
+                &Value::obj(vec![("ok", Value::Bool(true)), ("target", Value::str_val(target))]),
+                !args.has("minify"),
+            );
+            return Ok(());
+        }
+    }
+
+    let mut killed = Vec::new();
+    for pid in &pids {
+        let p_str = pid.to_string();
+        #[cfg(not(target_os = "windows"))]
+        let ok = run_cmd_capture("kill", &[if force { "-9" } else { "-15" }, &p_str])
+            .map(|(c, _, _)| c == 0)
+            .unwrap_or(false);
+        #[cfg(target_os = "windows")]
+        let ok = run_cmd_capture("taskkill", if force { &["/PID", &p_str, "/F"] } else { &["/PID", &p_str] })
+            .map(|(c, _, _)| c == 0)
+            .unwrap_or(false);
+        if ok {
+            killed.push(Value::uint(*pid));
+        }
+    }
+
+    print_json(
+        &Value::obj(vec![
+            ("target", Value::str_val(target)),
+            ("killed_pids", Value::Array(killed)),
+        ]),
+        !args.has("minify"),
+    );
+    Ok(())
+}
+
+fn cmd_info(args: &Args) -> Result<(), String> {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get() as u64)
+        .unwrap_or(1);
+    let mut pairs = vec![
+        ("os", Value::str_val(std::env::consts::OS)),
+        ("arch", Value::str_val(std::env::consts::ARCH)),
+        ("logical_cores", Value::uint(cores)),
+    ];
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok((0, out, _)) = run_cmd_capture("sw_vers", &["-productVersion"]) {
+            pairs.push(("os_version", Value::str_val(out.trim())));
+        }
+        if let Ok((0, out, _)) = run_cmd_capture("sysctl", &["-n", "machdep.cpu.brand_string"]) {
+            pairs.push(("cpu", Value::str_val(out.trim())));
+        }
+        if let Ok((0, out, _)) = run_cmd_capture("sysctl", &["-n", "hw.memsize"]) {
+            if let Ok(bytes) = out.trim().parse::<u64>() {
+                pairs.push(("ram_gb", Value::num((bytes as f64 / 1073741824.0 * 10.0).round() / 10.0)));
+            }
+        }
+        if let Ok((0, out, _)) = run_cmd_capture("hostname", &[]) {
+            pairs.push(("hostname", Value::str_val(out.trim())));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok((0, out, _)) = run_cmd_capture("hostname", &[]) {
+            pairs.push(("hostname", Value::str_val(out.trim())));
+        }
+    }
+
+    print_json(&Value::obj(pairs), !args.has("minify"));
+    Ok(())
+}
+
+fn cmd_settings(args: &Args) -> Result<(), String> {
+    let domain = args.req_pos(0, "domain_or_regkey")?;
+    let key = args.pos(1);
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd_args = vec!["read", domain];
+        if let Some(k) = key {
+            cmd_args.push(k);
+        }
+        let (code, stdout, stderr) = run_cmd_capture("defaults", &cmd_args)?;
+        if code != 0 {
+            return Err(format!("defaults read failed: {}", stderr.trim()));
+        }
+        print_json(
+            &Value::obj(vec![
+                ("domain", Value::str_val(domain)),
+                ("key", key.map(Value::str_val).unwrap_or(Value::Null)),
+                ("value", Value::str_val(stdout.trim())),
+            ]),
+            !args.has("minify"),
+        );
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd_args = vec!["query", domain];
+        if let Some(k) = key {
+            cmd_args.push("/v");
+            cmd_args.push(k);
+        }
+        let (code, stdout, stderr) = run_cmd_capture("reg", &cmd_args)?;
+        if code != 0 {
+            return Err(format!("reg query failed: {}", stderr.trim()));
+        }
+        print_json(
+            &Value::obj(vec![
+                ("key", Value::str_val(domain)),
+                ("value_name", key.map(Value::str_val).unwrap_or(Value::Null)),
+                ("output", Value::str_val(stdout.trim())),
+            ]),
+            !args.has("minify"),
+        );
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Err("settings reader is supported on macOS (defaults) and Windows (Registry)".to_string())
+    }
+}
