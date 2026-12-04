@@ -7,7 +7,7 @@ use crate::cli::{Args, print_json, read_input_string};
 use crate::json::Value;
 use crate::net;
 use crate::sys;
-use std::collections::BTreeMap;
+#[cfg(not(unix))]
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 
 pub fn cmd_bench(raw: &[String]) -> Result<(), String> {
     if raw.is_empty() || matches!(raw[0].as_str(), "help" | "--help" | "-h") {
-        println!(
+        crate::cli::write_stdout_line(
             "dakun bench [--runs 5] [--warmup 1] [--minify] -- <command...>
-  Benchmark any command natively and return min/p50/p95/p99/mean/stddev ms as JSON"
+  Benchmark any command natively and return min/p50/p95/p99/mean/stddev ms as JSON",
         );
         return Ok(());
     }
@@ -50,7 +50,7 @@ pub fn cmd_bench(raw: &[String]) -> Result<(), String> {
         }
     }
 
-    times_ms.sort_by(|a, b| a.total_cmp(b));
+    crate::cli::sort_by(&mut times_ms, |a, b| a.total_cmp(b));
     let n = times_ms.len() as f64;
     let mean = times_ms.iter().sum::<f64>() / n;
     let var = times_ms.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n;
@@ -104,49 +104,54 @@ fn split_command_args(raw: &[String]) -> (&[String], &[String]) {
 }
 
 fn run_one_cmd(cmd_slice: &[String]) -> Result<i32, String> {
-    let status = if cmd_slice.len() == 1 && cmd_slice[0].contains(' ') {
-        spawn_shell(&cmd_slice[0])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-    } else {
-        Command::new(&cmd_slice[0])
-            .args(&cmd_slice[1..])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
+    #[cfg(unix)]
+    {
+        let child = if cmd_slice.len() == 1 && cmd_slice[0].contains(' ') {
+            crate::cli::UnixChild::spawn("/bin/sh", &["-c", &cmd_slice[0]], false)?
+        } else {
+            let refs: Vec<&str> = cmd_slice[1..].iter().map(|s| s.as_str()).collect();
+            crate::cli::UnixChild::spawn(&cmd_slice[0], &refs, false)?
+        };
+        Ok(child.wait())
     }
-    .map_err(|e| format!("failed running '{}': {e}", cmd_slice[0]))?;
-    Ok(status.code().unwrap_or(-1))
+    #[cfg(not(unix))]
+    {
+        let status = if cmd_slice.len() == 1 && cmd_slice[0].contains(' ') {
+            spawn_shell(&cmd_slice[0])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+        } else {
+            Command::new(&cmd_slice[0])
+                .args(&cmd_slice[1..])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+        }
+        .map_err(|e| format!("failed running '{}': {e}", cmd_slice[0]))?;
+        Ok(status.code().unwrap_or(-1))
+    }
 }
 
+#[cfg(not(unix))]
 fn spawn_shell(cmdline: &str) -> Command {
-    #[cfg(target_os = "windows")]
-    {
-        let mut c = Command::new("cmd.exe");
-        c.args(["/C", cmdline]);
-        c
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let mut c = Command::new("/bin/sh");
-        c.args(["-c", cmdline]);
-        c
-    }
+    let mut c = Command::new("cmd.exe");
+    c.args(["/C", cmdline]);
+    c
 }
 
 // --- 2. dakun run (managed server + readiness wait + test + guaranteed teardown & hard timeout) ---
 
 pub fn cmd_run(raw: &[String]) -> Result<(), String> {
     if raw.is_empty() || matches!(raw[0].as_str(), "help" | "--help" | "-h") {
-        println!(
+        crate::cli::write_stdout_line(
             "dakun run [options] -- <command...>
   Run a command with a hard timeout OR manage a server lifecycle cleanly:
   --timeout <sec>       Hard timeout in seconds (default 60); kills process on expiry
   --kill-port <port>    Kill any stale listener on this port before starting
   --wait <url|port>     Start <command> in background, wait until URL/port is ready
   --wait-timeout <sec>  Max seconds to wait for readiness (default 30)
-  --then <shell_cmd>    Command to execute once --wait target is ready (tears down server after)"
+  --then <shell_cmd>    Command to execute once --wait target is ready (tears down server after)",
         );
         return Ok(());
     }
@@ -173,6 +178,9 @@ pub fn cmd_run(raw: &[String]) -> Result<(), String> {
     // Mode A: Managed background server + readiness poll + --then test command + teardown
     if let Some(wait_target) = args.opt("wait") {
         let mut server = start_child(cmd_slice, true)?;
+        #[cfg(unix)]
+        let srv_pid = server.pid as u32;
+        #[cfg(not(unix))]
         let srv_pid = server.id();
         let ready_res = wait_until_ready_or_exit(wait_target, wait_timeout_sec, &mut server);
         if let Err(e) = ready_res {
@@ -182,9 +190,14 @@ pub fn cmd_run(raw: &[String]) -> Result<(), String> {
         let ready_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
 
         let then_result = if let Some(then_cmd) = args.opt("then") {
-            let mut tc = spawn_shell(then_cmd);
-            tc.stdout(Stdio::piped()).stderr(Stdio::piped());
-            let child = tc.spawn().map_err(|e| format!("failed spawning --then: {e}"))?;
+            #[cfg(unix)]
+            let child = crate::cli::UnixChild::spawn("/bin/sh", &["-c", then_cmd], true)?;
+            #[cfg(not(unix))]
+            let child = {
+                let mut tc = spawn_shell(then_cmd);
+                tc.stdout(Stdio::piped()).stderr(Stdio::piped());
+                tc.spawn().map_err(|e| format!("failed spawning --then: {e}"))?
+            };
             let (code, timed_out, stdout, stderr) = wait_with_timeout(child, timeout_sec)?;
             Some((code, timed_out, stdout, stderr))
         } else {
@@ -252,6 +265,17 @@ pub fn cmd_run(raw: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn start_child(cmd_slice: &[String], silence_stdio: bool) -> Result<crate::cli::UnixChild, String> {
+    if cmd_slice.len() == 1 && cmd_slice[0].contains(' ') {
+        crate::cli::UnixChild::spawn("/bin/sh", &["-c", &cmd_slice[0]], !silence_stdio)
+    } else {
+        let refs: Vec<&str> = cmd_slice[1..].iter().map(|s| s.as_str()).collect();
+        crate::cli::UnixChild::spawn(&cmd_slice[0], &refs, !silence_stdio)
+    }
+}
+
+#[cfg(not(unix))]
 fn start_child(cmd_slice: &[String], silence_stdio: bool) -> Result<Child, String> {
     let mut cmd = if cmd_slice.len() == 1 && cmd_slice[0].contains(' ') {
         spawn_shell(&cmd_slice[0])
@@ -269,8 +293,31 @@ fn start_child(cmd_slice: &[String], silence_stdio: bool) -> Result<Child, Strin
         .map_err(|e| format!("failed spawning '{}': {e}", cmd_slice[0]))
 }
 
+#[cfg(unix)]
+fn wait_until_ready_or_exit(target: &str, timeout_sec: u64, server: &mut crate::cli::UnixChild) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(timeout_sec.max(1));
+    let mut sleep_ms = 20u64;
+    loop {
+        if let Some(code) = server.try_wait() {
+            return Err(format!(
+                "server exited prematurely (code {code}) before '{target}' became ready"
+            ));
+        }
+        if net::probe_ready_once(target) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("timed out after {timeout_sec}s waiting for '{target}'"));
+        }
+        crate::cli::sleep_ms(sleep_ms);
+        sleep_ms = (sleep_ms * 2).min(150);
+    }
+}
+
+#[cfg(not(unix))]
 fn wait_until_ready_or_exit(target: &str, timeout_sec: u64, server: &mut Child) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(timeout_sec.max(1));
+    let mut sleep_ms = 20u64;
     loop {
         if let Ok(Some(status)) = server.try_wait() {
             return Err(format!(
@@ -284,10 +331,54 @@ fn wait_until_ready_or_exit(target: &str, timeout_sec: u64, server: &mut Child) 
         if Instant::now() >= deadline {
             return Err(format!("timed out after {timeout_sec}s waiting for '{target}'"));
         }
-        std::thread::sleep(Duration::from_millis(150));
+        crate::cli::sleep_ms(sleep_ms);
+        sleep_ms = (sleep_ms * 2).min(150);
     }
 }
 
+#[cfg(unix)]
+fn wait_with_timeout(mut child: crate::cli::UnixChild, timeout_sec: u64) -> Result<(i32, bool, String, String), String> {
+    let deadline = Instant::now() + Duration::from_secs(timeout_sec.max(1));
+    let mut out_bytes = Vec::new();
+    let mut err_bytes = Vec::new();
+
+    loop {
+        if child.stdout_fd >= 0 || child.stderr_fd >= 0 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let wait_ms = rem.as_millis().min(20) as i32;
+            crate::cli::unix_drain_pipes(&mut child.stdout_fd, &mut child.stderr_fd, wait_ms, &mut out_bytes, &mut err_bytes);
+        }
+
+        if let Some(code) = child.try_wait() {
+            while child.stdout_fd >= 0 || child.stderr_fd >= 0 {
+                crate::cli::unix_drain_pipes(&mut child.stdout_fd, &mut child.stderr_fd, 0, &mut out_bytes, &mut err_bytes);
+                if child.stdout_fd >= 0 || child.stderr_fd >= 0 {
+                    child.close_pipes();
+                }
+            }
+            return Ok((
+                code,
+                false,
+                String::from_utf8_lossy(&out_bytes).into_owned(),
+                String::from_utf8_lossy(&err_bytes).into_owned(),
+            ));
+        }
+        if Instant::now() >= deadline {
+            kill_child(&mut child);
+            return Ok((
+                -1,
+                true,
+                String::from_utf8_lossy(&out_bytes).into_owned(),
+                String::from_utf8_lossy(&err_bytes).into_owned(),
+            ));
+        }
+        if child.stdout_fd < 0 && child.stderr_fd < 0 {
+            crate::cli::sleep_ms(1);
+        }
+    }
+}
+
+#[cfg(not(unix))]
 fn wait_with_timeout(mut child: Child, timeout_sec: u64) -> Result<(i32, bool, String, String), String> {
     let deadline = Instant::now() + Duration::from_secs(timeout_sec.max(1));
     let mut out_pipe = child.stdout.take();
@@ -309,6 +400,7 @@ fn wait_with_timeout(mut child: Child, timeout_sec: u64) -> Result<(i32, bool, S
     });
 
     let mut timed_out = false;
+    let mut poll_ms = 1u64;
     let code = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status.code().unwrap_or(-1),
@@ -318,7 +410,8 @@ fn wait_with_timeout(mut child: Child, timeout_sec: u64) -> Result<(i32, bool, S
                     kill_child(&mut child);
                     break -1;
                 }
-                std::thread::sleep(Duration::from_millis(40));
+                crate::cli::sleep_ms(poll_ms);
+                poll_ms = (poll_ms * 2).min(20);
             }
             Err(e) => return Err(format!("wait failed: {e}")),
         }
@@ -329,24 +422,28 @@ fn wait_with_timeout(mut child: Child, timeout_sec: u64) -> Result<(i32, bool, S
     Ok((code, timed_out, stdout, stderr))
 }
 
+#[cfg(unix)]
+fn kill_child(child: &mut crate::cli::UnixChild) {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let pid_s = child.pid.to_string();
+    if let Ok(pk) = crate::cli::UnixChild::spawn("pkill", &["-9", "-P", &pid_s], false) {
+        let _ = pk.wait();
+    }
+    unsafe { kill(child.pid, 9) };
+    child.close_pipes();
+    let _ = child.wait();
+}
+
+#[cfg(not(unix))]
 fn kill_child(child: &mut Child) {
     let pid = child.id();
-    #[cfg(target_os = "windows")]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = Command::new("pkill")
-            .args(["-9", "-P", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
+    let _ = Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -364,9 +461,9 @@ fn trim_output(s: &str, max_chars: usize) -> String {
 
 pub fn cmd_log(args: &Args) -> Result<(), String> {
     if args.has("help") || args.pos(0) == Some("help") {
-        println!(
+        crate::cli::write_stdout_line(
             "dakun log [file] [--match text] [--context 2] [--limit 30]
-  Extract and deduplicate errors, panics, failures, and warnings from noisy logs into compact JSON"
+  Extract and deduplicate errors, panics, failures, and warnings from noisy logs into compact JSON",
         );
         return Ok(());
     }
@@ -380,8 +477,8 @@ pub fn cmd_log(args: &Args) -> Result<(), String> {
     let text = read_input_string(file)?;
     let lines: Vec<&str> = text.lines().collect();
 
-    // Map normalized signature -> (count, first_line, last_line, sample_block)
-    let mut groups: BTreeMap<String, (u64, usize, usize, Vec<String>)> = BTreeMap::new();
+    // List of (normalized signature, count, first_line, last_line, sample_block)
+    let mut groups: Vec<(String, u64, usize, usize, Vec<String>)> = Vec::new();
     let mut total_matches = 0u64;
 
     for (idx, &line) in lines.iter().enumerate() {
@@ -396,21 +493,19 @@ pub fn cmd_log(args: &Args) -> Result<(), String> {
         }
         total_matches += 1;
         let sig = normalize_log_signature(line);
-        let entry = groups.entry(sig).or_insert_with(|| {
+        if let Some(entry) = groups.iter_mut().find(|g| g.0 == sig) {
+            entry.1 += 1;
+            entry.3 = idx + 1;
+        } else {
             let start = idx.saturating_sub(context);
             let end = (idx + context + 1).min(lines.len());
             let snippet: Vec<String> = lines[start..end].iter().map(|s| s.to_string()).collect();
-            (0, idx + 1, idx + 1, snippet)
-        });
-        entry.0 += 1;
-        entry.2 = idx + 1;
+            groups.push((sig, 1, idx + 1, idx + 1, snippet));
+        }
     }
 
-    let mut ranked: Vec<(String, u64, usize, usize, Vec<String>)> = groups
-        .into_iter()
-        .map(|(sig, (cnt, first, last, snip))| (sig, cnt, first, last, snip))
-        .collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+    let mut ranked = groups;
+    crate::cli::sort_by(&mut ranked, |a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
     ranked.truncate(limit);
 
     let items: Vec<Value> = ranked

@@ -34,14 +34,30 @@ pub fn base64_encode(data: &[u8]) -> String {
     out
 }
 
+const CRC32_TABLE: [u32; 256] = {
+    let mut tbl = [0u32; 256];
+    let mut i = 0u32;
+    while i < 256 {
+        let mut c = i;
+        let mut k = 0;
+        while k < 8 {
+            c = if (c & 1) != 0 {
+                (c >> 1) ^ 0xEDB8_8320
+            } else {
+                c >> 1
+            };
+            k += 1;
+        }
+        tbl[i as usize] = c;
+        i += 1;
+    }
+    tbl
+};
+
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+        crc = (crc >> 8) ^ CRC32_TABLE[((crc ^ b as u32) & 0xFF) as usize];
     }
     !crc
 }
@@ -65,6 +81,25 @@ pub fn shannon_entropy(data: &[u8]) -> f64 {
     ent
 }
 
+/// Build the 1 or 2 padded tail blocks for MD/SHA-style 64-byte block hashes without cloning `data`.
+fn tail_blocks(rem: &[u8], bit_len: u64, big_endian_len: bool) -> ([[u8; 64]; 2], usize) {
+    let mut tail = [[0u8; 64]; 2];
+    tail[0][..rem.len()].copy_from_slice(rem);
+    tail[0][rem.len()] = 0x80;
+    let len_bytes = if big_endian_len {
+        bit_len.to_be_bytes()
+    } else {
+        bit_len.to_le_bytes()
+    };
+    if rem.len() < 56 {
+        tail[0][56..64].copy_from_slice(&len_bytes);
+        (tail, 1)
+    } else {
+        tail[1][56..64].copy_from_slice(&len_bytes);
+        (tail, 2)
+    }
+}
+
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
@@ -82,15 +117,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
     ];
-    let bit_len = (data.len() as u64) * 8;
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    for block in msg.chunks_exact(64) {
+    let mut compress = |block: &[u8]| {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -132,6 +159,16 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
         for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
             *slot = slot.wrapping_add(delta);
         }
+    };
+
+    let chunks = data.chunks_exact(64);
+    let rem = chunks.remainder();
+    for block in chunks {
+        compress(block);
+    }
+    let (tail, ntail) = tail_blocks(rem, (data.len() as u64) * 8, true);
+    for b in &tail[..ntail] {
+        compress(b);
     }
 
     let mut out = [0u8; 32];
@@ -143,15 +180,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 
 pub fn sha1(data: &[u8]) -> [u8; 20] {
     let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
-    let bit_len = (data.len() as u64) * 8;
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    for block in msg.chunks_exact(64) {
+    let mut compress = |block: &[u8]| {
         let mut w = [0u32; 80];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -187,6 +216,16 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
         for (slot, delta) in h.iter_mut().zip([a, b, c, d, e]) {
             *slot = slot.wrapping_add(delta);
         }
+    };
+
+    let chunks = data.chunks_exact(64);
+    let rem = chunks.remainder();
+    for block in chunks {
+        compress(block);
+    }
+    let (tail, ntail) = tail_blocks(rem, (data.len() as u64) * 8, true);
+    for b in &tail[..ntail] {
+        compress(b);
     }
 
     let mut out = [0u8; 20];
@@ -214,20 +253,9 @@ pub fn md5(data: &[u8]) -> [u8; 16] {
         0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
         0xeb86d391,
     ];
-    let mut a0 = 0x67452301u32;
-    let mut b0 = 0xefcdab89u32;
-    let mut c0 = 0x98badcfeu32;
-    let mut d0 = 0x10325476u32;
+    let (mut a0, mut b0, mut c0, mut d0) = (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
 
-    let bit_len = (data.len() as u64) * 8;
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_le_bytes());
-
-    for block in msg.chunks_exact(64) {
+    let mut compress = |block: &[u8]| {
         let mut m = [0u32; 16];
         for i in 0..16 {
             m[i] = u32::from_le_bytes([
@@ -255,6 +283,16 @@ pub fn md5(data: &[u8]) -> [u8; 16] {
         b0 = b0.wrapping_add(b);
         c0 = c0.wrapping_add(c);
         d0 = d0.wrapping_add(d);
+    };
+
+    let chunks = data.chunks_exact(64);
+    let rem = chunks.remainder();
+    for block in chunks {
+        compress(block);
+    }
+    let (tail, ntail) = tail_blocks(rem, (data.len() as u64) * 8, false);
+    for b in &tail[..ntail] {
+        compress(b);
     }
 
     let mut out = [0u8; 16];

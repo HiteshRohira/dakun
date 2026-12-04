@@ -32,14 +32,14 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
         "path" => cmd_path(args),
         "doctor" => cmd_doctor(args),
         "help" | "--help" | "-h" => {
-            println!(
+            crate::cli::write_stdout_line(
                 "dakun env <subcommand>
   list                         Show all managed/known tools and their resolved locations
   which <tool>                 Resolve tool in ~/.dakun/tools or system PATH (skips Windows stubs)
   ensure <tool>                Install/cache portable tool (rg, ffmpeg, adb, jadx, 7z, gh, sqlite3)
   dotenv [file] [--example ex] Secret-safe .env audit (masked previews, never prints raw secret values)
   path                         Print ~/.dakun/tools/bin directory for PATH export
-  doctor                       Full environment diagnostic (OS, PATH, tools, Windows policy/stub checks)"
+  doctor                       Full environment diagnostic (OS, PATH, tools, Windows policy/stub checks)",
             );
             Ok(())
         }
@@ -48,9 +48,9 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
 }
 
 pub fn dakun_tools_dir() -> PathBuf {
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_else(|_| ".".to_string());
+    let home = crate::cli::env_var("HOME")
+        .or_else(|| crate::cli::env_var("USERPROFILE"))
+        .unwrap_or_else(|| ".".to_string());
     PathBuf::from(home).join(".dakun").join("tools")
 }
 
@@ -61,6 +61,11 @@ pub fn dakun_bin_dir() -> PathBuf {
 /// Resolve a tool executable, checking ~/.dakun/tools first, then system PATH,
 /// then common WinGet / Homebrew locations (fixing stale Windows PATH!).
 pub fn resolve_tool(name: &str) -> Option<String> {
+    let path_var = crate::cli::env_var("PATH");
+    resolve_tool_with_path(name, path_var.as_deref())
+}
+
+fn resolve_tool_with_path(name: &str, path_var: Option<&str>) -> Option<String> {
     let exe_names: Vec<String> = if cfg!(target_os = "windows") {
         vec![format!("{name}.exe"), format!("{name}.cmd"), name.to_string()]
     } else {
@@ -83,7 +88,7 @@ pub fn resolve_tool(name: &str) -> Option<String> {
     }
 
     // 2. Check PATH
-    if let Ok(path_var) = std::env::var("PATH") {
+    if let Some(path_var) = path_var {
         let sep = if cfg!(target_os = "windows") { ';' } else { ':' };
         for dir in path_var.split(sep) {
             if dir.is_empty() {
@@ -152,9 +157,10 @@ fn find_exe_recursive(dir: &Path, names: &[String], depth: usize) -> Option<Path
 }
 
 fn cmd_list(args: &Args) -> Result<(), String> {
+    let path_var = crate::cli::env_var("PATH");
     let mut rows = Vec::new();
     for &t in MANAGED_TOOLS {
-        let resolved = resolve_tool(t);
+        let resolved = resolve_tool_with_path(t, path_var.as_deref());
         let source = match &resolved {
             Some(p) if p.contains(".dakun") => "dakun-cache",
             Some(_) => "system",
@@ -181,7 +187,7 @@ fn cmd_which(args: &Args) -> Result<(), String> {
     match resolve_tool(name) {
         Some(p) => {
             if args.has("raw") {
-                println!("{p}");
+                crate::cli::write_stdout_line(&p);
             } else {
                 print_json(
                     &Value::obj(vec![
@@ -203,7 +209,7 @@ fn cmd_path(args: &Args) -> Result<(), String> {
     if args.has("json") {
         print_json(&Value::obj(vec![("bin_dir", Value::str_val(p.to_string_lossy()))]), !args.has("minify"));
     } else {
-        println!("{}", p.to_string_lossy());
+        crate::cli::write_stdout_line(&p.to_string_lossy());
     }
     Ok(())
 }
@@ -328,10 +334,11 @@ fn cmd_ensure(args: &Args) -> Result<(), String> {
 }
 
 pub fn cmd_doctor(args: &Args) -> Result<(), String> {
+    let path_var = crate::cli::env_var("PATH");
     let mut available = Vec::new();
     let mut missing = Vec::new();
     for &t in MANAGED_TOOLS {
-        if let Some(p) = resolve_tool(t) {
+        if let Some(p) = resolve_tool_with_path(t, path_var.as_deref()) {
             available.push(Value::obj(vec![
                 ("tool", Value::str_val(t)),
                 ("path", Value::str_val(p)),

@@ -14,14 +14,14 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
         "capture" => cmd_capture(args),
         "record" => cmd_record(args),
         "help" | "--help" | "-h" => {
-            println!(
+            crate::cli::write_stdout_line(
                 "dakun screen <subcommand>
   displays                     List connected and virtual displays with exact bounds
   windows [--app name]         List visible desktop windows (ID, app, title, PID, bounds)
   focus <app_or_title>         Bring application or window to front
   move <app> --box x,y,w,h     Move and resize an application's front window
   capture -o <out.png>         Capture display (--display N), window (--window ID), or region (--box x,y,w,h)
-  record -o <out.mp4> --duration 5  Bounded screen recording via FFmpeg"
+  record -o <out.mp4> --duration 5  Bounded screen recording via FFmpeg",
             );
             Ok(())
         }
@@ -29,11 +29,13 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
     }
 }
 
-// --- Native macOS CoreGraphics FFI (zero subprocess overhead!) ---
+// --- Lazy macOS CoreGraphics + CoreFoundation FFI (zero launch-time dyld cost!) ---
 #[cfg(target_os = "macos")]
 mod mac_cg {
+    use crate::dylib::Lib;
     use crate::json::Value;
     use std::ffi::c_void;
+    use std::sync::atomic::{AtomicPtr, Ordering};
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -54,31 +56,52 @@ mod mac_cg {
         size: CGSize,
     }
 
-    #[link(name = "CoreGraphics", kind = "framework")]
-    unsafe extern "C" {
-        fn CGGetActiveDisplayList(max_displays: u32, active_displays: *mut u32, display_count: *mut u32) -> i32;
-        fn CGDisplayBounds(display: u32) -> CGRect;
-        fn CGDisplayPixelsWide(display: u32) -> usize;
-        fn CGDisplayPixelsHigh(display: u32) -> usize;
-        fn CGMainDisplayID() -> u32;
-        fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *const c_void;
+    struct CgFns {
+        get_active_displays: unsafe extern "C" fn(u32, *mut u32, *mut u32) -> i32,
+        display_bounds: unsafe extern "C" fn(u32) -> CGRect,
+        display_px_wide: unsafe extern "C" fn(u32) -> usize,
+        display_px_high: unsafe extern "C" fn(u32) -> usize,
+        main_display_id: unsafe extern "C" fn() -> u32,
+        window_list_copy: unsafe extern "C" fn(u32, u32) -> *const c_void,
+
+        cf_array_count: unsafe extern "C" fn(*const c_void) -> isize,
+        cf_array_at: unsafe extern "C" fn(*const c_void, isize) -> *const c_void,
+        cf_dict_get: unsafe extern "C" fn(*const c_void, *const c_void) -> *const c_void,
+        cf_str_create: unsafe extern "C" fn(*const c_void, *const u8, isize, u32, u8) -> *const c_void,
+        cf_str_get_cstr: unsafe extern "C" fn(*const c_void, *mut u8, isize, u32) -> u8,
+        cf_num_get_val: unsafe extern "C" fn(*const c_void, isize, *mut c_void) -> u8,
+        cf_release: unsafe extern "C" fn(*const c_void),
     }
 
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        fn CFArrayGetCount(arr: *const c_void) -> isize;
-        fn CFArrayGetValueAtIndex(arr: *const c_void, idx: isize) -> *const c_void;
-        fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
-        fn CFStringCreateWithBytes(
-            alloc: *const c_void,
-            bytes: *const u8,
-            num_bytes: isize,
-            encoding: u32,
-            is_external: u8,
-        ) -> *const c_void;
-        fn CFStringGetCString(s: *const c_void, buf: *mut u8, buf_size: isize, encoding: u32) -> u8;
-        fn CFNumberGetValue(num: *const c_void, the_type: isize, value_ptr: *mut c_void) -> u8;
-        fn CFRelease(cf: *const c_void);
+    static CG: AtomicPtr<CgFns> = AtomicPtr::new(std::ptr::null_mut());
+
+    fn cg() -> Option<&'static CgFns> {
+        let p = CG.load(Ordering::Acquire);
+        if !p.is_null() {
+            return Some(unsafe { &*p });
+        }
+        let cg = Lib::open("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics").ok()?;
+        let cf = Lib::open("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation").ok()?;
+        let fns = Box::into_raw(Box::new(unsafe {
+            CgFns {
+                get_active_displays: cg.sym(b"CGGetActiveDisplayList\0").ok()?,
+                display_bounds: cg.sym(b"CGDisplayBounds\0").ok()?,
+                display_px_wide: cg.sym(b"CGDisplayPixelsWide\0").ok()?,
+                display_px_high: cg.sym(b"CGDisplayPixelsHigh\0").ok()?,
+                main_display_id: cg.sym(b"CGMainDisplayID\0").ok()?,
+                window_list_copy: cg.sym(b"CGWindowListCopyWindowInfo\0").ok()?,
+
+                cf_array_count: cf.sym(b"CFArrayGetCount\0").ok()?,
+                cf_array_at: cf.sym(b"CFArrayGetValueAtIndex\0").ok()?,
+                cf_dict_get: cf.sym(b"CFDictionaryGetValue\0").ok()?,
+                cf_str_create: cf.sym(b"CFStringCreateWithBytes\0").ok()?,
+                cf_str_get_cstr: cf.sym(b"CFStringGetCString\0").ok()?,
+                cf_num_get_val: cf.sym(b"CFNumberGetValue\0").ok()?,
+                cf_release: cf.sym(b"CFRelease\0").ok()?,
+            }
+        }));
+        CG.store(fns, Ordering::Release);
+        Some(unsafe { &*fns })
     }
 
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
@@ -87,9 +110,9 @@ mod mac_cg {
     const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
     const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
 
-    fn cf_str(s: &str) -> *const c_void {
+    fn cf_str(f: &CgFns, s: &str) -> *const c_void {
         unsafe {
-            CFStringCreateWithBytes(
+            (f.cf_str_create)(
                 std::ptr::null(),
                 s.as_ptr(),
                 s.len() as isize,
@@ -99,12 +122,12 @@ mod mac_cg {
         }
     }
 
-    fn read_cf_string(ptr: *const c_void) -> Option<String> {
+    fn read_cf_string(f: &CgFns, ptr: *const c_void) -> Option<String> {
         if ptr.is_null() {
             return None;
         }
         let mut buf = [0u8; 512];
-        let ok = unsafe { CFStringGetCString(ptr, buf.as_mut_ptr(), buf.len() as isize, K_CF_STRING_ENCODING_UTF8) };
+        let ok = unsafe { (f.cf_str_get_cstr)(ptr, buf.as_mut_ptr(), buf.len() as isize, K_CF_STRING_ENCODING_UTF8) };
         if ok == 0 {
             return None;
         }
@@ -112,37 +135,38 @@ mod mac_cg {
         Some(String::from_utf8_lossy(&buf[..end]).into_owned())
     }
 
-    fn read_cf_i64(ptr: *const c_void) -> Option<i64> {
+    fn read_cf_i64(f: &CgFns, ptr: *const c_void) -> Option<i64> {
         if ptr.is_null() {
             return None;
         }
         let mut out: i64 = 0;
-        let ok = unsafe { CFNumberGetValue(ptr, K_CF_NUMBER_SINT64_TYPE, (&mut out as *mut i64).cast()) };
+        let ok = unsafe { (f.cf_num_get_val)(ptr, K_CF_NUMBER_SINT64_TYPE, (&mut out as *mut i64).cast()) };
         if ok != 0 { Some(out) } else { None }
     }
 
-    fn read_cf_f64(ptr: *const c_void) -> Option<f64> {
+    fn read_cf_f64(f: &CgFns, ptr: *const c_void) -> Option<f64> {
         if ptr.is_null() {
             return None;
         }
         let mut out: f64 = 0.0;
-        let ok = unsafe { CFNumberGetValue(ptr, K_CF_NUMBER_FLOAT64_TYPE, (&mut out as *mut f64).cast()) };
+        let ok = unsafe { (f.cf_num_get_val)(ptr, K_CF_NUMBER_FLOAT64_TYPE, (&mut out as *mut f64).cast()) };
         if ok != 0 { Some(out) } else { None }
     }
 
     pub fn displays() -> Vec<Value> {
+        let Some(f) = cg() else { return Vec::new(); };
         let mut ids = [0u32; 16];
         let mut count = 0u32;
-        let main_id = unsafe { CGMainDisplayID() };
-        let rc = unsafe { CGGetActiveDisplayList(16, ids.as_mut_ptr(), &mut count) };
+        let main_id = unsafe { (f.main_display_id)() };
+        let rc = unsafe { (f.get_active_displays)(16, ids.as_mut_ptr(), &mut count) };
         if rc != 0 {
             return Vec::new();
         }
         let mut out = Vec::new();
         for &id in &ids[..count as usize] {
-            let b = unsafe { CGDisplayBounds(id) };
-            let pw = unsafe { CGDisplayPixelsWide(id) };
-            let ph = unsafe { CGDisplayPixelsHigh(id) };
+            let b = unsafe { (f.display_bounds)(id) };
+            let pw = unsafe { (f.display_px_wide)(id) };
+            let ph = unsafe { (f.display_px_high)(id) };
             out.push(Value::obj(vec![
                 ("id", Value::uint(id as u64)),
                 ("is_main", Value::Bool(id == main_id)),
@@ -158,8 +182,9 @@ mod mac_cg {
     }
 
     pub fn windows(filter_app: Option<&str>) -> Vec<Value> {
+        let Some(f) = cg() else { return Vec::new(); };
         let arr = unsafe {
-            CGWindowListCopyWindowInfo(
+            (f.window_list_copy)(
                 K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
                 0,
             )
@@ -167,46 +192,46 @@ mod mac_cg {
         if arr.is_null() {
             return Vec::new();
         }
-        let k_owner = cf_str("kCGWindowOwnerName");
-        let k_name = cf_str("kCGWindowName");
-        let k_pid = cf_str("kCGWindowOwnerPID");
-        let k_num = cf_str("kCGWindowNumber");
-        let k_layer = cf_str("kCGWindowLayer");
-        let k_bounds = cf_str("kCGWindowBounds");
-        let k_x = cf_str("X");
-        let k_y = cf_str("Y");
-        let k_w = cf_str("Width");
-        let k_h = cf_str("Height");
+        let k_owner = cf_str(f, "kCGWindowOwnerName");
+        let k_name = cf_str(f, "kCGWindowName");
+        let k_pid = cf_str(f, "kCGWindowOwnerPID");
+        let k_num = cf_str(f, "kCGWindowNumber");
+        let k_layer = cf_str(f, "kCGWindowLayer");
+        let k_bounds = cf_str(f, "kCGWindowBounds");
+        let k_x = cf_str(f, "X");
+        let k_y = cf_str(f, "Y");
+        let k_w = cf_str(f, "Width");
+        let k_h = cf_str(f, "Height");
 
         let filter_lc = filter_app.map(|s| s.to_ascii_lowercase());
-        let count = unsafe { CFArrayGetCount(arr) };
+        let count = unsafe { (f.cf_array_count)(arr) };
         let mut out = Vec::new();
 
         for i in 0..count {
-            let dict = unsafe { CFArrayGetValueAtIndex(arr, i) };
+            let dict = unsafe { (f.cf_array_at)(arr, i) };
             if dict.is_null() {
                 continue;
             }
-            let layer = read_cf_i64(unsafe { CFDictionaryGetValue(dict, k_layer) }).unwrap_or(0);
+            let layer = read_cf_i64(f, unsafe { (f.cf_dict_get)(dict, k_layer) }).unwrap_or(0);
             if layer != 0 {
                 continue;
             }
-            let owner = read_cf_string(unsafe { CFDictionaryGetValue(dict, k_owner) }).unwrap_or_default();
-            let title = read_cf_string(unsafe { CFDictionaryGetValue(dict, k_name) }).unwrap_or_default();
-            if let Some(ref f) = filter_lc {
-                if !owner.to_ascii_lowercase().contains(f) && !title.to_ascii_lowercase().contains(f) {
+            let owner = read_cf_string(f, unsafe { (f.cf_dict_get)(dict, k_owner) }).unwrap_or_default();
+            let title = read_cf_string(f, unsafe { (f.cf_dict_get)(dict, k_name) }).unwrap_or_default();
+            if let Some(ref f_str) = filter_lc {
+                if !owner.to_ascii_lowercase().contains(f_str) && !title.to_ascii_lowercase().contains(f_str) {
                     continue;
                 }
             }
-            let pid = read_cf_i64(unsafe { CFDictionaryGetValue(dict, k_pid) }).unwrap_or(0);
-            let wid = read_cf_i64(unsafe { CFDictionaryGetValue(dict, k_num) }).unwrap_or(0);
-            let bdict = unsafe { CFDictionaryGetValue(dict, k_bounds) };
+            let pid = read_cf_i64(f, unsafe { (f.cf_dict_get)(dict, k_pid) }).unwrap_or(0);
+            let wid = read_cf_i64(f, unsafe { (f.cf_dict_get)(dict, k_num) }).unwrap_or(0);
+            let bdict = unsafe { (f.cf_dict_get)(dict, k_bounds) };
             let (x, y, w, h) = if !bdict.is_null() {
                 (
-                    read_cf_f64(unsafe { CFDictionaryGetValue(bdict, k_x) }).unwrap_or(0.0),
-                    read_cf_f64(unsafe { CFDictionaryGetValue(bdict, k_y) }).unwrap_or(0.0),
-                    read_cf_f64(unsafe { CFDictionaryGetValue(bdict, k_w) }).unwrap_or(0.0),
-                    read_cf_f64(unsafe { CFDictionaryGetValue(bdict, k_h) }).unwrap_or(0.0),
+                    read_cf_f64(f, unsafe { (f.cf_dict_get)(bdict, k_x) }).unwrap_or(0.0),
+                    read_cf_f64(f, unsafe { (f.cf_dict_get)(bdict, k_y) }).unwrap_or(0.0),
+                    read_cf_f64(f, unsafe { (f.cf_dict_get)(bdict, k_w) }).unwrap_or(0.0),
+                    read_cf_f64(f, unsafe { (f.cf_dict_get)(bdict, k_h) }).unwrap_or(0.0),
                 )
             } else {
                 (0.0, 0.0, 0.0, 0.0)
@@ -229,7 +254,7 @@ mod mac_cg {
         unsafe {
             for k in [k_owner, k_name, k_pid, k_num, k_layer, k_bounds, k_x, k_y, k_w, k_h, arr] {
                 if !k.is_null() {
-                    CFRelease(k);
+                    (f.cf_release)(k);
                 }
             }
         }
@@ -377,6 +402,10 @@ fn cmd_focus(args: &Args) -> Result<(), String> {
     let app = args.req_pos(0, "app_or_title")?;
     #[cfg(target_os = "macos")]
     {
+        if let Ok((0, _, _)) = run_cmd_capture("open", &["-a", app]) {
+            print_json(&Value::obj(vec![("ok", Value::Bool(true)), ("app", Value::str_val(app))]), !args.has("minify"));
+            return Ok(());
+        }
         let script = format!("tell application \"{}\" to activate", app.replace('"', "\\\""));
         let (code, _, stderr) = run_cmd_capture("osascript", &["-e", &script])?;
         if code != 0 {
@@ -478,6 +507,10 @@ fn cmd_capture(args: &Args) -> Result<(), String> {
 }
 
 fn cmd_record(args: &Args) -> Result<(), String> {
+    if args.has("help") {
+        crate::cli::write_stdout_line("usage: dakun screen record -o <out.mp4> [--duration 5] [--fps 30] [--display 1:none]");
+        return Ok(());
+    }
     let out_path = args.opt("out").ok_or_else(|| "missing --out <out.mp4>".to_string())?;
     let dur = args.opt("duration").unwrap_or("5");
     let fps = args.opt("fps").unwrap_or("30");

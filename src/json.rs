@@ -1,6 +1,5 @@
 //! Pure-Rust RFC 8259 JSON AST, parser, serializer, diff, and jq-like query engine.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -14,12 +13,22 @@ pub enum Value {
 }
 
 impl Value {
+    #[inline(never)]
     pub fn obj(pairs: Vec<(&str, Value)>) -> Self {
-        Value::Object(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+        let mut out = Vec::with_capacity(pairs.len());
+        for (k, v) in pairs {
+            out.push((k.to_string(), v));
+        }
+        Value::Object(out)
     }
 
-    pub fn str_val(s: impl Into<String>) -> Self {
-        Value::String(s.into())
+    pub fn str_val(s: impl AsRef<str>) -> Self {
+        Self::from_str_slice(s.as_ref())
+    }
+
+    #[inline(never)]
+    fn from_str_slice(s: &str) -> Self {
+        Value::String(s.to_string())
     }
 
     pub fn num(n: f64) -> Self {
@@ -92,22 +101,30 @@ impl Value {
         match self {
             Value::Array(arr) => Value::Array(arr.iter().map(|v| v.sort_keys()).collect()),
             Value::Object(entries) => {
-                let mut map: BTreeMap<String, Value> = BTreeMap::new();
+                let mut sorted: Vec<(String, Value)> = Vec::with_capacity(entries.len());
                 for (k, v) in entries {
-                    map.insert(k.clone(), v.sort_keys());
+                    let sv = v.sort_keys();
+                    if let Some(slot) = sorted.iter_mut().find(|(ek, _)| ek == k) {
+                        slot.1 = sv;
+                    } else {
+                        sorted.push((k.clone(), sv));
+                    }
                 }
-                Value::Object(map.into_iter().collect())
+                crate::cli::sort_by(&mut sorted, |a, b| a.0.cmp(&b.0));
+                Value::Object(sorted)
             }
             other => other.clone(),
         }
     }
 
+    #[inline(never)]
     pub fn to_compact_string(&self) -> String {
         let mut out = String::new();
         self.write_json(&mut out, false, 0);
         out
     }
 
+    #[inline(never)]
     pub fn to_pretty_string(&self) -> String {
         let mut out = String::new();
         self.write_json(&mut out, true, 0);
@@ -486,7 +503,7 @@ fn eval_stage(val: &Value, stage: &str, out: &mut Vec<Value>) -> Result<(), Stri
         "keys" => match val {
             Value::Object(o) => {
                 let mut ks: Vec<String> = o.iter().map(|(k, _)| k.clone()).collect();
-                ks.sort();
+                crate::cli::sort_by(&mut ks, |a, b| a.cmp(b));
                 out.push(Value::Array(ks.into_iter().map(Value::String).collect()));
             }
             Value::Array(a) => {
@@ -731,7 +748,7 @@ pub fn diff(a: &Value, b: &Value, prefix: &str, out: &mut Vec<Value>) {
                     keys.push(k.as_str());
                 }
             }
-            keys.sort();
+            crate::cli::sort_by(&mut keys, |a, b| a.cmp(b));
             for k in keys {
                 let p = if prefix.is_empty() {
                     format!(".{k}")

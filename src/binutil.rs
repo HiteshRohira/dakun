@@ -16,7 +16,7 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
         "hash" => cmd_hash(args),
         "sign" => cmd_sign(args),
         "help" | "--help" | "-h" => {
-            println!(
+            crate::cli::write_stdout_line(
                 "dakun bin <subcommand>
   list <archive>               List contents of ZIP, TAR.GZ, ASAR, APK, 7Z
   unpack <archive> [--out dir] Extract ZIP, TAR.GZ, ASAR, APK, 7Z
@@ -24,7 +24,7 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
   info <binary>                Inspect Mach-O, PE, ELF, APK, ZIP format, arch, sections, entropy
   strings <file> [--min 4]     Extract ASCII and UTF-16LE printable strings (cross-platform!)
   hash <file> [--expect sum]   Compute SHA-256, SHA-1, MD5, CRC32 or verify digest
-  sign <file>                  Inspect macOS codesign/xattr or Windows Authenticode/MOTW"
+  sign <file>                  Inspect macOS codesign/xattr or Windows Authenticode/MOTW",
             );
             Ok(())
         }
@@ -32,7 +32,31 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
     }
 }
 
-// --- Pure-Rust ZIP reader & writer using miniz_oxide ---
+// --- Raw Deflate / Inflate Backend (lazy libz on macOS, miniz_oxide elsewhere) ---
+
+fn raw_inflate(raw: &[u8]) -> Result<Vec<u8>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::dylib::zlib_inflate(raw, -15)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        miniz_oxide::inflate::decompress_to_vec(raw).map_err(|e| format!("inflate failed: {e:?}"))
+    }
+}
+
+fn raw_deflate(content: &[u8]) -> Vec<u8> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::dylib::zlib_deflate(content, 6, -15).unwrap_or_else(|_| content.to_vec())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        miniz_oxide::deflate::compress_to_vec(content, 6)
+    }
+}
+
+// --- Pure-Rust ZIP reader & writer ---
 
 #[derive(Debug)]
 pub struct ZipEntry {
@@ -112,8 +136,7 @@ pub fn zip_read_entry(data: &[u8], entry: &ZipEntry) -> Result<Vec<u8>, String> 
     let raw = &data[start..end];
     match entry.method {
         0 => Ok(raw.to_vec()),
-        8 => miniz_oxide::inflate::decompress_to_vec(raw)
-            .map_err(|e| format!("inflate failed for '{}': {e:?}", entry.name)),
+        8 => raw_inflate(raw).map_err(|e| format!("inflate failed for '{}': {e}", entry.name)),
         m => Err(format!("unsupported ZIP compression method {m} for '{}'", entry.name)),
     }
 }
@@ -164,7 +187,7 @@ fn zip_create(inputs: &[&str], out_path: &str) -> Result<usize, String> {
     for (name, content) in &files {
         let local_off = out.len() as u32;
         let checksum = crc32(content);
-        let compressed = miniz_oxide::deflate::compress_to_vec(content, 6);
+        let compressed = raw_deflate(content);
         let (method, payload): (u16, &[u8]) = if compressed.len() < content.len() {
             (8, &compressed)
         } else {
@@ -277,8 +300,7 @@ pub fn gunzip(data: &[u8]) -> Result<Vec<u8>, String> {
     if pos + 8 > data.len() {
         return Err("truncated gzip payload".to_string());
     }
-    miniz_oxide::inflate::decompress_to_vec(&data[pos..data.len() - 8])
-        .map_err(|e| format!("gzip inflate failed: {e:?}"))
+    raw_inflate(&data[pos..data.len() - 8]).map_err(|e| format!("gzip inflate failed: {e}"))
 }
 
 pub fn tar_extract_or_list(tar_bytes: &[u8], out_dir: Option<&Path>) -> Result<Vec<(String, u64)>, String> {
@@ -608,14 +630,9 @@ fn cmd_binary_info(args: &Args) -> Result<(), String> {
         };
         pairs.push(("format", Value::str_val(kind)));
         pairs.push(("arch", Value::str_val(arch)));
-        #[cfg(target_os = "macos")]
-        if let Ok((0, out, _)) = run_cmd_capture("otool", &["-L", path]) {
-            let libs: Vec<Value> = out
-                .lines()
-                .skip(1)
-                .map(|l| Value::str_val(l.trim().split_whitespace().next().unwrap_or("")))
-                .collect();
-            pairs.push(("linked_libs", Value::Array(libs)));
+        let libs = parse_macho_dylibs(&data);
+        if !libs.is_empty() {
+            pairs.push(("linked_libs", Value::Array(libs.into_iter().map(Value::String).collect())));
         }
     } else if data.starts_with(b"\x7fELF") && data.len() >= 20 {
         let bits = if data[4] == 2 { 64 } else { 32 };
@@ -734,7 +751,7 @@ fn cmd_strings(args: &Args) -> Result<(), String> {
         );
     } else {
         for s in found {
-            println!("{s}");
+            crate::cli::write_stdout_line(&s);
         }
     }
     Ok(())
@@ -750,6 +767,57 @@ fn push_if_match(out: &mut Vec<String>, s: &str, filter: Option<&str>, limit: us
         }
     }
     out.push(s.to_string());
+}
+
+/// Zero-subprocess in-memory Mach-O LC_LOAD_DYLIB parser (handles 64-bit, 32-bit, and fat slices).
+fn parse_macho_dylibs(data: &[u8]) -> Vec<String> {
+    if data.len() < 32 {
+        return Vec::new();
+    }
+    let slice = if &data[0..4] == &[0xCA, 0xFE, 0xBA, 0xBE] {
+        let nfat = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
+        if nfat > 0 && data.len() >= 28 {
+            let off = u32::from_be_bytes([data[16], data[17], data[18], data[19]]) as usize;
+            let sz = u32::from_be_bytes([data[20], data[21], data[22], data[23]]) as usize;
+            if off + sz <= data.len() { &data[off..off + sz] } else { return Vec::new(); }
+        } else {
+            return Vec::new();
+        }
+    } else {
+        data
+    };
+    let (hdr_size, ncmds) = if slice.len() >= 32 && &slice[0..4] == &[0xCF, 0xFA, 0xED, 0xFE] {
+        (32usize, u32::from_le_bytes([slice[16], slice[17], slice[18], slice[19]]) as usize)
+    } else if slice.len() >= 28 && &slice[0..4] == &[0xCE, 0xFA, 0xED, 0xFE] {
+        (28usize, u32::from_le_bytes([slice[16], slice[17], slice[18], slice[19]]) as usize)
+    } else {
+        return Vec::new();
+    };
+    let mut pos = hdr_size;
+    let mut libs = Vec::new();
+    for _ in 0..ncmds {
+        if pos + 8 > slice.len() {
+            break;
+        }
+        let cmd = u32::from_le_bytes([slice[pos], slice[pos + 1], slice[pos + 2], slice[pos + 3]]);
+        let cmdsize = u32::from_le_bytes([slice[pos + 4], slice[pos + 5], slice[pos + 6], slice[pos + 7]]) as usize;
+        if cmdsize < 8 || pos + cmdsize > slice.len() {
+            break;
+        }
+        // LC_LOAD_DYLIB (0xC), LC_LOAD_WEAK_DYLIB (0x80000018), LC_REEXPORT_DYLIB (0x8000001F), LC_LOAD_UPWARD_DYLIB (0x80000023)
+        if matches!(cmd, 0x0C | 0x8000_0018 | 0x8000_001F | 0x8000_0023) && cmdsize >= 24 {
+            let str_off = u32::from_le_bytes([slice[pos + 8], slice[pos + 9], slice[pos + 10], slice[pos + 11]]) as usize;
+            if str_off < cmdsize {
+                let s_bytes = &slice[pos + str_off..pos + cmdsize];
+                let end = s_bytes.iter().position(|&b| b == 0).unwrap_or(s_bytes.len());
+                if end > 0 {
+                    libs.push(String::from_utf8_lossy(&s_bytes[..end]).into_owned());
+                }
+            }
+        }
+        pos += cmdsize;
+    }
+    libs
 }
 
 // --- Hashing & Checksum Verification ---

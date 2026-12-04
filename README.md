@@ -32,3 +32,13 @@ dakun list           # Compact JSON catalog of all commands
 dakun list img       # Filter to one domain
 dakun <domain> help  # Detailed flags and usage
 ```
+
+## Building
+
+```bash
+# Standard release build
+cargo build --release
+
+# Ultra-compact release build (~297 KB on Apple Silicon macOS)
+./scripts/build-tiny.sh
+```

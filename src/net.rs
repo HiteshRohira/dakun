@@ -2,9 +2,10 @@
 //! Port Readiness Waiter & Pure-Rust RFC 6455 WebSocket Chrome/WebView2 CDP Probe.
 //! Zero tokio/reqwest bloat: uses std::net + OS native-tls (Security.framework / Schannel).
 
-use crate::cli::{Args, print_json};
+use crate::cli::{Args, print_json, write_stdout_bytes};
 use crate::crypto::base64_encode;
 use crate::json::{self, Value};
+#[cfg(not(target_os = "macos"))]
 use native_tls::TlsConnector;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
@@ -21,14 +22,14 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
         "wait" => cmd_wait(args),
         "cdp" => cmd_cdp(args),
         "help" | "--help" | "-h" => {
-            println!(
+            crate::cli::write_stdout_line(
                 "dakun net <subcommand>
   fetch <url> [-o file]        HTTP/HTTPS fetch with redirects, custom method/headers (no PS curl alias!)
   probe <url>                  Measure exact DNS, TCP connect, TLS, TTFB, total ms, headers, and byte-range support
   extract <url>                Extract page title, OpenGraph meta, JSON-LD, links, and readable text
   serve <dir> [--port 0]       Disposable static HTTP/1.1 server WITH Range (206 Partial Content) support
   wait <host:port|url>         Wait until a TCP port or HTTP endpoint is ready (--timeout 30)
-  cdp <list|eval> [--port 9222] Probe local Chrome/Edge/WebView2 DevTools targets or evaluate JS over WebSocket"
+  cdp <list|eval> [--port 9222] Probe local Chrome/Edge/WebView2 DevTools targets or evaluate JS over WebSocket",
             );
             Ok(())
         }
@@ -93,6 +94,17 @@ pub fn http_request(
 ) -> Result<HttpResponse, String> {
     let mut current_url = url.to_string();
     for _ in 0..10 {
+        #[cfg(target_os = "macos")]
+        if current_url.starts_with("https://") {
+            return crate::dylib::curl_https_request(
+                method,
+                &current_url,
+                extra_headers,
+                body,
+                timeout_sec,
+                follow_redirects,
+            );
+        }
         let resp = http_request_once(method, &current_url, extra_headers, body, timeout_sec)?;
         if follow_redirects && matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
             if let Some(loc) = resp.header("location") {
@@ -159,24 +171,32 @@ fn http_request_once(
     let ttfb_ms;
 
     if https {
-        let t_tls = Instant::now();
-        let connector = TlsConnector::new().map_err(|e| format!("TLS init error: {e}"))?;
-        let mut tls = connector
-            .connect(&host, stream)
-            .map_err(|e| format!("TLS handshake failed with {host}: {e}"))?;
-        tls_ms = t_tls.elapsed().as_secs_f64() * 1000.0;
+        #[cfg(not(target_os = "macos"))]
+        {
+            let t_tls = Instant::now();
+            let connector = TlsConnector::new().map_err(|e| format!("TLS init error: {e}"))?;
+            let mut tls = connector
+                .connect(&host, stream)
+                .map_err(|e| format!("TLS handshake failed with {host}: {e}"))?;
+            tls_ms = t_tls.elapsed().as_secs_f64() * 1000.0;
 
-        let t_req = Instant::now();
-        tls.write_all(req.as_bytes()).map_err(|e| format!("write error: {e}"))?;
-        if let Some(b) = body {
-            tls.write_all(b).map_err(|e| format!("body write error: {e}"))?;
+            let t_req = Instant::now();
+            tls.write_all(req.as_bytes()).map_err(|e| format!("write error: {e}"))?;
+            if let Some(b) = body {
+                tls.write_all(b).map_err(|e| format!("body write error: {e}"))?;
+            }
+            let mut first = [0u8; 1];
+            let n = tls.read(&mut first).map_err(|e| format!("read error: {e}"))?;
+            ttfb_ms = t_req.elapsed().as_secs_f64() * 1000.0;
+            if n > 0 {
+                raw_resp.push(first[0]);
+                let _ = tls.read_to_end(&mut raw_resp);
+            }
         }
-        let mut first = [0u8; 1];
-        let n = tls.read(&mut first).map_err(|e| format!("read error: {e}"))?;
-        ttfb_ms = t_req.elapsed().as_secs_f64() * 1000.0;
-        if n > 0 {
-            raw_resp.push(first[0]);
-            let _ = tls.read_to_end(&mut raw_resp);
+        #[cfg(target_os = "macos")]
+        {
+            let _ = stream;
+            return crate::dylib::curl_https_request(method, url, extra_headers, body, timeout_sec, false);
         }
     } else {
         tls_ms = 0.0;
@@ -303,7 +323,7 @@ fn cmd_fetch(args: &Args) -> Result<(), String> {
             !args.has("minify"),
         );
     } else {
-        let _ = std::io::stdout().write_all(&resp.body);
+        write_stdout_bytes(&resp.body);
     }
     Ok(())
 }
@@ -509,9 +529,39 @@ fn cmd_serve(args: &Args) -> Result<(), String> {
     let root = Arc::new(dir);
     for stream in listener.incoming().flatten() {
         let root_c = Arc::clone(&root);
+        #[cfg(unix)]
+        spawn_http_handler(stream, root_c);
+        #[cfg(not(unix))]
         std::thread::spawn(move || handle_http_static(stream, &root_c));
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn spawn_http_handler(stream: TcpStream, root: Arc<PathBuf>) {
+    unsafe extern "C" {
+        fn pthread_create(
+            tid: *mut usize,
+            attr: *const std::ffi::c_void,
+            start: extern "C" fn(*mut std::ffi::c_void) -> *mut std::ffi::c_void,
+            arg: *mut std::ffi::c_void,
+        ) -> i32;
+        fn pthread_detach(tid: usize) -> i32;
+    }
+    extern "C" fn tramp(arg: *mut std::ffi::c_void) -> *mut std::ffi::c_void {
+        let pair: Box<(TcpStream, Arc<PathBuf>)> = unsafe { Box::from_raw(arg.cast()) };
+        handle_http_static(pair.0, &pair.1);
+        std::ptr::null_mut()
+    }
+    let ptr = Box::into_raw(Box::new((stream, root))).cast();
+    let mut tid = 0usize;
+    unsafe {
+        if pthread_create(&mut tid, std::ptr::null(), tramp, ptr) == 0 {
+            pthread_detach(tid);
+        } else {
+            let _ = Box::from_raw(ptr as *mut (TcpStream, Arc<PathBuf>));
+        }
+    }
 }
 
 fn handle_http_static(mut stream: TcpStream, root: &Path) {
@@ -651,7 +701,7 @@ fn cmd_wait(args: &Args) -> Result<(), String> {
         if Instant::now() >= deadline {
             return Err(format!("timed out after {timeout}s waiting for '{target}'"));
         }
-        std::thread::sleep(Duration::from_millis(150));
+        crate::cli::sleep_ms(150);
     }
 }
 

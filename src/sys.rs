@@ -15,7 +15,7 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
         "settings" => cmd_settings(args),
         "doctor" => envmgr::cmd_doctor(args),
         "help" | "--help" | "-h" => {
-            println!(
+            crate::cli::write_stdout_line(
                 "dakun sys <subcommand>
   ports [--port N]             List listening TCP/UDP ports with PID and process name
   free-port                    Find and print an available ephemeral localhost TCP port
@@ -24,7 +24,7 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
   du [dir] [--top 20]          Fast cross-OS disk & build-artifact size breakdown as JSON
   info                         Hardware, OS, CPU, memory, and host summary as JSON
   settings <domain> [key]      Read macOS defaults/plist or Windows Registry key
-  doctor                       Check PATH, runtimes, Windows policy traps, and managed tools"
+  doctor                       Check PATH, runtimes, Windows policy traps, and managed tools",
             );
             Ok(())
         }
@@ -40,7 +40,7 @@ fn cmd_free_port(args: &Args) -> Result<(), String> {
         .map_err(|e| format!("local_addr failed: {e}"))?
         .port();
     if args.has("raw") {
-        println!("{port}");
+        crate::cli::write_stdout_line(&port.to_string());
     } else {
         print_json(&Value::obj(vec![("port", Value::uint(port as u64))]), !args.has("minify"));
     }
@@ -207,6 +207,15 @@ fn cmd_ps(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn unix_kill(pid: u64, force: bool) -> bool {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let sig = if force { 9 } else { 15 };
+    unsafe { kill(pid as i32, sig) == 0 }
+}
+
 pub fn kill_by_port(port: u16, force: bool) -> Result<Vec<u64>, String> {
     let mut pids = Vec::new();
     for row in list_ports(Some(port))? {
@@ -219,15 +228,15 @@ pub fn kill_by_port(port: u16, force: bool) -> Result<Vec<u64>, String> {
     }
     let mut killed = Vec::new();
     for pid in &pids {
-        let p_str = pid.to_string();
-        #[cfg(not(target_os = "windows"))]
-        let ok = run_cmd_capture("kill", &[if force { "-9" } else { "-15" }, &p_str])
-            .map(|(c, _, _)| c == 0)
-            .unwrap_or(false);
+        #[cfg(unix)]
+        let ok = unix_kill(*pid, force);
         #[cfg(target_os = "windows")]
-        let ok = run_cmd_capture("taskkill", if force { &["/PID", &p_str, "/F"] } else { &["/PID", &p_str] })
-            .map(|(c, _, _)| c == 0)
-            .unwrap_or(false);
+        let ok = {
+            let p_str = pid.to_string();
+            run_cmd_capture("taskkill", if force { &["/PID", &p_str, "/F"] } else { &["/PID", &p_str] })
+                .map(|(c, _, _)| c == 0)
+                .unwrap_or(false)
+        };
         if ok {
             killed.push(*pid);
         }
@@ -246,27 +255,27 @@ fn cmd_du(args: &Args) -> Result<(), String> {
     let mut grand_files = 0u64;
 
     for ent in rd.flatten() {
-        let p = ent.path();
-        let name = ent.file_name().to_string_lossy().into_owned();
-        let meta = match std::fs::symlink_metadata(&p) {
-            Ok(m) => m,
-            Err(_) => continue,
+        let Ok(ft) = ent.file_type() else {
+            continue;
         };
-        if meta.file_type().is_symlink() {
+        if ft.is_symlink() {
             continue;
         }
-        let (bytes, files, is_dir) = if meta.is_dir() {
+        let p = ent.path();
+        let name = ent.file_name().to_string_lossy().into_owned();
+        let (bytes, files, is_dir) = if ft.is_dir() {
             let (b, f) = dir_size(&p);
             (b, f, true)
         } else {
-            (meta.len(), 1, false)
+            let len = ent.metadata().map(|m| m.len()).unwrap_or(0);
+            (len, 1, false)
         };
         grand_total += bytes;
         grand_files += files;
         entries.push((name, bytes, files, is_dir));
     }
 
-    entries.sort_by(|a, b| b.1.cmp(&a.1));
+    crate::cli::sort_by(&mut entries, |a, b| b.1.cmp(&a.1));
     entries.truncate(top);
 
     let items: Vec<Value> = entries
@@ -302,19 +311,18 @@ fn dir_size(dir: &std::path::Path) -> (u64, u64) {
         return (0, 0);
     };
     for ent in rd.flatten() {
-        let p = ent.path();
-        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+        let Ok(ft) = ent.file_type() else {
             continue;
         };
-        if meta.file_type().is_symlink() {
+        if ft.is_symlink() {
             continue;
         }
-        if meta.is_dir() {
-            let (b, f) = dir_size(&p);
+        if ft.is_dir() {
+            let (b, f) = dir_size(&ent.path());
             bytes += b;
             files += f;
         } else {
-            bytes += meta.len();
+            bytes += ent.metadata().map(|m| m.len()).unwrap_or(0);
             files += 1;
         }
     }
@@ -342,7 +350,7 @@ fn cmd_kill(args: &Args) -> Result<(), String> {
         #[cfg(not(target_os = "windows"))]
         {
             let (_, stdout, _) = run_cmd_capture("pgrep", &["-f", target])?;
-            let me = std::process::id() as u64;
+            let me = crate::cli::get_pid() as u64;
             for l in stdout.lines() {
                 if let Ok(pid) = l.trim().parse::<u64>() {
                     if pid != me {
@@ -364,15 +372,15 @@ fn cmd_kill(args: &Args) -> Result<(), String> {
 
     let mut killed = Vec::new();
     for pid in &pids {
-        let p_str = pid.to_string();
-        #[cfg(not(target_os = "windows"))]
-        let ok = run_cmd_capture("kill", &[if force { "-9" } else { "-15" }, &p_str])
-            .map(|(c, _, _)| c == 0)
-            .unwrap_or(false);
+        #[cfg(unix)]
+        let ok = unix_kill(*pid, force);
         #[cfg(target_os = "windows")]
-        let ok = run_cmd_capture("taskkill", if force { &["/PID", &p_str, "/F"] } else { &["/PID", &p_str] })
-            .map(|(c, _, _)| c == 0)
-            .unwrap_or(false);
+        let ok = {
+            let p_str = pid.to_string();
+            run_cmd_capture("taskkill", if force { &["/PID", &p_str, "/F"] } else { &["/PID", &p_str] })
+                .map(|(c, _, _)| c == 0)
+                .unwrap_or(false)
+        };
         if ok {
             killed.push(Value::uint(*pid));
         }
@@ -389,6 +397,9 @@ fn cmd_kill(args: &Args) -> Result<(), String> {
 }
 
 fn cmd_info(args: &Args) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let cores = mac_sysctl_u64(b"hw.logicalcpu\0").unwrap_or(1);
+    #[cfg(not(target_os = "macos"))]
     let cores = std::thread::available_parallelism()
         .map(|n| n.get() as u64)
         .unwrap_or(1);
@@ -400,19 +411,17 @@ fn cmd_info(args: &Args) -> Result<(), String> {
 
     #[cfg(target_os = "macos")]
     {
-        if let Ok((0, out, _)) = run_cmd_capture("sw_vers", &["-productVersion"]) {
-            pairs.push(("os_version", Value::str_val(out.trim())));
+        if let Some(ver) = mac_sysctl_str(b"kern.osproductversion\0") {
+            pairs.push(("os_version", Value::str_val(ver)));
         }
-        if let Ok((0, out, _)) = run_cmd_capture("sysctl", &["-n", "machdep.cpu.brand_string"]) {
-            pairs.push(("cpu", Value::str_val(out.trim())));
+        if let Some(cpu) = mac_sysctl_str(b"machdep.cpu.brand_string\0") {
+            pairs.push(("cpu", Value::str_val(cpu)));
         }
-        if let Ok((0, out, _)) = run_cmd_capture("sysctl", &["-n", "hw.memsize"]) {
-            if let Ok(bytes) = out.trim().parse::<u64>() {
-                pairs.push(("ram_gb", Value::num((bytes as f64 / 1073741824.0 * 10.0).round() / 10.0)));
-            }
+        if let Some(bytes) = mac_sysctl_u64(b"hw.memsize\0") {
+            pairs.push(("ram_gb", Value::num((bytes as f64 / 1073741824.0 * 10.0).round() / 10.0)));
         }
-        if let Ok((0, out, _)) = run_cmd_capture("hostname", &[]) {
-            pairs.push(("hostname", Value::str_val(out.trim())));
+        if let Some(host) = unix_hostname() {
+            pairs.push(("hostname", Value::str_val(host)));
         }
     }
 
@@ -475,4 +484,72 @@ fn cmd_settings(args: &Args) -> Result<(), String> {
     {
         Err("settings reader is supported on macOS (defaults) and Windows (Registry)".to_string())
     }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_sysctl_str(name: &[u8]) -> Option<String> {
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const std::ffi::c_char,
+            oldp: *mut std::ffi::c_void,
+            oldlenp: *mut usize,
+            newp: *const std::ffi::c_void,
+            newlen: usize,
+        ) -> i32;
+    }
+    let mut buf = [0u8; 256];
+    let mut len = buf.len();
+    let rc = unsafe {
+        sysctlbyname(
+            name.as_ptr() as *const std::ffi::c_char,
+            buf.as_mut_ptr() as *mut std::ffi::c_void,
+            &mut len,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if rc != 0 || len == 0 {
+        return None;
+    }
+    let end = buf[..len].iter().position(|&b| b == 0).unwrap_or(len);
+    Some(String::from_utf8_lossy(&buf[..end]).trim().to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn mac_sysctl_u64(name: &[u8]) -> Option<u64> {
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const std::ffi::c_char,
+            oldp: *mut std::ffi::c_void,
+            oldlenp: *mut usize,
+            newp: *const std::ffi::c_void,
+            newlen: usize,
+        ) -> i32;
+    }
+    let mut val = 0u64;
+    let mut len = std::mem::size_of::<u64>();
+    let rc = unsafe {
+        sysctlbyname(
+            name.as_ptr() as *const std::ffi::c_char,
+            (&mut val as *mut u64) as *mut std::ffi::c_void,
+            &mut len,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if rc == 0 { Some(val) } else { None }
+}
+
+#[cfg(target_os = "macos")]
+fn unix_hostname() -> Option<String> {
+    unsafe extern "C" {
+        fn gethostname(name: *mut std::ffi::c_char, len: usize) -> i32;
+    }
+    let mut buf = [0u8; 256];
+    let rc = unsafe { gethostname(buf.as_mut_ptr() as *mut std::ffi::c_char, buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    Some(String::from_utf8_lossy(&buf[..end]).into_owned())
 }

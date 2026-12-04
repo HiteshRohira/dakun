@@ -4,7 +4,6 @@
 
 use crate::cli::{Args, print_json};
 use crate::json::Value;
-use image::{DynamicImage, GenericImageView, ImageFormat, Rgba, RgbaImage, imageops};
 use std::path::Path;
 
 pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
@@ -18,7 +17,7 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
         "annotate" => cmd_annotate(args),
         "raster" => cmd_raster(args),
         "help" | "--help" | "-h" => {
-            println!(
+            crate::cli::write_stdout_line(
                 "dakun img <subcommand>
   info <img...>                Dimensions, aspect ratio, luma, variance, and file size
   resize <in> -o <out>         Downscale/convert (--max 1280 or --width W --height H; converts format by extension)
@@ -27,7 +26,7 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
   blank <img...>               Detect blank, solid-color, black, or white screens
   grid <img...> -o <out.png>   Stitch before/after strips or labeled contact sheets (--cols N)
   annotate <in> -o <out.png>   Draw bounding boxes (--box x,y,w,h:label) or crosshairs (--point x,y)
-  raster <svg|icns> -o out.png Rasterize SVG or app icon into a PNG for visual verification (--size 512)"
+  raster <svg|icns> -o out.png Rasterize SVG or app icon into a PNG for visual verification (--size 512)",
             );
             Ok(())
         }
@@ -35,35 +34,508 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
     }
 }
 
-fn load_img(path: &str) -> Result<DynamicImage, String> {
-    image::open(path).map_err(|e| format!("failed opening image '{path}': {e}"))
+// --- Lean RGBA8 Image Representation ---
+
+struct RgbaImg {
+    w: u32,
+    h: u32,
+    data: Vec<u8>,
 }
 
-fn save_img(img: &DynamicImage, out_path: &str) -> Result<(), String> {
+impl RgbaImg {
+    fn new(w: u32, h: u32, fill: [u8; 4]) -> Self {
+        let count = w as usize * h as usize;
+        let mut data = Vec::with_capacity(count * 4);
+        if fill == [0, 0, 0, 0] {
+            data.resize(count * 4, 0);
+        } else {
+            for _ in 0..count {
+                data.extend_from_slice(&fill);
+            }
+        }
+        Self { w, h, data }
+    }
+
+    #[inline]
+    fn put_pixel(&mut self, x: u32, y: u32, px: [u8; 4]) {
+        if x < self.w && y < self.h {
+            let idx = (y as usize * self.w as usize + x as usize) * 4;
+            self.data[idx..idx + 4].copy_from_slice(&px);
+        }
+    }
+
+    fn crop(&self, x: u32, y: u32, cw: u32, ch: u32) -> Self {
+        let mut out = vec![0u8; cw as usize * ch as usize * 4];
+        let src_stride = self.w as usize * 4;
+        let dst_stride = cw as usize * 4;
+        for row in 0..ch as usize {
+            let s_off = (y as usize + row) * src_stride + x as usize * 4;
+            let d_off = row * dst_stride;
+            out[d_off..d_off + dst_stride].copy_from_slice(&self.data[s_off..s_off + dst_stride]);
+        }
+        Self { w: cw, h: ch, data: out }
+    }
+
+    fn resize_bilinear(&self, nw: u32, nh: u32) -> Self {
+        if (nw, nh) == (self.w, self.h) {
+            return Self {
+                w: self.w,
+                h: self.h,
+                data: self.data.clone(),
+            };
+        }
+        let mut out = vec![0u8; nw as usize * nh as usize * 4];
+        let sw = self.w as usize;
+        let sh = self.h as usize;
+        let x_ratio = self.w as f64 / nw.max(1) as f64;
+        let y_ratio = self.h as f64 / nh.max(1) as f64;
+
+        for dy in 0..nh as usize {
+            let sy = ((dy as f64 + 0.5) * y_ratio - 0.5).clamp(0.0, (sh.saturating_sub(1)) as f64);
+            let y0 = sy.floor() as usize;
+            let y1 = (y0 + 1).min(sh.saturating_sub(1));
+            let fy = sy - y0 as f64;
+            let row0 = y0 * sw * 4;
+            let row1 = y1 * sw * 4;
+            let dst_row = dy * nw as usize * 4;
+
+            for dx in 0..nw as usize {
+                let sx = ((dx as f64 + 0.5) * x_ratio - 0.5).clamp(0.0, (sw.saturating_sub(1)) as f64);
+                let x0 = sx.floor() as usize;
+                let x1 = (x0 + 1).min(sw.saturating_sub(1));
+                let fx = sx - x0 as f64;
+
+                let w00 = (1.0 - fx) * (1.0 - fy);
+                let w10 = fx * (1.0 - fy);
+                let w01 = (1.0 - fx) * fy;
+                let w11 = fx * fy;
+
+                let i00 = row0 + x0 * 4;
+                let i10 = row0 + x1 * 4;
+                let i01 = row1 + x0 * 4;
+                let i11 = row1 + x1 * 4;
+                let di = dst_row + dx * 4;
+
+                for c in 0..4 {
+                    let v = self.data[i00 + c] as f64 * w00
+                        + self.data[i10 + c] as f64 * w10
+                        + self.data[i01 + c] as f64 * w01
+                        + self.data[i11 + c] as f64 * w11;
+                    out[di + c] = v.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        Self { w: nw, h: nh, data: out }
+    }
+
+    fn overlay(&mut self, tile: &RgbaImg, ox: u32, oy: u32) {
+        let max_y = (oy + tile.h).min(self.h);
+        let max_x = (ox + tile.w).min(self.w);
+        if ox >= max_x || oy >= max_y {
+            return;
+        }
+        let copy_w = (max_x - ox) as usize;
+        for y in 0..(max_y - oy) as usize {
+            let s_row = y * tile.w as usize * 4;
+            let d_row = (oy as usize + y) * self.w as usize * 4 + ox as usize * 4;
+            for x in 0..copy_w {
+                let si = s_row + x * 4;
+                let di = d_row + x * 4;
+                let sa = tile.data[si + 3] as u32;
+                if sa == 255 {
+                    self.data[di..di + 4].copy_from_slice(&tile.data[si..si + 4]);
+                } else if sa > 0 {
+                    let inv = 255 - sa;
+                    self.data[di] = ((tile.data[si] as u32 * sa + self.data[di] as u32 * inv + 127) / 255) as u8;
+                    self.data[di + 1] = ((tile.data[si + 1] as u32 * sa + self.data[di + 1] as u32 * inv + 127) / 255) as u8;
+                    self.data[di + 2] = ((tile.data[si + 2] as u32 * sa + self.data[di + 2] as u32 * inv + 127) / 255) as u8;
+                    self.data[di + 3] = (sa + (self.data[di + 3] as u32 * inv + 127) / 255).min(255) as u8;
+                }
+            }
+        }
+    }
+}
+
+// --- Codec Backend: Fast Pure-Rust PNG + Lossless WebP + macOS Lazy ImageIO ---
+
+#[cfg(target_os = "macos")]
+fn load_img(path: &str) -> Result<RgbaImg, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("failed opening image '{path}': {e}"))?;
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        if let Ok(img) = decode_png_fast(&bytes) {
+            return Ok(img);
+        }
+    }
+    let (w, h, data) = crate::dylib::imageio_decode(&bytes)
+        .map_err(|e| format!("failed opening image '{path}': {e}"))?;
+    Ok(RgbaImg { w, h, data })
+}
+
+#[cfg(target_os = "macos")]
+fn save_img(img: &RgbaImg, out_path: &str) -> Result<(), String> {
+    let ext = Path::new(out_path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("png")
+        .to_ascii_lowercase();
+    let encoded = match ext.as_str() {
+        "jpg" | "jpeg" => crate::dylib::imageio_encode(img.w, img.h, &img.data, "public.jpeg", true)?,
+        "webp" => encode_webp_lossless(img.w, img.h, &img.data),
+        "gif" => crate::dylib::imageio_encode(img.w, img.h, &img.data, "com.compuserve.gif", false)?,
+        "bmp" => crate::dylib::imageio_encode(img.w, img.h, &img.data, "com.microsoft.bmp", true)?,
+        "tif" | "tiff" => crate::dylib::imageio_encode(img.w, img.h, &img.data, "public.tiff", false)?,
+        _ => encode_png_fast(img.w, img.h, &img.data)?,
+    };
+    std::fs::write(out_path, &encoded).map_err(|e| format!("failed saving '{out_path}': {e}"))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn load_img(path: &str) -> Result<RgbaImg, String> {
+    let img = image::open(path).map_err(|e| format!("failed opening image '{path}': {e}"))?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Ok(RgbaImg {
+        w,
+        h,
+        data: rgba.into_raw(),
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn save_img(img: &RgbaImg, out_path: &str) -> Result<(), String> {
+    use image::{DynamicImage, ImageFormat, RgbaImage};
+    let rgba = RgbaImage::from_raw(img.w, img.h, img.data.clone())
+        .ok_or_else(|| "invalid image buffer".to_string())?;
+    let dyn_img = DynamicImage::ImageRgba8(rgba);
     let ext = Path::new(out_path)
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("png")
         .to_ascii_lowercase();
     let fmt = match ext.as_str() {
-        "png" => ImageFormat::Png,
         "jpg" | "jpeg" => ImageFormat::Jpeg,
         "webp" => ImageFormat::WebP,
         _ => ImageFormat::Png,
     };
     match fmt {
-        ImageFormat::Jpeg => img
+        ImageFormat::Jpeg => dyn_img
             .to_rgb8()
             .save_with_format(out_path, fmt)
             .map_err(|e| format!("failed saving '{out_path}': {e}")),
-        _ => img
+        _ => dyn_img
             .save_with_format(out_path, fmt)
             .map_err(|e| format!("failed saving '{out_path}': {e}")),
     }
 }
 
-fn image_stats(rgba: &RgbaImage) -> (f64, f64, [u8; 3], bool) {
-    let total = (rgba.width() as usize) * (rgba.height() as usize);
+/// Fast pure-Rust 8-bit PNG decoder backed by lazy libz (avoids ImageIO framework load for PNGs!).
+#[cfg(target_os = "macos")]
+fn decode_png_fast(bytes: &[u8]) -> Result<RgbaImg, String> {
+    if bytes.len() < 33 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("not a PNG".to_string());
+    }
+    let mut pos = 8usize;
+    let mut w = 0u32;
+    let mut h = 0u32;
+    let mut bit_depth = 0u8;
+    let mut color_type = 0u8;
+    let mut interlace = 0u8;
+    let mut plte: Vec<[u8; 3]> = Vec::new();
+    let mut trns: Vec<u8> = Vec::new();
+    let mut idat: Vec<u8> = Vec::new();
+
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
+        let tag = &bytes[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let data_end = data_start + len;
+        if data_end + 4 > bytes.len() {
+            break;
+        }
+        let chunk = &bytes[data_start..data_end];
+        match tag {
+            b"IHDR" if chunk.len() >= 13 => {
+                w = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                h = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                bit_depth = chunk[8];
+                color_type = chunk[9];
+                interlace = chunk[12];
+            }
+            b"PLTE" => {
+                for rgb in chunk.chunks_exact(3) {
+                    plte.push([rgb[0], rgb[1], rgb[2]]);
+                }
+            }
+            b"tRNS" => trns.extend_from_slice(chunk),
+            b"IDAT" => idat.extend_from_slice(chunk),
+            b"IEND" => break,
+            _ => {}
+        }
+        pos = data_end + 4;
+    }
+
+    if w == 0 || h == 0 || bit_depth != 8 || interlace != 0 {
+        return Err("delegate complex PNG to ImageIO".to_string());
+    }
+    let bpp: usize = match color_type {
+        0 | 3 => 1,
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => return Err("unsupported PNG color type".to_string()),
+    };
+
+    let raw = crate::dylib::zlib_inflate(&idat, 15)?;
+    let row_bytes = w as usize * bpp;
+    let expected = h as usize * (row_bytes + 1);
+    if raw.len() < expected {
+        return Err("truncated PNG IDAT".to_string());
+    }
+
+    let mut prev = vec![0u8; row_bytes];
+    let mut cur = vec![0u8; row_bytes];
+    let mut rgba = vec![0u8; w as usize * h as usize * 4];
+
+    for y in 0..h as usize {
+        let base = y * (row_bytes + 1);
+        let filter = raw[base];
+        let src = &raw[base + 1..base + 1 + row_bytes];
+        match filter {
+            0 => cur.copy_from_slice(src),
+            1 => {
+                for i in 0..row_bytes {
+                    let a = if i >= bpp { cur[i - bpp] } else { 0 };
+                    cur[i] = src[i].wrapping_add(a);
+                }
+            }
+            2 => {
+                for i in 0..row_bytes {
+                    cur[i] = src[i].wrapping_add(prev[i]);
+                }
+            }
+            3 => {
+                for i in 0..row_bytes {
+                    let a = if i >= bpp { cur[i - bpp] as u16 } else { 0 };
+                    let b = prev[i] as u16;
+                    cur[i] = src[i].wrapping_add(((a + b) >> 1) as u8);
+                }
+            }
+            4 => {
+                for i in 0..row_bytes {
+                    let a = if i >= bpp { cur[i - bpp] } else { 0 };
+                    let b = prev[i];
+                    let c = if i >= bpp { prev[i - bpp] } else { 0 };
+                    cur[i] = src[i].wrapping_add(paeth(a, b, c));
+                }
+            }
+            _ => return Err("invalid PNG filter".to_string()),
+        }
+
+        let dst_row = y * w as usize * 4;
+        match color_type {
+            6 => rgba[dst_row..dst_row + row_bytes].copy_from_slice(&cur),
+            2 => {
+                for x in 0..w as usize {
+                    let s = x * 3;
+                    let d = dst_row + x * 4;
+                    rgba[d] = cur[s];
+                    rgba[d + 1] = cur[s + 1];
+                    rgba[d + 2] = cur[s + 2];
+                    rgba[d + 3] = 255;
+                }
+            }
+            0 => {
+                for x in 0..w as usize {
+                    let g = cur[x];
+                    let d = dst_row + x * 4;
+                    rgba[d] = g;
+                    rgba[d + 1] = g;
+                    rgba[d + 2] = g;
+                    rgba[d + 3] = 255;
+                }
+            }
+            4 => {
+                for x in 0..w as usize {
+                    let g = cur[x * 2];
+                    let a = cur[x * 2 + 1];
+                    let d = dst_row + x * 4;
+                    rgba[d] = g;
+                    rgba[d + 1] = g;
+                    rgba[d + 2] = g;
+                    rgba[d + 3] = a;
+                }
+            }
+            3 => {
+                for x in 0..w as usize {
+                    let idx = cur[x] as usize;
+                    let [r, g, b] = plte.get(idx).copied().unwrap_or([0, 0, 0]);
+                    let a = trns.get(idx).copied().unwrap_or(255);
+                    let d = dst_row + x * 4;
+                    rgba[d] = r;
+                    rgba[d + 1] = g;
+                    rgba[d + 2] = b;
+                    rgba[d + 3] = a;
+                }
+            }
+            _ => {}
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+
+    Ok(RgbaImg { w, h, data: rgba })
+}
+
+#[cfg(target_os = "macos")]
+#[inline]
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let a = a as i32;
+    let b = b as i32;
+    let c = c as i32;
+    let p = a + b - c;
+    let pa = (p - a).abs();
+    let pb = (p - b).abs();
+    let pc = (p - c).abs();
+    if pa <= pb && pa <= pc {
+        a as u8
+    } else if pb <= pc {
+        b as u8
+    } else {
+        c as u8
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn encode_png_fast(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let row_bytes = w as usize * 4;
+    let mut raw = Vec::with_capacity(h as usize * (row_bytes + 1));
+    for y in 0..h as usize {
+        raw.push(1); // Sub filter compresses screenshots/UI cleanly & fast
+        let row = &rgba[y * row_bytes..(y + 1) * row_bytes];
+        for i in 0..row_bytes {
+            let left = if i >= 4 { row[i - 4] } else { 0 };
+            raw.push(row[i].wrapping_sub(left));
+        }
+    }
+    let compressed = crate::dylib::zlib_deflate(&raw, 1, 15)?;
+
+    let mut out = Vec::with_capacity(compressed.len() + 64);
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&w.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&h.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 6; // RGBA
+    push_png_chunk(&mut out, b"IHDR", &ihdr);
+    push_png_chunk(&mut out, b"IDAT", &compressed);
+    push_png_chunk(&mut out, b"IEND", &[]);
+    Ok(out)
+}
+
+#[cfg(target_os = "macos")]
+fn push_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(tag);
+    out.extend_from_slice(data);
+    let crc = crate::crypto::crc32(&out[start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+/// Compact pure-Rust lossless WebP (RIFF + VP8L) encoder with zero dependencies.
+#[cfg(target_os = "macos")]
+fn encode_webp_lossless(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+    struct BitWriter {
+        buf: Vec<u8>,
+        acc: u64,
+        bits: u32,
+    }
+    impl BitWriter {
+        fn put(&mut self, val: u64, n: u32) {
+            self.acc |= (val & ((1u64 << n) - 1)) << self.bits;
+            self.bits += n;
+            while self.bits >= 8 {
+                self.buf.push((self.acc & 0xFF) as u8);
+                self.acc >>= 8;
+                self.bits -= 8;
+            }
+        }
+        fn finish(mut self) -> Vec<u8> {
+            if self.bits > 0 {
+                self.buf.push((self.acc & 0xFF) as u8);
+            }
+            self.buf
+        }
+    }
+
+    let mut bw = BitWriter {
+        buf: Vec::with_capacity(rgba.len() + 256),
+        acc: 0,
+        bits: 0,
+    };
+    bw.put(0x2F, 8); // VP8L signature
+    bw.put((w.saturating_sub(1)) as u64, 14);
+    bw.put((h.saturating_sub(1)) as u64, 14);
+    bw.put(1, 1); // alpha_is_used
+    bw.put(0, 3); // version 0
+    bw.put(0, 1); // no transforms
+    bw.put(0, 1); // no color cache
+    bw.put(0, 1); // no meta huffman
+
+    // Write uniform 8-bit Huffman prefix code for 256 literal symbols (total alphabet_size >= 256).
+    // VP8L code-length order: [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, ...]; idx 2 = sym 0, idx 11 = sym 8.
+    // Assign code-length-code lengths: sym 0 -> 1 bit (code 0), sym 8 -> 1 bit (code 1).
+    let write_uniform_256 = |bw: &mut BitWriter, alpha_size: usize| {
+        bw.put(0, 1); // normal Huffman code
+        bw.put(8, 4); // num_code_lengths = 4 + 8 = 12 (covers indices 0..=11)
+        for idx in 0..12 {
+            let cl = if idx == 2 || idx == 11 { 1 } else { 0 };
+            bw.put(cl, 3);
+        }
+        bw.put(0, 1); // use_max_symbol = false
+        for sym in 0..alpha_size {
+            bw.put(if sym < 256 { 1 } else { 0 }, 1); // sym < 256 -> len 8, else len 0
+        }
+    };
+
+    write_uniform_256(&mut bw, 280); // Green (256 literals + 24 length codes)
+    write_uniform_256(&mut bw, 256); // Red
+    write_uniform_256(&mut bw, 256); // Blue
+    write_uniform_256(&mut bw, 256); // Alpha
+    // Distance table (unused): simple 1-symbol code with symbol 0
+    bw.put(1, 1); // simple
+    bw.put(0, 1); // num_symbols - 1 = 0
+    bw.put(0, 1); // is_first_8bits = 0
+    bw.put(0, 1); // sym 0
+
+    // Emit pixels in VP8L G, R, B, A order (MSB-first 8-bit canonical code reversed into LSB-first stream)
+    for px in rgba.chunks_exact(4) {
+        bw.put(px[1].reverse_bits() as u64, 8);
+        bw.put(px[0].reverse_bits() as u64, 8);
+        bw.put(px[2].reverse_bits() as u64, 8);
+        bw.put(px[3].reverse_bits() as u64, 8);
+    }
+
+    let vp8l = bw.finish();
+    let pad = vp8l.len() & 1;
+    let riff_size = (4 + 8 + vp8l.len() + pad) as u32;
+    let mut out = Vec::with_capacity(12 + 8 + vp8l.len() + pad);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WEBP");
+    out.extend_from_slice(b"VP8L");
+    out.extend_from_slice(&(vp8l.len() as u32).to_le_bytes());
+    out.extend_from_slice(&vp8l);
+    if pad == 1 {
+        out.push(0);
+    }
+    out
+}
+
+// --- Image Commands ---
+
+fn image_stats(rgba: &RgbaImg) -> (f64, f64, [u8; 3], bool) {
+    let total = (rgba.w as usize) * (rgba.h as usize);
     if total == 0 {
         return (0.0, 0.0, [0, 0, 0], true);
     }
@@ -74,11 +546,13 @@ fn image_stats(rgba: &RgbaImage) -> (f64, f64, [u8; 3], bool) {
     let mut sampled = 0u64;
     let mut has_alpha = false;
 
-    for (idx, px) in rgba.pixels().enumerate() {
-        if idx % step != 0 {
-            continue;
-        }
-        let [r, g, b, a] = px.0;
+    let mut idx = 0usize;
+    while idx < total {
+        let o = idx * 4;
+        let r = rgba.data[o];
+        let g = rgba.data[o + 1];
+        let b = rgba.data[o + 2];
+        let a = rgba.data[o + 3];
         if a < 255 {
             has_alpha = true;
         }
@@ -89,6 +563,7 @@ fn image_stats(rgba: &RgbaImage) -> (f64, f64, [u8; 3], bool) {
         sum_rgb[1] += g as u64;
         sum_rgb[2] += b as u64;
         sampled += 1;
+        idx += step;
     }
     let n = sampled.max(1) as f64;
     let mean = sum_luma / n;
@@ -108,9 +583,8 @@ fn cmd_info(args: &Args) -> Result<(), String> {
     let mut results = Vec::new();
     for p in &args.positionals {
         let img = load_img(p)?;
-        let (w, h) = img.dimensions();
-        let rgba = img.to_rgba8();
-        let (luma, stddev, avg, has_alpha) = image_stats(&rgba);
+        let (w, h) = (img.w, img.h);
+        let (luma, stddev, avg, has_alpha) = image_stats(&img);
         let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
         results.push(Value::obj(vec![
             ("path", Value::str_val(p)),
@@ -140,7 +614,7 @@ fn cmd_resize(args: &Args) -> Result<(), String> {
     let inp = args.req_pos(0, "input")?;
     let out_path = args.opt("out").ok_or_else(|| "missing --out <path>".to_string())?;
     let img = load_img(inp)?;
-    let (w, h) = img.dimensions();
+    let (w, h) = (img.w, img.h);
 
     let (nw, nh) = if let Some(max_dim) = args.opt("max") {
         let m: u32 = max_dim
@@ -157,7 +631,7 @@ fn cmd_resize(args: &Args) -> Result<(), String> {
         let rw = args.opt_u32("width", 0)?;
         let rh = args.opt_u32("height", 0)?;
         match (rw, rh) {
-            (0, 0) => (w, h), // Pure format conversion when no dimensions given
+            (0, 0) => (w, h),
             (tw, 0) => (tw, ((h as f64 * tw as f64) / w.max(1) as f64).round().max(1.0) as u32),
             (0, th) => (((w as f64 * th as f64) / h.max(1) as f64).round().max(1.0) as u32, th),
             (tw, th) => (tw, th),
@@ -167,7 +641,7 @@ fn cmd_resize(args: &Args) -> Result<(), String> {
     let resized = if (nw, nh) == (w, h) {
         img
     } else {
-        img.resize_exact(nw, nh, imageops::FilterType::Triangle)
+        img.resize_bilinear(nw, nh)
     };
     save_img(&resized, out_path)?;
     let size = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
@@ -194,12 +668,12 @@ fn cmd_crop(args: &Args) -> Result<(), String> {
         .ok_or_else(|| "missing --box x,y,w,h".to_string())?;
     let (x, y, cw, ch) = parse_box4(box_str)?;
     let img = load_img(inp)?;
-    let (iw, ih) = img.dimensions();
+    let (iw, ih) = (img.w, img.h);
     let x = x.min(iw.saturating_sub(1));
     let y = y.min(ih.saturating_sub(1));
     let cw = cw.min(iw - x).max(1);
     let ch = ch.min(ih - y).max(1);
-    let cropped = img.crop_imm(x, y, cw, ch);
+    let cropped = img.crop(x, y, cw, ch);
     save_img(&cropped, out_path)?;
     print_json(
         &Value::obj(vec![
@@ -217,16 +691,17 @@ fn cmd_diff(args: &Args) -> Result<(), String> {
     let pb = args.req_pos(1, "image_b")?;
     let threshold = args.opt_u32("threshold", 10)? as i32;
 
-    let ia = load_img(pa)?.to_rgba8();
+    let ia = load_img(pa)?;
     let ib_raw = load_img(pb)?;
-    let (w, h) = ia.dimensions();
-    let ib = if ib_raw.dimensions() != (w, h) {
-        ib_raw.resize_exact(w, h, imageops::FilterType::Triangle).to_rgba8()
+    let (w, h) = (ia.w, ia.h);
+    let same_dims = (ib_raw.w, ib_raw.h) == (w, h);
+    let ib = if !same_dims {
+        ib_raw.resize_bilinear(w, h)
     } else {
-        ib_raw.to_rgba8()
+        ib_raw
     };
 
-    let mut diff_img = args.opt("out").map(|_| RgbaImage::new(w, h));
+    let mut diff_img = args.opt("out").map(|_| RgbaImg::new(w, h, [0, 0, 0, 255]));
     let mut changed_pixels = 0u64;
     let mut sum_abs = 0u64;
     let mut min_x = w;
@@ -235,12 +710,15 @@ fn cmd_diff(args: &Args) -> Result<(), String> {
     let mut max_y = 0u32;
 
     for y in 0..h {
+        let row_off = y as usize * w as usize * 4;
         for x in 0..w {
-            let a = ia.get_pixel(x, y).0;
-            let b = ib.get_pixel(x, y).0;
-            let dr = (a[0] as i32 - b[0] as i32).abs();
-            let dg = (a[1] as i32 - b[1] as i32).abs();
-            let db = (a[2] as i32 - b[2] as i32).abs();
+            let o = row_off + x as usize * 4;
+            let ar = ia.data[o];
+            let ag = ia.data[o + 1];
+            let ab = ia.data[o + 2];
+            let dr = (ar as i32 - ib.data[o] as i32).abs();
+            let dg = (ag as i32 - ib.data[o + 1] as i32).abs();
+            let db = (ab as i32 - ib.data[o + 2] as i32).abs();
             let max_c = dr.max(dg).max(db);
             sum_abs += (dr + dg + db) as u64;
             if max_c > threshold {
@@ -250,17 +728,16 @@ fn cmd_diff(args: &Args) -> Result<(), String> {
                 max_x = max_x.max(x);
                 max_y = max_y.max(y);
                 if let Some(ref mut d) = diff_img {
-                    d.put_pixel(x, y, Rgba([255, 48, 64, 255]));
+                    d.data[o..o + 4].copy_from_slice(&[255, 48, 64, 255]);
                 }
             } else if let Some(ref mut d) = diff_img {
-                // Dim unchanged background
-                d.put_pixel(x, y, Rgba([a[0] / 3, a[1] / 3, a[2] / 3, 255]));
+                d.data[o..o + 4].copy_from_slice(&[ar / 3, ag / 3, ab / 3, 255]);
             }
         }
     }
 
     if let (Some(out_path), Some(d)) = (args.opt("out"), diff_img) {
-        save_img(&DynamicImage::ImageRgba8(d), out_path)?;
+        save_img(&d, out_path)?;
     }
 
     let total = (w as u64 * h as u64).max(1);
@@ -280,7 +757,7 @@ fn cmd_diff(args: &Args) -> Result<(), String> {
     print_json(
         &Value::obj(vec![
             ("identical", Value::Bool(changed_pixels == 0)),
-            ("same_dimensions", Value::Bool(ib_raw.dimensions() == (w, h))),
+            ("same_dimensions", Value::Bool(same_dims)),
             ("changed_pixels", Value::uint(changed_pixels)),
             ("total_pixels", Value::uint(total)),
             ("changed_percent", Value::num((pct * 1000.0).round() / 1000.0)),
@@ -300,7 +777,7 @@ fn cmd_blank(args: &Args) -> Result<(), String> {
     let std_thresh = args.opt_f64("threshold", 4.0)?;
     let mut rows = Vec::new();
     for p in &args.positionals {
-        let rgba = load_img(p)?.to_rgba8();
+        let rgba = load_img(p)?;
         let (luma, stddev, avg, _) = image_stats(&rgba);
         let is_solid = stddev <= std_thresh;
         let classification = if !is_solid {
@@ -369,16 +846,13 @@ pub fn make_grid(
     tile_w: u32,
     out_path: &str,
 ) -> Result<(u32, u32), String> {
-    let mut loaded: Vec<(RgbaImage, String)> = Vec::new();
+    let mut loaded: Vec<(RgbaImg, String)> = Vec::new();
     let mut max_tile_h = 1u32;
 
     for (idx, p) in paths.iter().enumerate() {
         let img = load_img(p)?;
-        let (w, h) = img.dimensions();
-        let nh = ((h as f64 * tile_w as f64) / w.max(1) as f64).round().max(1.0) as u32;
-        let scaled = img
-            .resize_exact(tile_w, nh, imageops::FilterType::Triangle)
-            .to_rgba8();
+        let nh = ((img.h as f64 * tile_w as f64) / img.w.max(1) as f64).round().max(1.0) as u32;
+        let scaled = img.resize_bilinear(tile_w, nh);
         max_tile_h = max_tile_h.max(nh);
         let lbl = labels.get(idx).cloned().unwrap_or_else(|| format!("#{}", idx + 1));
         loaded.push((scaled, lbl));
@@ -400,28 +874,26 @@ pub fn make_grid(
     let canvas_w = cols * cell_w + pad;
     let canvas_h = rows * cell_h + pad;
 
-    let mut canvas = RgbaImage::from_pixel(canvas_w, canvas_h, Rgba([18, 20, 24, 255]));
+    let mut canvas = RgbaImg::new(canvas_w, canvas_h, [18, 20, 24, 255]);
     for (idx, (tile, lbl)) in loaded.iter().enumerate() {
         let r = (idx as u32) / cols;
         let c = (idx as u32) % cols;
         let ox = pad + c * cell_w;
         let oy = pad + r * cell_h;
-        // Draw header strip
-        fill_rect(&mut canvas, ox, oy, tile_w, label_h, Rgba([32, 36, 44, 255]));
-        draw_text(&mut canvas, ox + 6, oy + 6, lbl, Rgba([235, 240, 248, 255]), 1);
-        // Blit tile
-        imageops::overlay(&mut canvas, tile, ox as i64, (oy + label_h) as i64);
+        fill_rect(&mut canvas, ox, oy, tile_w, label_h, [32, 36, 44, 255]);
+        draw_text(&mut canvas, ox + 6, oy + 6, lbl, [235, 240, 248, 255], 1);
+        canvas.overlay(tile, ox, oy + label_h);
     }
 
-    save_img(&DynamicImage::ImageRgba8(canvas), out_path)?;
+    save_img(&canvas, out_path)?;
     Ok((canvas_w, canvas_h))
 }
 
 fn cmd_annotate(args: &Args) -> Result<(), String> {
     let inp = args.req_pos(0, "input")?;
     let out_path = args.opt("out").ok_or_else(|| "missing --out <path>".to_string())?;
-    let mut rgba = load_img(inp)?.to_rgba8();
-    let color = Rgba([255, 64, 64, 255]);
+    let mut rgba = load_img(inp)?;
+    let color = [255, 64, 64, 255];
 
     if let Some(boxes) = args.opt("box") {
         for spec in boxes.split(';') {
@@ -429,10 +901,10 @@ fn cmd_annotate(args: &Args) -> Result<(), String> {
             let (x, y, w, h) = parse_box4(coords)?;
             draw_rect_outline(&mut rgba, x, y, w, h, 3, color);
             if !label.is_empty() {
-                let lw = (label.len() as u32 * 6 + 8).min(rgba.width().saturating_sub(x));
+                let lw = (label.len() as u32 * 6 + 8).min(rgba.w.saturating_sub(x));
                 let ly = y.saturating_sub(14);
                 fill_rect(&mut rgba, x, ly, lw, 14, color);
-                draw_text(&mut rgba, x + 4, ly + 3, label, Rgba([255, 255, 255, 255]), 1);
+                draw_text(&mut rgba, x + 4, ly + 3, label, [255, 255, 255, 255], 1);
             }
         }
     }
@@ -448,7 +920,7 @@ fn cmd_annotate(args: &Args) -> Result<(), String> {
         }
     }
 
-    save_img(&DynamicImage::ImageRgba8(rgba), out_path)?;
+    save_img(&rgba, out_path)?;
     print_json(
         &Value::obj(vec![("ok", Value::Bool(true)), ("out", Value::str_val(out_path))]),
         !args.has("minify"),
@@ -462,7 +934,6 @@ fn cmd_raster(args: &Args) -> Result<(), String> {
     let size_px = args.opt_u32("size", 512)?;
     let size_s = size_px.to_string();
 
-    // 1. Prefer resvg or rsvg-convert if available on PATH / cache
     if let Some(resvg) = crate::envmgr::resolve_tool("resvg") {
         let (code, _, err) = crate::cli::run_cmd_capture(&resvg, &["-w", &size_s, inp, out_path])?;
         if code == 0 {
@@ -478,7 +949,6 @@ fn cmd_raster(args: &Args) -> Result<(), String> {
         return Err(format!("rsvg-convert failed: {}", err.trim()));
     }
 
-    // 2. macOS native zero-install fallback: sips for .icns/.pdf or qlmanage for .svg
     #[cfg(target_os = "macos")]
     {
         if inp.ends_with(".icns") || inp.ends_with(".pdf") {
@@ -491,7 +961,7 @@ fn cmd_raster(args: &Args) -> Result<(), String> {
             }
             return Err(format!("sips raster failed: {}", err.trim()));
         }
-        let tmp_dir = std::env::temp_dir().join(format!("dakun_ql_{}", std::process::id()));
+        let tmp_dir = crate::cli::temp_dir().join(format!("dakun_ql_{}", crate::cli::get_pid()));
         let _ = std::fs::create_dir_all(&tmp_dir);
         let tmp_s = tmp_dir.to_string_lossy().into_owned();
         let (code, _, err) = crate::cli::run_cmd_capture(
@@ -519,7 +989,7 @@ fn cmd_raster(args: &Args) -> Result<(), String> {
 
 fn finish_raster(inp: &str, out_path: &str, backend: &str, args: &Args) -> Result<(), String> {
     let bytes = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
-    let dims = load_img(out_path).map(|i| i.dimensions()).unwrap_or((0, 0));
+    let dims = load_img(out_path).map(|i| (i.w, i.h)).unwrap_or((0, 0));
     print_json(
         &Value::obj(vec![
             ("ok", Value::Bool(true)),
@@ -549,9 +1019,9 @@ fn parse_box4(s: &str) -> Result<(u32, u32, u32, u32), String> {
     Ok((p(0)?, p(1)?, p(2)?, p(3)?))
 }
 
-fn fill_rect(img: &mut RgbaImage, x: u32, y: u32, w: u32, h: u32, color: Rgba<u8>) {
-    let max_x = (x.saturating_add(w)).min(img.width());
-    let max_y = (y.saturating_add(h)).min(img.height());
+fn fill_rect(img: &mut RgbaImg, x: u32, y: u32, w: u32, h: u32, color: [u8; 4]) {
+    let max_x = (x.saturating_add(w)).min(img.w);
+    let max_y = (y.saturating_add(h)).min(img.h);
     for py in y..max_y {
         for px in x..max_x {
             img.put_pixel(px, py, color);
@@ -559,15 +1029,14 @@ fn fill_rect(img: &mut RgbaImage, x: u32, y: u32, w: u32, h: u32, color: Rgba<u8
     }
 }
 
-fn draw_rect_outline(img: &mut RgbaImage, x: u32, y: u32, w: u32, h: u32, t: u32, color: Rgba<u8>) {
+fn draw_rect_outline(img: &mut RgbaImg, x: u32, y: u32, w: u32, h: u32, t: u32, color: [u8; 4]) {
     fill_rect(img, x, y, w, t, color);
     fill_rect(img, x, y.saturating_add(h).saturating_sub(t), w, t, color);
     fill_rect(img, x, y, t, h, color);
     fill_rect(img, x.saturating_add(w).saturating_sub(t), y, t, h, color);
 }
 
-/// Ultra-compact 5x7 ASCII bitmap font renderer (zero font file dependencies!).
-fn draw_text(img: &mut RgbaImage, mut x: u32, y: u32, text: &str, color: Rgba<u8>, scale: u32) {
+fn draw_text(img: &mut RgbaImg, mut x: u32, y: u32, text: &str, color: [u8; 4], scale: u32) {
     for ch in text.chars() {
         let glyph = glyph_5x7(ch.to_ascii_uppercase());
         for (row, &bits) in glyph.iter().enumerate() {
@@ -585,7 +1054,7 @@ fn draw_text(img: &mut RgbaImage, mut x: u32, y: u32, text: &str, color: Rgba<u8
             }
         }
         x += 6 * scale;
-        if x + 6 * scale >= img.width() {
+        if x + 6 * scale >= img.w {
             break;
         }
     }

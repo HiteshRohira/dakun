@@ -14,14 +14,14 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
         "utf8" => cmd_utf8(args),
         "calc" => cmd_calc(args),
         "help" | "--help" | "-h" => {
-            println!(
+            crate::cli::write_stdout_line(
                 "dakun data <subcommand>
   json [expr] [file]        Query, format, minify, sort-keys, validate JSON/JSONL
   diff <a.json> <b.json>    Structural JSON diff
   convert <file> --to <fmt> Convert between json, yaml, toml, csv, tsv, plist
   sqlite <db> [sql]         Inspect SQLite tables/header or run read-only query to JSON
   utf8 <file> [--fix]       Detect/fix BOM, UTF-16LE/BE, cp1252, and CRLF/LF line endings
-  calc <expr>               Math evaluator, stats (--stats), unit & base conversions"
+  calc <expr>               Math evaluator, stats (--stats), unit & base conversions",
             );
             Ok(())
         }
@@ -80,7 +80,7 @@ fn cmd_json(args: &Args) -> Result<(), String> {
 fn emit_value(val: &Value, raw: bool, pretty: bool) {
     if raw {
         if let Value::String(s) = val {
-            println!("{s}");
+            crate::cli::write_stdout_line(s);
             return;
         }
     }
@@ -159,7 +159,7 @@ fn cmd_convert(args: &Args) -> Result<(), String> {
             args.has("pretty"),
         );
     } else {
-        println!("{output}");
+        crate::cli::write_stdout_line(&output);
     }
     Ok(())
 }
@@ -782,9 +782,13 @@ fn cmd_sqlite(args: &Args) -> Result<(), String> {
     let db_path = args.req_pos(0, "db.sqlite")?;
     let sql = args.pos(1);
 
-    // Pure-Rust SQLite3 header inspection (works even without sqlite3 binary!)
-    let header_bytes = std::fs::read(db_path).map_err(|e| format!("cannot read '{db_path}': {e}"))?;
-    if header_bytes.len() < 100 || !header_bytes.starts_with(b"SQLite format 3\0") {
+    // Pure-Rust SQLite3 header inspection (read only first 100 bytes instead of whole DB!)
+    let mut f = std::fs::File::open(db_path).map_err(|e| format!("cannot read '{db_path}': {e}"))?;
+    let file_size = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut header_bytes = [0u8; 100];
+    std::io::Read::read_exact(&mut f, &mut header_bytes)
+        .map_err(|_| format!("'{db_path}' is not a valid SQLite 3 database"))?;
+    if !header_bytes.starts_with(b"SQLite format 3\0") {
         return Err(format!("'{db_path}' is not a valid SQLite 3 database"));
     }
     let page_size = {
@@ -851,7 +855,7 @@ fn cmd_sqlite(args: &Args) -> Result<(), String> {
 
     let info = Value::obj(vec![
         ("path", Value::str_val(db_path)),
-        ("size_bytes", Value::uint(header_bytes.len() as u64)),
+        ("size_bytes", Value::uint(file_size)),
         ("page_size", Value::uint(page_size as u64)),
         ("page_count", Value::uint(page_count as u64)),
         ("text_encoding", Value::str_val(encoding)),
@@ -989,7 +993,7 @@ fn cmd_calc(args: &Args) -> Result<(), String> {
         if nums.is_empty() {
             return Err("no numbers provided for --stats".to_string());
         }
-        nums.sort_by(|a, b| a.total_cmp(b));
+        crate::cli::sort_by(&mut nums, |a, b| a.total_cmp(b));
         let n = nums.len() as f64;
         let sum: f64 = nums.iter().sum();
         let mean = sum / n;
@@ -1019,7 +1023,7 @@ fn cmd_calc(args: &Args) -> Result<(), String> {
     }
     let val = eval_math(&expr)?;
     if args.has("raw") {
-        println!("{val}");
+        crate::cli::write_stdout_line(&val.to_string());
     } else {
         let mut pairs = vec![("expr", Value::str_val(expr)), ("result", Value::num(val))];
         if val.fract() == 0.0 && val >= 0.0 && val <= u64::MAX as f64 {

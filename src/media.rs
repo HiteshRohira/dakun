@@ -16,14 +16,14 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
         "trim" => cmd_trim(args),
         "transcode" => cmd_transcode(args),
         "help" | "--help" | "-h" => {
-            println!(
+            crate::cli::write_stdout_line(
                 "dakun media <subcommand>
   probe <file>                     Normalized JSON of streams, codecs, FPS, duration, tags
   frames <file> --at 0,2,5         Extract frames to dir and/or --grid contact.png
   fixture <video|audio|silence>    Generate deterministic test media (-o out.mp4 --duration 5)
   analyze <file> [--loudness|--silence|--black|--ssim ref] Audio/video QA metrics
   trim <in> -o <out> --start 2 --duration 5  Fast stream clip trim
-  transcode <in> -o <out>          Compact H.264/WebM/GIF conversion (--crf 26 --width 1280 --fps 12)"
+  transcode <in> -o <out>          Compact H.264/WebM/GIF conversion (--crf 26 --width 1280 --fps 12)",
             );
             Ok(())
         }

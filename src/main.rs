@@ -1,9 +1,13 @@
 //! dakun: Ultra-small, ultra-fast cross-platform utility CLI built for AI agents.
 
+#![cfg_attr(unix, no_main)]
+
 mod binutil;
 mod cli;
 mod crypto;
 mod data;
+#[cfg(target_os = "macos")]
+mod dylib;
 mod envmgr;
 mod img;
 mod json;
@@ -13,20 +17,98 @@ mod ops;
 mod screen;
 mod sys;
 
-use cli::{Args, print_json};
+use cli::{Args, print_json, write_stderr_line, write_stdout_bytes};
 use json::Value;
 
+const VERSION_LINE: &[u8] = concat!("dakun ", env!("CARGO_PKG_VERSION"), "\n").as_bytes();
+
+const HELP_TEXT: &[u8] = concat!(
+    "dakun ",
+    env!("CARGO_PKG_VERSION"),
+    " - ultra-fast agent utility CLI (JSON-first, cross-platform)
+
+TOP-LEVEL POWER TOOLS:
+  bench    Benchmark any command (warmup + N runs -> min/p50/p95/p99/mean/stddev ms)
+  run      Managed server start-wait-test-teardown or hard-timeout command runner
+  log      Extract & deduplicate errors/panics from noisy build/test/server logs
+
+DOMAINS:
+  img      Visual QA: info, resize, crop, diff, blank, grid, annotate, raster
+  media    Media QA: probe, frames, fixture, analyze, trim, transcode
+  screen   Desktop: displays, windows, focus, move, capture, record
+  data     Data & UTF-8: json, diff, convert, sqlite, utf8, calc
+  sys      System: ports, free-port, ps, kill, du, info, settings, doctor
+  net      Network: fetch, probe, extract, serve, wait, cdp
+  bin      Archives & Forensics: list, unpack, pack, info, strings, hash, sign
+  env      Tool Cache & Config: list, which, ensure, dotenv, path, doctor
+
+DISCOVERY:
+  dakun list [domain]    Compact machine-readable JSON catalog for agents
+  dakun <domain> help    Show commands and flags for one domain\n"
+)
+.as_bytes();
+
+const LIST_COMPACT: &[u8] = concat!(
+    r#"{"name":"dakun","version":""#,
+    env!("CARGO_PKG_VERSION"),
+    r#"","domains":[{"domain":"bench","description":"Built-in Command Benchmarker (min/p50/p95/p99/mean/stddev)","commands":["bench"]},{"domain":"run","description":"Managed Start-Wait-Test-Teardown & Hard Timeout Runner","commands":["run"]},{"domain":"log","description":"Smart Log Error Extractor & Deduplicator","commands":["log"]},{"domain":"img","description":"Visual QA & Image Toolkit (+ SVG/Icon Rasterizer)","commands":["info","resize","crop","diff","blank","grid","annotate","raster"]},{"domain":"media","description":"Media Probing, Frames & Test Fixtures","commands":["probe","frames","fixture","analyze","trim","transcode"]},{"domain":"screen","description":"Desktop Displays, Windows, Capture & Recording","commands":["displays","windows","focus","move","capture","record"]},{"domain":"data","description":"JSON/YAML/TOML/CSV/Plist, SQLite, UTF-8 & Math","commands":["json","diff","convert","sqlite","utf8","calc"]},{"domain":"sys","description":"Processes, Ports, Disk Usage, Hardware & OS Diagnostics","commands":["ports","free-port","ps","kill","du","info","settings","doctor"]},{"domain":"net","description":"HTTP Probing, HTML Extract, Range Server, Port Wait & CDP","commands":["fetch","probe","extract","serve","wait","cdp"]},{"domain":"bin","description":"Archives (ZIP/TAR/ASAR/APK/7z) & Binary Forensics","commands":["list","unpack","pack","info","strings","hash","sign"]},{"domain":"env","description":"Portable Tool Cache (~/.dakun/tools), Dotenv Audit & Doctor","commands":["list","which","ensure","dotenv","path","doctor"]}]}"#,
+    "\n"
+)
+.as_bytes();
+
+#[cfg(unix)]
+#[unsafe(no_mangle)]
+pub extern "C" fn main(argc: i32, argv: *const *const std::ffi::c_char) -> i32 {
+    if argc <= 1 {
+        write_stdout_bytes(HELP_TEXT);
+        return 0;
+    }
+    let first = unsafe { std::ffi::CStr::from_ptr(*argv.add(1)) }.to_bytes();
+    match first {
+        b"-h" | b"--help" | b"help" => {
+            write_stdout_bytes(HELP_TEXT);
+            return 0;
+        }
+        b"-V" | b"--version" | b"version" => {
+            write_stdout_bytes(VERSION_LINE);
+            return 0;
+        }
+        b"list" | b"schema" if argc == 3 => {
+            let second = unsafe { std::ffi::CStr::from_ptr(*argv.add(2)) }.to_bytes();
+            if second == b"--minify" {
+                write_stdout_bytes(LIST_COMPACT);
+                return 0;
+            }
+        }
+        _ => {}
+    }
+
+    let mut raw = Vec::with_capacity((argc - 1) as usize);
+    for i in 1..argc as usize {
+        let cs = unsafe { std::ffi::CStr::from_ptr(*argv.add(i)) };
+        raw.push(cs.to_string_lossy().into_owned());
+    }
+    run_app(&raw)
+}
+
+#[cfg(not(unix))]
 fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     if raw.is_empty() || matches!(raw[0].as_str(), "-h" | "--help" | "help") {
-        print_help();
+        write_stdout_bytes(HELP_TEXT);
         return;
     }
     if matches!(raw[0].as_str(), "-V" | "--version" | "version") {
-        println!("dakun {}", env!("CARGO_PKG_VERSION"));
+        write_stdout_bytes(VERSION_LINE);
         return;
     }
+    let code = run_app(&raw);
+    if code != 0 {
+        std::process::exit(code);
+    }
+}
 
+fn run_app(raw: &[String]) -> i32 {
     let domain = raw[0].as_str();
     let result = match domain {
         "list" | "schema" => cmd_schema(&Args::parse(&raw[1..])),
@@ -52,12 +134,16 @@ fn main() {
             ("ok", Value::Bool(false)),
             ("error", Value::str_val(msg)),
         ]);
-        eprintln!("{}", err.to_compact_string());
-        std::process::exit(1);
+        write_stderr_line(&err.to_compact_string());
+        return 1;
     }
+    0
 }
 
-fn dispatch_domain(rest: &[String], handler: fn(&str, &Args) -> Result<(), String>) -> Result<(), String> {
+fn dispatch_domain(
+    rest: &[String],
+    handler: fn(&str, &Args) -> Result<(), String>,
+) -> Result<(), String> {
     let sub = rest.first().map(|s| s.as_str()).unwrap_or("help");
     let args = if rest.len() > 1 {
         Args::parse(&rest[1..])
@@ -67,56 +153,33 @@ fn dispatch_domain(rest: &[String], handler: fn(&str, &Args) -> Result<(), Strin
     handler(sub, &args)
 }
 
-fn print_help() {
-    println!(
-        "dakun {} - ultra-fast agent utility CLI (JSON-first, cross-platform)
-
-TOP-LEVEL POWER TOOLS:
-  bench    Benchmark any command (warmup + N runs -> min/p50/p95/p99/mean/stddev ms)
-  run      Managed server start-wait-test-teardown or hard-timeout command runner
-  log      Extract & deduplicate errors/panics from noisy build/test/server logs
-
-DOMAINS:
-  img      Visual QA: info, resize, crop, diff, blank, grid, annotate, raster
-  media    Media QA: probe, frames, fixture, analyze, trim, transcode
-  screen   Desktop: displays, windows, focus, move, capture, record
-  data     Data & UTF-8: json, diff, convert, sqlite, utf8, calc
-  sys      System: ports, free-port, ps, kill, du, info, settings, doctor
-  net      Network: fetch, probe, extract, serve, wait, cdp
-  bin      Archives & Forensics: list, unpack, pack, info, strings, hash, sign
-  env      Tool Cache & Config: list, which, ensure, dotenv, path, doctor
-
-DISCOVERY:
-  dakun list [domain]    Compact machine-readable JSON catalog for agents
-  dakun <domain> help    Show commands and flags for one domain",
-        env!("CARGO_PKG_VERSION")
-    );
-}
-
 fn cmd_schema(args: &Args) -> Result<(), String> {
     let filter = args.pos(0);
-    let domains = vec![
-        ("bench", "Built-in Command Benchmarker (min/p50/p95/p99/mean/stddev)", vec!["bench"]),
-        ("run", "Managed Start-Wait-Test-Teardown & Hard Timeout Runner", vec!["run"]),
-        ("log", "Smart Log Error Extractor & Deduplicator", vec!["log"]),
-        ("img", "Visual QA & Image Toolkit (+ SVG/Icon Rasterizer)", vec!["info", "resize", "crop", "diff", "blank", "grid", "annotate", "raster"]),
-        ("media", "Media Probing, Frames & Test Fixtures", vec!["probe", "frames", "fixture", "analyze", "trim", "transcode"]),
-        ("screen", "Desktop Displays, Windows, Capture & Recording", vec!["displays", "windows", "focus", "move", "capture", "record"]),
-        ("data", "JSON/YAML/TOML/CSV/Plist, SQLite, UTF-8 & Math", vec!["json", "diff", "convert", "sqlite", "utf8", "calc"]),
-        ("sys", "Processes, Ports, Disk Usage, Hardware & OS Diagnostics", vec!["ports", "free-port", "ps", "kill", "du", "info", "settings", "doctor"]),
-        ("net", "HTTP Probing, HTML Extract, Range Server, Port Wait & CDP", vec!["fetch", "probe", "extract", "serve", "wait", "cdp"]),
-        ("bin", "Archives (ZIP/TAR/ASAR/APK/7z) & Binary Forensics", vec!["list", "unpack", "pack", "info", "strings", "hash", "sign"]),
-        ("env", "Portable Tool Cache (~/.dakun/tools), Dotenv Audit & Doctor", vec!["list", "which", "ensure", "dotenv", "path", "doctor"]),
+    let domains: &[(&str, &str, &[&str])] = &[
+        ("bench", "Built-in Command Benchmarker (min/p50/p95/p99/mean/stddev)", &["bench"]),
+        ("run", "Managed Start-Wait-Test-Teardown & Hard Timeout Runner", &["run"]),
+        ("log", "Smart Log Error Extractor & Deduplicator", &["log"]),
+        ("img", "Visual QA & Image Toolkit (+ SVG/Icon Rasterizer)", &["info", "resize", "crop", "diff", "blank", "grid", "annotate", "raster"]),
+        ("media", "Media Probing, Frames & Test Fixtures", &["probe", "frames", "fixture", "analyze", "trim", "transcode"]),
+        ("screen", "Desktop Displays, Windows, Capture & Recording", &["displays", "windows", "focus", "move", "capture", "record"]),
+        ("data", "JSON/YAML/TOML/CSV/Plist, SQLite, UTF-8 & Math", &["json", "diff", "convert", "sqlite", "utf8", "calc"]),
+        ("sys", "Processes, Ports, Disk Usage, Hardware & OS Diagnostics", &["ports", "free-port", "ps", "kill", "du", "info", "settings", "doctor"]),
+        ("net", "HTTP Probing, HTML Extract, Range Server, Port Wait & CDP", &["fetch", "probe", "extract", "serve", "wait", "cdp"]),
+        ("bin", "Archives (ZIP/TAR/ASAR/APK/7z) & Binary Forensics", &["list", "unpack", "pack", "info", "strings", "hash", "sign"]),
+        ("env", "Portable Tool Cache (~/.dakun/tools), Dotenv Audit & Doctor", &["list", "which", "ensure", "dotenv", "path", "doctor"]),
     ];
 
     let entries: Vec<Value> = domains
-        .into_iter()
+        .iter()
         .filter(|(id, _, _)| filter.is_none_or(|f| f == *id))
         .map(|(id, desc, cmds)| {
             Value::obj(vec![
-                ("domain", Value::str_val(id)),
-                ("description", Value::str_val(desc)),
-                ("commands", Value::Array(cmds.into_iter().map(Value::str_val).collect())),
+                ("domain", Value::str_val(*id)),
+                ("description", Value::str_val(*desc)),
+                (
+                    "commands",
+                    Value::Array(cmds.iter().map(|c| Value::str_val(*c)).collect()),
+                ),
             ])
         })
         .collect();
