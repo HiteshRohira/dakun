@@ -597,12 +597,91 @@ fn eval_stage(val: &Value, stage: &str, out: &mut Vec<Value>) -> Result<(), Stri
                 return Err("map() requires an array".to_string());
             }
         }
+        "sort" => {
+            let Value::Array(a) = val else { return Err("sort requires an array".to_string()) };
+            let mut r = a.clone();
+            crate::cli::sort_by(&mut r, cmp_values);
+            out.push(Value::Array(r));
+        }
+        "min" | "max" | "add" => {
+            let Value::Array(a) = val else { return Err(format!("{stage} requires an array")) };
+            if stage == "add" {
+                let all_num = a.iter().all(|v| v.as_f64().is_some());
+                if all_num {
+                    out.push(Value::num(a.iter().filter_map(|v| v.as_f64()).sum()));
+                } else {
+                    let mut s = String::new();
+                    for v in a {
+                        if let Value::String(x) = v { s.push_str(x) }
+                    }
+                    out.push(Value::String(s));
+                }
+            } else {
+                let mut r = a.clone();
+                crate::cli::sort_by(&mut r, cmp_values);
+                let pick = if stage == "min" { r.first() } else { r.last() };
+                out.push(pick.cloned().unwrap_or(Value::Null));
+            }
+        }
+        _ if (stage.starts_with("sort_by(") || stage.starts_with("group_by(")) && stage.ends_with(')') => {
+            let group = stage.starts_with("group_by(");
+            let inner = &stage[if group { 9 } else { 8 }..stage.len() - 1];
+            let Value::Array(a) = val else { return Err(format!("{} requires an array", if group { "group_by" } else { "sort_by" })) };
+            // Index tiebreak keeps the sort stable, like jq.
+            let mut keyed: Vec<(Value, usize, Value)> = Vec::with_capacity(a.len());
+            for (i, item) in a.iter().enumerate() {
+                let k = query(item, inner)?.into_iter().next().unwrap_or(Value::Null);
+                keyed.push((k, i, item.clone()));
+            }
+            crate::cli::sort_by(&mut keyed, |x, y| cmp_values(&x.0, &y.0).then(x.1.cmp(&y.1)));
+            if group {
+                let mut groups: Vec<Value> = Vec::new();
+                let mut last: Option<Value> = None;
+                for (k, _, v) in keyed {
+                    if last.as_ref() == Some(&k) {
+                        if let Some(Value::Array(g)) = groups.last_mut() { g.push(v) }
+                    } else {
+                        groups.push(Value::Array(vec![v]));
+                        last = Some(k);
+                    }
+                }
+                out.push(Value::Array(groups));
+            } else {
+                out.push(Value::Array(keyed.into_iter().map(|(_, _, v)| v).collect()));
+            }
+        }
         _ if stage.starts_with('.') => {
             eval_path(val, stage, out)?;
+        }
+        // Bare paths like `a.b.2.c` behave like `.a.b.2.c`
+        _ if stage.as_bytes().first().is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') => {
+            eval_path(val, &format!(".{stage}"), out)?;
         }
         _ => return Err(format!("unsupported query stage: '{stage}'")),
     }
     Ok(())
+}
+
+/// jq ordering: null < false < true < numbers < strings < arrays < objects.
+fn cmp_values(a: &Value, b: &Value) -> std::cmp::Ordering {
+    fn rank(v: &Value) -> u8 {
+        match v {
+            Value::Null => 0,
+            Value::Bool(false) => 1,
+            Value::Bool(true) => 2,
+            Value::String(_) => 4,
+            Value::Array(_) => 5,
+            Value::Object(_) => 6,
+            _ => 3,
+        }
+    }
+    match (a, b) {
+        (Value::String(x), Value::String(y)) => x.cmp(y),
+        _ => match (a.as_f64(), b.as_f64()) {
+            (Some(x), Some(y)) => x.total_cmp(&y),
+            _ => rank(a).cmp(&rank(b)),
+        },
+    }
 }
 
 fn eval_predicate(val: &Value, pred: &str) -> Result<bool, String> {
@@ -670,9 +749,18 @@ fn eval_path(val: &Value, path: &str, out: &mut Vec<Value>) -> Result<(), String
                 if i < bytes.len() && bytes[i] == b'?' {
                     i += 1;
                 }
+                let idx = key.parse::<isize>().ok();
                 let mut next = Vec::new();
                 for item in &cur {
-                    next.push(item.get(&key).cloned().unwrap_or(Value::Null));
+                    let v = match (item, idx) {
+                        // `.items.2` indexes arrays, like `.items[2]`
+                        (Value::Array(a), Some(n)) => {
+                            let u = if n < 0 { a.len().checked_sub(n.unsigned_abs()) } else { Some(n as usize) };
+                            u.and_then(|u| a.get(u)).cloned()
+                        }
+                        _ => item.get(&key).cloned(),
+                    };
+                    next.push(v.unwrap_or(Value::Null));
                 }
                 cur = next;
             }

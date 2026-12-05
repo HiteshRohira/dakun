@@ -208,24 +208,30 @@ pub fn cmd_run(raw: &[String]) -> Result<(), String> {
         kill_child(&mut server);
 
         if let Some((code, timed_out, stdout, stderr)) = then_result {
-            print_json(
-                &Value::obj(vec![
-                    ("ok", Value::Bool(code == 0 && !timed_out)),
-                    ("server_pid", Value::uint(srv_pid as u64)),
-                    ("ready_ms", Value::num(ready_ms)),
-                    ("exit_code", Value::int(code as i64)),
-                    ("timed_out", Value::Bool(timed_out)),
-                    ("total_ms", Value::num((t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0)),
-                    ("stdout", Value::str_val(trim_output(&stdout, 6000))),
-                    ("stderr", Value::str_val(trim_output(&stderr, 4000))),
-                ]),
-                !args.has("minify"),
-            );
-            if timed_out {
-                return Err(format!("--then command timed out after {timeout_sec}s"));
+            let error = if timed_out {
+                Some(format!("--then command timed out after {timeout_sec}s"))
+            } else if code != 0 {
+                Some(format!("--then command exited with code {code}"))
+            } else {
+                None
+            };
+            let mut pairs = vec![
+                ("ok", Value::Bool(error.is_none())),
+                ("server_pid", Value::uint(srv_pid as u64)),
+                ("ready_ms", Value::num(ready_ms)),
+                ("exit_code", Value::int(code as i64)),
+                ("timed_out", Value::Bool(timed_out)),
+                ("total_ms", Value::num((t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0)),
+                ("stdout", Value::str_val(trim_output(&stdout, 6000))),
+                ("stderr", Value::str_val(trim_output(&stderr, 4000))),
+            ];
+            let failed = error.is_some();
+            if let Some(e) = error {
+                pairs.push(("error", Value::str_val(e)));
             }
-            if code != 0 {
-                return Err(format!("--then command exited with code {code}"));
+            print_json(&Value::obj(pairs), !args.has("minify"));
+            if failed {
+                return Err(crate::cli::REPORTED);
             }
         } else {
             print_json(
@@ -245,24 +251,27 @@ pub fn cmd_run(raw: &[String]) -> Result<(), String> {
     // Mode B: Simple command with guaranteed hard timeout
     let child = start_child(cmd_slice, false)?;
     let (code, timed_out, stdout, stderr) = wait_with_timeout(child, timeout_sec)?;
-    print_json(
-        &Value::obj(vec![
-            ("ok", Value::Bool(code == 0 && !timed_out)),
-            ("exit_code", Value::int(code as i64)),
-            ("timed_out", Value::Bool(timed_out)),
-            ("elapsed_ms", Value::num((t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0)),
-            ("stdout", Value::str_val(trim_output(&stdout, 6000))),
-            ("stderr", Value::str_val(trim_output(&stderr, 4000))),
-        ]),
-        !args.has("minify"),
-    );
-    if timed_out {
-        return Err(format!("command timed out after {timeout_sec}s"));
+    let error = if timed_out {
+        Some(format!("command timed out after {timeout_sec}s"))
+    } else if code != 0 {
+        Some(format!("command exited with code {code}"))
+    } else {
+        None
+    };
+    let mut pairs = vec![
+        ("ok", Value::Bool(error.is_none())),
+        ("exit_code", Value::int(code as i64)),
+        ("timed_out", Value::Bool(timed_out)),
+        ("elapsed_ms", Value::num((t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0)),
+        ("stdout", Value::str_val(trim_output(&stdout, 6000))),
+        ("stderr", Value::str_val(trim_output(&stderr, 4000))),
+    ];
+    let failed = error.is_some();
+    if let Some(e) = error {
+        pairs.push(("error", Value::str_val(e)));
     }
-    if code != 0 {
-        return Err(format!("command exited with code {code}"));
-    }
-    Ok(())
+    print_json(&Value::obj(pairs), !args.has("minify"));
+    if failed { Err(crate::cli::REPORTED) } else { Ok(()) }
 }
 
 #[cfg(unix)]

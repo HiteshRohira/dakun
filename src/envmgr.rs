@@ -32,12 +32,12 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
         "path" => cmd_path(args),
         "doctor" => cmd_doctor(args),
         "help" | "--help" | "-h" => {
-            crate::cli::write_stdout_line(
+            crate::cli::print_help(
                 "dakun env <subcommand>
   list                         Show all managed/known tools and their resolved locations
   which <tool>                 Resolve tool in ~/.dakun/tools or system PATH (skips Windows stubs)
   ensure <tool>                Install/cache portable tool (rg, ffmpeg, adb, jadx, 7z, gh, sqlite3)
-  dotenv [file] [--example ex] Secret-safe .env audit (masked previews, never prints raw secret values)
+  dotenv [file] [--example ex] Secret-safe .env audit: set/empty, duplicates, example drift; never prints values
   path                         Print ~/.dakun/tools/bin directory for PATH export
   doctor                       Full environment diagnostic (OS, PATH, tools, Windows policy/stub checks)",
             );
@@ -376,58 +376,68 @@ pub fn cmd_doctor(args: &Args) -> Result<(), String> {
 
 fn cmd_dotenv(args: &Args) -> Result<(), String> {
     let env_path = args.pos(0).unwrap_or(".env");
-    let present = parse_dotenv_file(env_path)?;
-    let mut keys_out = Vec::new();
-    let mut empty_keys = Vec::new();
-
-    for (k, v) in &present {
-        let is_empty = v.is_empty();
-        if is_empty {
-            empty_keys.push(Value::str_val(k));
-        }
-        let preview = if is_empty {
-            "".to_string()
-        } else if v.len() <= 4 {
-            "*".repeat(v.len())
+    let entries = parse_dotenv_file(env_path)?;
+    // Values are never echoed, not even a prefix or length: only whether each key is set.
+    // Duplicates are reported with every line they appear on; the last one wins, as in dotenv loaders.
+    let mut keys: Vec<(String, bool, Vec<usize>)> = Vec::new();
+    for (k, v, line) in &entries {
+        if let Some(slot) = keys.iter_mut().find(|(ek, _, _)| ek == k) {
+            slot.1 = !v.is_empty();
+            slot.2.push(*line);
         } else {
-            format!("{}*** (len={})", &v[..2], v.len())
-        };
-        keys_out.push(Value::obj(vec![
-            ("key", Value::str_val(k)),
-            ("set", Value::Bool(!is_empty)),
-            ("masked", Value::str_val(preview)),
-        ]));
+            keys.push((k.clone(), !v.is_empty(), vec![*line]));
+        }
     }
+    let line_list = |ls: &[usize]| Value::Array(ls.iter().map(|l| Value::uint(*l as u64)).collect());
+    let empty_keys: Vec<Value> = keys.iter().filter(|k| !k.1).map(|k| Value::str_val(&k.0)).collect();
+    let duplicates: Vec<Value> = keys
+        .iter()
+        .filter(|k| k.2.len() > 1)
+        .map(|k| Value::obj(vec![("key", Value::str_val(&k.0)), ("lines", line_list(&k.2))]))
+        .collect();
+    let keys_out: Vec<Value> = keys
+        .iter()
+        .map(|(k, set, lines)| {
+            Value::obj(vec![
+                ("key", Value::str_val(k)),
+                ("set", Value::Bool(*set)),
+                ("line", Value::uint(*lines.last().unwrap_or(&0) as u64)),
+            ])
+        })
+        .collect();
 
-    let mut missing = Vec::new();
+    let mut pairs = vec![
+        ("path", Value::str_val(env_path)),
+        ("total_keys", Value::uint(keys.len() as u64)),
+        ("empty_count", Value::uint(empty_keys.len() as u64)),
+        ("empty_keys", Value::Array(empty_keys)),
+        ("duplicate_keys", Value::Array(duplicates)),
+    ];
     if let Some(ex_path) = args.opt("example") {
         let expected = parse_dotenv_file(ex_path)?;
-        for (ek, _) in expected {
-            if !present.iter().any(|(k, _)| k == &ek) {
-                missing.push(Value::str_val(ek));
-            }
-        }
+        let missing: Vec<Value> = expected
+            .iter()
+            .filter(|(ek, _, _)| !keys.iter().any(|(k, _, _)| k == ek))
+            .map(|(ek, _, _)| Value::str_val(ek))
+            .collect();
+        let extra: Vec<Value> = keys
+            .iter()
+            .filter(|(k, _, _)| !expected.iter().any(|(ek, _, _)| ek == k))
+            .map(|(k, _, _)| Value::str_val(k))
+            .collect();
+        pairs.push(("missing_from_example", Value::Array(missing)));
+        pairs.push(("not_in_example", Value::Array(extra)));
     }
-
-    print_json(
-        &Value::obj(vec![
-            ("path", Value::str_val(env_path)),
-            ("total_keys", Value::uint(present.len() as u64)),
-            ("empty_count", Value::uint(empty_keys.len() as u64)),
-            ("missing_from_example", Value::Array(missing)),
-            ("empty_keys", Value::Array(empty_keys)),
-            ("keys", Value::Array(keys_out)),
-        ]),
-        !args.has("minify"),
-    );
+    pairs.push(("keys", Value::Array(keys_out)));
+    print_json(&Value::obj(pairs), !args.has("minify"));
     Ok(())
 }
 
-fn parse_dotenv_file(path: &str) -> Result<Vec<(String, String)>, String> {
+fn parse_dotenv_file(path: &str) -> Result<Vec<(String, String, usize)>, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read '{path}': {e}"))?;
     let mut out = Vec::new();
-    for raw in text.lines() {
+    for (idx, raw) in text.lines().enumerate() {
         let line = raw.trim().strip_prefix("export ").unwrap_or(raw.trim()).trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -436,7 +446,7 @@ fn parse_dotenv_file(path: &str) -> Result<Vec<(String, String)>, String> {
             let key = k.trim().to_string();
             let val = v.trim().trim_matches(|c| c == '"' || c == '\'').to_string();
             if !key.is_empty() {
-                out.push((key, val));
+                out.push((key, val, idx + 1));
             }
         }
     }

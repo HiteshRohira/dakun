@@ -22,9 +22,10 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
         "wait" => cmd_wait(args),
         "cdp" => cmd_cdp(args),
         "help" | "--help" | "-h" => {
-            crate::cli::write_stdout_line(
+            crate::cli::print_help(
                 "dakun net <subcommand>
-  fetch <url> [-o file]        HTTP/HTTPS fetch with redirects, custom method/headers (no PS curl alias!)
+  fetch <url> [-o file] [--json] [-X METHOD] [-H 'K: V'] [-d body] [--timeout 30] [--no-follow] [--no-fail]
+                               HTTP/HTTPS fetch with redirects. Exits 1 on HTTP 4xx/5xx (body still printed) unless --no-fail
   probe <url>                  Measure exact DNS, TCP connect, TLS, TTFB, total ms, headers, and byte-range support
   extract <url>                Extract page title, OpenGraph meta, JSON-LD, links, and readable text
   serve <dir> [--port 0]       Disposable static HTTP/1.1 server WITH Range (206 Partial Content) support
@@ -296,34 +297,52 @@ fn cmd_fetch(args: &Args) -> Result<(), String> {
     }
     let body = args.opt("data").map(|s| s.as_bytes());
     let resp = http_request(method, url, &hdrs, body, timeout, follow)?;
+    // Like `curl --fail-with-body`: HTTP 4xx/5xx exits 1 unless --no-fail.
+    let http_ok = resp.status >= 200 && resp.status < 400;
+    let fail = !http_ok && !args.has("no-fail");
+    let http_err = format!("HTTP {} from {}", resp.status, resp.final_url);
 
     if let Some(out_path) = args.opt("out") {
-        std::fs::write(out_path, &resp.body)
-            .map_err(|e| format!("failed saving '{out_path}': {e}"))?;
-        print_json(
-            &Value::obj(vec![
-                ("ok", Value::Bool(resp.status >= 200 && resp.status < 400)),
-                ("status", Value::uint(resp.status as u64)),
-                ("final_url", Value::str_val(&resp.final_url)),
-                ("bytes", Value::uint(resp.body.len() as u64)),
-                ("out", Value::str_val(out_path)),
-                ("total_ms", Value::num((resp.total_ms * 10.0).round() / 10.0)),
-            ]),
-            !args.has("minify"),
-        );
+        let mut pairs = vec![
+            ("ok", Value::Bool(http_ok)),
+            ("status", Value::uint(resp.status as u64)),
+            ("final_url", Value::str_val(&resp.final_url)),
+            ("bytes", Value::uint(resp.body.len() as u64)),
+        ];
+        if http_ok || !fail {
+            std::fs::write(out_path, &resp.body)
+                .map_err(|e| format!("failed saving '{out_path}': {e}"))?;
+            pairs.push(("out", Value::str_val(out_path)));
+        }
+        pairs.push(("total_ms", Value::num((resp.total_ms * 10.0).round() / 10.0)));
+        if !http_ok {
+            pairs.push(("error", Value::str_val(&http_err)));
+        }
+        print_json(&Value::obj(pairs), !args.has("minify"));
+        if fail {
+            return Err(crate::cli::REPORTED);
+        }
     } else if args.has("json") {
-        print_json(
-            &Value::obj(vec![
-                ("status", Value::uint(resp.status as u64)),
-                ("final_url", Value::str_val(&resp.final_url)),
-                ("content_type", resp.header("content-type").map(Value::str_val).unwrap_or(Value::Null)),
-                ("bytes", Value::uint(resp.body.len() as u64)),
-                ("body", Value::str_val(String::from_utf8_lossy(&resp.body))),
-            ]),
-            !args.has("minify"),
-        );
+        let mut pairs = vec![
+            ("ok", Value::Bool(http_ok)),
+            ("status", Value::uint(resp.status as u64)),
+            ("final_url", Value::str_val(&resp.final_url)),
+            ("content_type", resp.header("content-type").map(Value::str_val).unwrap_or(Value::Null)),
+            ("bytes", Value::uint(resp.body.len() as u64)),
+            ("body", Value::str_val(String::from_utf8_lossy(&resp.body))),
+        ];
+        if !http_ok {
+            pairs.push(("error", Value::str_val(&http_err)));
+        }
+        print_json(&Value::obj(pairs), !args.has("minify"));
+        if fail {
+            return Err(crate::cli::REPORTED);
+        }
     } else {
         write_stdout_bytes(&resp.body);
+        if fail {
+            return Err(http_err);
+        }
     }
     Ok(())
 }
