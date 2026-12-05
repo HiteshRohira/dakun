@@ -15,11 +15,13 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
         "settings" => cmd_settings(args),
         "doctor" => envmgr::cmd_doctor(args),
         "help" | "--help" | "-h" => {
-            crate::cli::write_stdout_line(
+            crate::cli::print_help(
                 "dakun sys <subcommand>
   ports [--port N]             List listening TCP/UDP ports with PID and process name
   free-port                    Find and print an available ephemeral localhost TCP port
-  ps [--match text]            List running processes with PID, PPID, memory, and command line
+  ps [--match name] [--args] [--full] [--limit 100]
+                               Processes with PID, PPID, memory, CPU, command line. --match compares the
+                               process name; --args also searches command lines; --full disables the 160-char cut
   kill <pid|:port|name>        Cleanly terminate process(es) by PID, port, or name (--force)
   du [dir] [--top 20]          Fast cross-OS disk & build-artifact size breakdown as JSON
   info                         Hardware, OS, CPU, memory, and host summary as JSON
@@ -135,7 +137,13 @@ fn cmd_ps(args: &Args) -> Result<(), String> {
         .or_else(|| args.pos(0))
         .map(|s| s.to_ascii_lowercase());
     let limit = args.opt_usize("limit", 100)?;
+    // --match compares the process name; --args also searches full command lines.
+    let in_args = args.has("args");
+    let full = args.has("full");
+    let me = crate::cli::get_pid() as u64;
     let mut procs = Vec::new();
+    #[cfg(target_os = "windows")]
+    let _ = (me, full);
 
     #[cfg(not(target_os = "windows"))]
     {
@@ -149,12 +157,25 @@ fn cmd_ps(args: &Args) -> Result<(), String> {
             let ppid = parts[1].parse::<u64>().unwrap_or(0);
             let rss_kb = parts[2].parse::<u64>().unwrap_or(0);
             let cpu = parts[3].parse::<f64>().unwrap_or(0.0);
-            let name = parts[4];
-            let cmd = parts[5..].join(" ");
+            if pid == me || ppid == me {
+                continue; // dakun itself and its own `ps` child
+            }
+            let name = parts[4].rsplit('/').next().unwrap_or(parts[4]);
+            let mut cmd = parts[5..].join(" ");
             if let Some(ref f) = filter {
-                if !name.to_ascii_lowercase().contains(f) && !cmd.to_ascii_lowercase().contains(f) {
+                let hit = name.to_ascii_lowercase().contains(f)
+                    || (in_args && cmd.to_ascii_lowercase().contains(f));
+                if !hit {
                     continue;
                 }
+            }
+            if !full && cmd.len() > 160 {
+                let mut cut = 160;
+                while !cmd.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                cmd.truncate(cut);
+                cmd.push_str("...");
             }
             procs.push(Value::obj(vec![
                 ("pid", Value::uint(pid)),
@@ -185,7 +206,9 @@ fn cmd_ps(args: &Args) -> Result<(), String> {
                 let name = item.get("Name").and_then(|v| v.as_str()).unwrap_or("");
                 let cmd = item.get("CommandLine").and_then(|v| v.as_str()).unwrap_or("");
                 if let Some(ref f) = filter {
-                    if !name.to_ascii_lowercase().contains(f) && !cmd.to_ascii_lowercase().contains(f) {
+                    let hit = name.to_ascii_lowercase().contains(f)
+                        || (in_args && cmd.to_ascii_lowercase().contains(f));
+                    if !hit {
                         continue;
                     }
                 }
@@ -244,6 +267,18 @@ pub fn kill_by_port(port: u16, force: bool) -> Result<Vec<u64>, String> {
     Ok(killed)
 }
 
+/// "3 B", "4.2 KB", "1.5 GB" (binary units), so small directories don't read as 0.
+fn human_bytes(b: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = b as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 { format!("{b} B") } else { format!("{:.1} {}", v, UNITS[i]) }
+}
+
 fn cmd_du(args: &Args) -> Result<(), String> {
     let root = std::path::Path::new(args.pos(0).unwrap_or("."));
     let top = args.opt_usize("top", 20)?;
@@ -285,7 +320,7 @@ fn cmd_du(args: &Args) -> Result<(), String> {
                 ("name", Value::str_val(name)),
                 ("kind", Value::str_val(if is_dir { "dir" } else { "file" })),
                 ("bytes", Value::uint(bytes)),
-                ("mb", Value::num(((bytes as f64 / 1_048_576.0) * 100.0).round() / 100.0)),
+                ("size", Value::str_val(human_bytes(bytes))),
                 ("files", Value::uint(files)),
             ])
         })
@@ -295,7 +330,7 @@ fn cmd_du(args: &Args) -> Result<(), String> {
         &Value::obj(vec![
             ("path", Value::str_val(root.to_string_lossy())),
             ("total_bytes", Value::uint(grand_total)),
-            ("total_mb", Value::num(((grand_total as f64 / 1_048_576.0) * 100.0).round() / 100.0)),
+            ("total_size", Value::str_val(human_bytes(grand_total))),
             ("total_files", Value::uint(grand_files)),
             ("entries", Value::Array(items)),
         ]),

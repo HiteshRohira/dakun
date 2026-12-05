@@ -130,6 +130,9 @@ fn run_app(raw: &[String]) -> i32 {
     };
 
     if let Err(msg) = result {
+        if msg.is_empty() {
+            return 1; // the command already printed its own `"ok": false` result
+        }
         let err = Value::obj(vec![
             ("ok", Value::Bool(false)),
             ("error", Value::str_val(msg)),
@@ -150,6 +153,10 @@ fn dispatch_domain(
     } else {
         Args::parse(&[])
     };
+    if args.has("help") && !matches!(sub, "help" | "--help" | "-h") {
+        cli::set_help_for(sub);
+        return handler("help", &args);
+    }
     handler(sub, &args)
 }
 

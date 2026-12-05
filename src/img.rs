@@ -17,7 +17,7 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
         "annotate" => cmd_annotate(args),
         "raster" => cmd_raster(args),
         "help" | "--help" | "-h" => {
-            crate::cli::write_stdout_line(
+            crate::cli::print_help(
                 "dakun img <subcommand>
   info <img...>                Dimensions, aspect ratio, luma, variance, and file size
   resize <in> -o <out>         Downscale/convert (--max 1280 or --width W --height H; converts format by extension)
@@ -669,20 +669,34 @@ fn cmd_crop(args: &Args) -> Result<(), String> {
     let (x, y, cw, ch) = parse_box4(box_str)?;
     let img = load_img(inp)?;
     let (iw, ih) = (img.w, img.h);
-    let x = x.min(iw.saturating_sub(1));
-    let y = y.min(ih.saturating_sub(1));
-    let cw = cw.min(iw - x).max(1);
-    let ch = ch.min(ih - y).max(1);
+    if cw == 0 || ch == 0 {
+        return Err(format!("crop box {box_str} has zero width or height"));
+    }
+    if x >= iw || y >= ih {
+        return Err(format!(
+            "crop box {box_str} starts outside the {iw}x{ih} image"
+        ));
+    }
+    let (rw, rh) = (cw, ch);
+    let cw = cw.min(iw - x);
+    let ch = ch.min(ih - y);
+    let clipped = cw != rw || ch != rh;
     let cropped = img.crop(x, y, cw, ch);
     save_img(&cropped, out_path)?;
-    print_json(
-        &Value::obj(vec![
-            ("ok", Value::Bool(true)),
-            ("out", Value::str_val(out_path)),
-            ("box", Value::Array(vec![Value::uint(x as u64), Value::uint(y as u64), Value::uint(cw as u64), Value::uint(ch as u64)])),
-        ]),
-        !args.has("minify"),
-    );
+    let bx = |a: u32, b: u32, c: u32, d: u32| {
+        Value::Array(vec![Value::uint(a as u64), Value::uint(b as u64), Value::uint(c as u64), Value::uint(d as u64)])
+    };
+    let mut pairs = vec![
+        ("ok", Value::Bool(true)),
+        ("out", Value::str_val(out_path)),
+        ("box", bx(x, y, cw, ch)),
+    ];
+    if clipped {
+        pairs.push(("clipped", Value::Bool(true)));
+        pairs.push(("requested", bx(x, y, rw, rh)));
+        pairs.push(("image_size", Value::Array(vec![Value::uint(iw as u64), Value::uint(ih as u64)])));
+    }
+    print_json(&Value::obj(pairs), !args.has("minify"));
     Ok(())
 }
 

@@ -56,6 +56,9 @@ impl Args {
             i += 1;
         }
 
+        if bools.iter().any(|b| b == "pretty") {
+            PRETTY_FORCED.store(true, Ordering::Relaxed);
+        }
         Self {
             positionals,
             flags,
@@ -169,6 +172,9 @@ fn is_bool_flag(k: &str) -> bool {
             | "version"
             | "headers-only"
             | "no-follow"
+            | "no-fail"
+            | "args"
+            | "full"
     )
 }
 
@@ -299,8 +305,77 @@ where
     }
 }
 
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+
+static PRETTY_FORCED: AtomicBool = AtomicBool::new(false);
+static HELP_FOR_PTR: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+static HELP_FOR_LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Narrow the next `print_help` call to one subcommand (`dakun net fetch --help`).
+pub fn set_help_for(sub: &str) {
+    let leaked: &'static mut str = Box::leak(sub.to_string().into_boxed_str());
+    HELP_FOR_LEN.store(leaked.len(), Ordering::Relaxed);
+    HELP_FOR_PTR.store(leaked.as_mut_ptr(), Ordering::Relaxed);
+}
+
+fn help_for() -> Option<&'static str> {
+    let p = HELP_FOR_PTR.load(Ordering::Relaxed);
+    if p.is_null() {
+        return None;
+    }
+    let len = HELP_FOR_LEN.load(Ordering::Relaxed);
+    std::str::from_utf8(unsafe { std::slice::from_raw_parts(p, len) }).ok()
+}
+
+/// Print a domain help block, or only the lines for one subcommand when one was requested.
+pub fn print_help(text: &str) {
+    if let Some(sub) = help_for() {
+        let mut lines = text.lines();
+        let header = lines.next().unwrap_or("");
+        let mut out = String::new();
+        let mut taking = false;
+        for line in lines {
+            let indent = line.len() - line.trim_start().len();
+            let t = line.trim_start();
+            if indent <= 2 {
+                taking = t == sub || t.starts_with(&format!("{sub} "));
+            }
+            if taking {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        if !out.is_empty() {
+            let domain = header.split(" <").next().unwrap_or(header);
+            write_stdout_line(&format!("{domain} {sub}\n{}", out.trim_end()));
+            return;
+        }
+    }
+    write_stdout_line(text);
+}
+
+#[cfg(unix)]
+fn stdout_is_tty() -> bool {
+    unsafe extern "C" {
+        fn isatty(fd: i32) -> i32;
+    }
+    unsafe { isatty(1) == 1 }
+}
+
+#[cfg(not(unix))]
+fn stdout_is_tty() -> bool {
+    use std::io::IsTerminal;
+    io::stdout().is_terminal()
+}
+
+/// Error value for a command that already printed its own JSON result (with `"ok": false`).
+/// `main` exits 1 without printing a second error object.
+pub const REPORTED: String = String::new();
+
 #[inline(never)]
 pub fn print_json(val: &Value, pretty: bool) {
+    // Pretty JSON only for humans: piped/captured output stays compact unless --pretty.
+    let pretty = pretty && (PRETTY_FORCED.load(Ordering::Relaxed) || stdout_is_tty());
     let mut out = if pretty {
         val.to_pretty_string()
     } else {

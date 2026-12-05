@@ -16,7 +16,7 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
         "hash" => cmd_hash(args),
         "sign" => cmd_sign(args),
         "help" | "--help" | "-h" => {
-            crate::cli::write_stdout_line(
+            crate::cli::print_help(
                 "dakun bin <subcommand>
   list <archive>               List contents of ZIP, TAR.GZ, ASAR, APK, 7Z
   unpack <archive> [--out dir] Extract ZIP, TAR.GZ, ASAR, APK, 7Z
@@ -833,19 +833,18 @@ fn cmd_hash(args: &Args) -> Result<(), String> {
     if let Some(expected) = args.opt("expect") {
         let e = expected.trim().to_ascii_lowercase();
         let matched = e == s256 || e == s1 || e == m5 || e == c32;
-        print_json(
-            &Value::obj(vec![
-                ("path", Value::str_val(path)),
-                ("matched", Value::Bool(matched)),
-                ("expected", Value::str_val(e)),
-                ("sha256", Value::str_val(s256)),
-            ]),
-            !args.has("minify"),
-        );
+        let mut pairs = vec![
+            ("ok", Value::Bool(matched)),
+            ("path", Value::str_val(path)),
+            ("matched", Value::Bool(matched)),
+            ("expected", Value::str_val(e)),
+            ("sha256", Value::str_val(s256)),
+        ];
         if !matched {
-            return Err("checksum mismatch".to_string());
+            pairs.push(("error", Value::str_val("checksum mismatch")));
         }
-        return Ok(());
+        print_json(&Value::obj(pairs), !args.has("minify"));
+        return if matched { Ok(()) } else { Err(crate::cli::REPORTED) };
     }
 
     print_json(

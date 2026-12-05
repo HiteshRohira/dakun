@@ -16,7 +16,7 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
         "trim" => cmd_trim(args),
         "transcode" => cmd_transcode(args),
         "help" | "--help" | "-h" => {
-            crate::cli::write_stdout_line(
+            crate::cli::print_help(
                 "dakun media <subcommand>
   probe <file>                     Normalized JSON of streams, codecs, FPS, duration, tags
   frames <file> --at 0,2,5         Extract frames to dir and/or --grid contact.png

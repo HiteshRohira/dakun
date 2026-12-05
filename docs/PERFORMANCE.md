@@ -1,6 +1,6 @@
 # Performance baseline and improvement backlog
 
-Measured 2026-12-05 on an Apple M1 Pro (16 GB, macOS 27.2) with `scripts/bench_all.py`: 50 measured runs plus 3 warmup per command, local fixtures, local HTTP and mock CDP servers. All times are wall-clock per invocation and include about 1 ms of Python process-spawn overhead. "Before" is the v0 build (1,124,944 bytes). "After" is the current release (303,616 bytes).
+Measured 2026-12-05 on an Apple M1 Pro (16 GB, macOS 27.2) with `scripts/bench_all.py`: 50 measured runs plus 3 warmup per command, local fixtures, local HTTP and mock CDP servers. All times are wall-clock per invocation and include about 1 ms of Python process-spawn overhead. "Before" is the v0 build (1,124,944 bytes). "After" is v0.1.0 (303,616 bytes).
 
 Screen commands were re-measured with the display awake. During the first overnight run the display was asleep, which made `screen capture` fail 50 of 50 times and made `screen displays` return an empty list (see Failures).
 
@@ -96,23 +96,23 @@ Native launch (100 runs, `dakun bench`, no Python overhead): `--version` 3.96 to
 
 ## Improvement backlog (priority order)
 
-| # | Command | Now | Target | Plan |
-| :--- | :--- | ---: | ---: | :--- |
-| 1 | `screen move` | 1,725 ms | 100 ms | Replace System Events AppleScript with the Accessibility API loaded on demand. |
-| 2 | `img raster` | 192 ms, spiky | 50 ms, steady | In-process SVG rendering; drop `qlmanage`. |
-| 3 | `screen capture` | 93.5 ms | 40 ms | In-process capture with a timeout; clear error when the display sleeps. |
-| 4 | `media frames` | 78.4 ms (2 frames) | 40 ms | One ffmpeg call for all timestamps instead of one call per frame; clamp out-of-range times. |
-| 5 | `screen windows` | 59.5 ms | 20 ms | Profile framework load vs window list; cache keys; avoid CoreGraphics where a lighter API exists. |
-| 6 | `screen focus` | 50.5 ms | 15 ms | LaunchServices in-process instead of `open -a`. |
-| 7 | `sys ps` | 44.7 ms | 5 ms | Read the process table natively (libproc / sysctl) instead of running `ps`. |
-| 8 | `screen displays` | 41.2 ms | 15 ms | Same profiling as `windows`; report sleeping displays. |
-| 9 | `sys ports` | 35.3 ms | 5 ms | Enumerate sockets natively (libproc) instead of running `lsof`. |
-| 10 | `bin sign` | 25.8 ms | 6 ms | `getxattr` plus in-process signature parsing. |
-| 11 | `sys settings` | 10.2 ms | 4 ms | Read preferences in-process instead of running `defaults`. |
-| 12 | `data sqlite` | 7.30 ms | 3.5 ms | Load the system SQLite library on demand instead of running `sqlite3`. |
-| 13 | `bin info` | 5.80 ms | 4.5 ms | Hash and entropy in one pass over the file. |
-| 14 | all in-process commands | 3.0 to 4.6 ms | 3.0 ms | Remaining launch cost is about 0.3 ms above an empty binary; trim allocations on the hot path. |
-| 15 | `media probe/fixture/analyze/trim/transcode` | 35 to 42 ms | ext floor | Bound by ffmpeg/ffprobe startup (about 33 ms). Nothing to gain in dakun itself. |
+| # | Command | Now | Plan |
+| :--- | :--- | ---: | :--- |
+| 1 | `screen move` | 1,725 ms | Replace System Events AppleScript with the Accessibility API loaded on demand. |
+| 2 | `img raster` | 192 ms, spiky | In-process SVG rendering; drop `qlmanage`. |
+| 3 | `screen capture` | 93.5 ms | In-process capture with a timeout; clear error when the display sleeps. |
+| 4 | `media frames` | 78.4 ms (2 frames) | One ffmpeg call for all timestamps instead of one call per frame; clamp out-of-range times. |
+| 5 | `screen windows` | 59.5 ms | Profile framework load vs window list; cache keys; avoid CoreGraphics where a lighter API exists. |
+| 6 | `screen focus` | 50.5 ms | LaunchServices in-process instead of `open -a`. |
+| 7 | `sys ps` | 44.7 ms | Read the process table natively (libproc / sysctl) instead of running `ps`. |
+| 8 | `screen displays` | 41.2 ms | Same profiling as `windows`; report sleeping displays. |
+| 9 | `sys ports` | 35.3 ms | Enumerate sockets natively (libproc) instead of running `lsof`. |
+| 10 | `bin sign` | 25.8 ms | `getxattr` plus in-process signature parsing. |
+| 11 | `sys settings` | 10.2 ms | Read preferences in-process instead of running `defaults`. |
+| 12 | `data sqlite` | 7.30 ms | Load the system SQLite library on demand instead of running `sqlite3`. |
+| 13 | `bin info` | 5.80 ms | Hash and entropy in one pass over the file. |
+| 14 | all in-process commands | 3.0 to 4.6 ms | Remaining launch cost is about 0.3 ms above an empty binary; trim allocations on the hot path. |
+| 15 | `media probe/fixture/analyze/trim/transcode` | 35 to 42 ms | Bound by ffmpeg/ffprobe startup (about 33 ms). Nothing to gain in dakun itself. |
 
 ## Not yet covered by the benchmark
 

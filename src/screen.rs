@@ -14,7 +14,7 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
         "capture" => cmd_capture(args),
         "record" => cmd_record(args),
         "help" | "--help" | "-h" => {
-            crate::cli::write_stdout_line(
+            crate::cli::print_help(
                 "dakun screen <subcommand>
   displays                     List connected and virtual displays with exact bounds
   windows [--app name]         List visible desktop windows (ID, app, title, PID, bounds)

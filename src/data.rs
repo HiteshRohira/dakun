@@ -14,14 +14,16 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
         "utf8" => cmd_utf8(args),
         "calc" => cmd_calc(args),
         "help" | "--help" | "-h" => {
-            crate::cli::write_stdout_line(
+            crate::cli::print_help(
                 "dakun data <subcommand>
   json [expr] [file]        Query, format, minify, sort-keys, validate JSON/JSONL
   diff <a.json> <b.json>    Structural JSON diff
   convert <file> --to <fmt> Convert between json, yaml, toml, csv, tsv, plist
   sqlite <db> [sql]         Inspect SQLite tables/header or run read-only query to JSON
   utf8 <file> [--fix]       Detect/fix BOM, UTF-16LE/BE, cp1252, and CRLF/LF line endings
-  calc <expr>               Math evaluator, stats (--stats), unit & base conversions",
+  calc '<expr>' [--raw]     Math: + - * / % ^, sqrt/abs/round/ln/log2/sin..., pi, e, 0x.., KB..TB
+  calc '<expr> to <unit>'   Unit & base conversion: '10 km to mi', '98.6 f to c', '1.5GB to mb', '255 to hex'
+  calc --stats 1,2,3        count/sum/min/max/mean/stddev/p50/p95/p99 (commas or spaces)",
             );
             Ok(())
         }
@@ -984,7 +986,13 @@ fn decode_cp1252(bytes: &[u8]) -> String {
 // --- Math, Stats & Unit Evaluator ---
 
 fn cmd_calc(args: &Args) -> Result<(), String> {
-    if let Some(nums_raw) = args.opt("stats") {
+    if let Some(first) = args.opt("stats") {
+        // Accept both `--stats "1,2,3"` and `--stats 1 2 3` (the rest land in positionals).
+        let mut nums_raw = first.to_string();
+        for p in &args.positionals {
+            nums_raw.push(' ');
+            nums_raw.push_str(p);
+        }
         let mut nums: Vec<f64> = nums_raw
             .split(|c: char| c == ',' || c.is_whitespace())
             .filter(|s| !s.is_empty())
@@ -1021,6 +1029,9 @@ fn cmd_calc(args: &Args) -> Result<(), String> {
     if expr.trim().is_empty() {
         return Err("usage: dakun data calc \"(1024 * 768) / 1000\"".to_string());
     }
+    if let Some((lhs, target)) = split_conversion(&expr) {
+        return cmd_convert_units(args, &expr, lhs, target);
+    }
     let val = eval_math(&expr)?;
     if args.has("raw") {
         crate::cli::write_stdout_line(&val.to_string());
@@ -1032,6 +1043,169 @@ fn cmd_calc(args: &Args) -> Result<(), String> {
             pairs.push(("bin", Value::str_val(format!("0b{u:b}"))));
         }
         print_json(&Value::obj(pairs), !args.has("minify"));
+    }
+    Ok(())
+}
+
+/// Split `"<expr> to <unit>"` / `"<expr> in <unit>"` on the last such keyword.
+fn split_conversion(expr: &str) -> Option<(&str, &str)> {
+    let lower = expr.to_ascii_lowercase();
+    let idx = [" to ", " in ", " as "]
+        .iter()
+        .filter_map(|k| lower.rfind(k).map(|i| (i, k.len())))
+        .max_by_key(|(i, _)| *i)?;
+    let (lhs, target) = (expr[..idx.0].trim(), expr[idx.0 + idx.1..].trim());
+    if lhs.is_empty() || target.is_empty() || target.contains(' ') {
+        return None;
+    }
+    Some((lhs, target))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Dim {
+    Length,
+    Mass,
+    Time,
+    Temp,
+    Bytes,
+    Volume,
+    Speed,
+    Angle,
+}
+
+/// (dimension, factor to base unit). Temperatures use the factor as an id (C=0, F=1, K=2).
+fn unit_info(u: &str) -> Option<(Dim, f64)> {
+    use Dim::*;
+    let lu = u.to_ascii_lowercase();
+    let r = match lu.as_str() {
+        "m" | "meter" | "meters" | "metre" | "metres" => (Length, 1.0),
+        "km" | "kilometer" | "kilometers" => (Length, 1000.0),
+        "cm" => (Length, 0.01),
+        "mm" => (Length, 0.001),
+        "um" | "micron" | "microns" => (Length, 1e-6),
+        "nm" => (Length, 1e-9),
+        "mi" | "mile" | "miles" => (Length, 1609.344),
+        "yd" | "yard" | "yards" => (Length, 0.9144),
+        "ft" | "foot" | "feet" => (Length, 0.3048),
+        "inch" | "inches" => (Length, 0.0254),
+        "nmi" => (Length, 1852.0),
+        "kg" | "kilogram" | "kilograms" => (Mass, 1.0),
+        "g" | "gram" | "grams" => (Mass, 0.001),
+        "mg" => (Mass, 1e-6),
+        "lb" | "lbs" | "pound" | "pounds" => (Mass, 0.453_592_37),
+        "oz" | "ounce" | "ounces" => (Mass, 0.028_349_523_125),
+        "s" | "sec" | "secs" | "second" | "seconds" => (Time, 1.0),
+        "ms" => (Time, 1e-3),
+        "us" => (Time, 1e-6),
+        "ns" => (Time, 1e-9),
+        "min" | "mins" | "minute" | "minutes" => (Time, 60.0),
+        "h" | "hr" | "hrs" | "hour" | "hours" => (Time, 3600.0),
+        "d" | "day" | "days" => (Time, 86400.0),
+        "wk" | "week" | "weeks" => (Time, 604_800.0),
+        "c" | "celsius" => (Temp, 0.0),
+        "f" | "fahrenheit" => (Temp, 1.0),
+        "k" | "kelvin" => (Temp, 2.0),
+        "b" | "byte" | "bytes" => (Bytes, 1.0),
+        "kb" | "kib" => (Bytes, 1024.0),
+        "mb" | "mib" => (Bytes, 1024.0 * 1024.0),
+        "gb" | "gib" => (Bytes, 1024.0 * 1024.0 * 1024.0),
+        "tb" | "tib" => (Bytes, 1024.0 * 1024.0 * 1024.0 * 1024.0),
+        "l" | "liter" | "liters" | "litre" | "litres" => (Volume, 1.0),
+        "ml" => (Volume, 0.001),
+        "gal" | "gallon" | "gallons" => (Volume, 3.785_411_784),
+        "floz" => (Volume, 0.029_573_529_562_5),
+        "mps" => (Speed, 1.0),
+        "kph" | "kmh" => (Speed, 1.0 / 3.6),
+        "mph" => (Speed, 0.447_04),
+        "knot" | "knots" | "kn" => (Speed, 0.514_444),
+        "deg" | "degree" | "degrees" => (Angle, std::f64::consts::PI / 180.0),
+        "rad" | "radian" | "radians" => (Angle, 1.0),
+        _ => return None,
+    };
+    Some(r)
+}
+
+fn temp_to_k(v: f64, id: f64) -> f64 {
+    if id == 0.0 { v + 273.15 } else if id == 1.0 { (v - 32.0) * 5.0 / 9.0 + 273.15 } else { v }
+}
+
+fn temp_from_k(v: f64, id: f64) -> f64 {
+    if id == 0.0 { v - 273.15 } else if id == 1.0 { (v - 273.15) * 9.0 / 5.0 + 32.0 } else { v }
+}
+
+/// Split a trailing unit word off an expression: "10 km" / "10km" / "(2+3) ft".
+fn split_trailing_unit(lhs: &str) -> Option<(&str, &str)> {
+    let t = lhs.trim_end();
+    let start = t
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| c.is_ascii_alphabetic())
+        .last()
+        .map(|(i, _)| i)?;
+    let (num, unit) = (t[..start].trim_end(), &t[start..]);
+    if num.is_empty() { None } else { Some((num, unit)) }
+}
+
+fn cmd_convert_units(args: &Args, expr: &str, lhs: &str, target: &str) -> Result<(), String> {
+    let base = match target.to_ascii_lowercase().as_str() {
+        "hex" => Some(16),
+        "bin" | "binary" => Some(2),
+        "oct" | "octal" => Some(8),
+        "dec" | "decimal" => Some(10),
+        _ => None,
+    };
+    if let Some(radix) = base {
+        let v = eval_math(lhs)?;
+        if v.fract() != 0.0 || v < 0.0 || v > u64::MAX as f64 {
+            return Err(format!("base conversion needs a non-negative integer, got {v}"));
+        }
+        let u = v as u64;
+        let s = match radix {
+            16 => format!("0x{u:x}"),
+            2 => format!("0b{u:b}"),
+            8 => format!("0o{u:o}"),
+            _ => u.to_string(),
+        };
+        if args.has("raw") {
+            crate::cli::write_stdout_line(&s);
+        } else {
+            print_json(
+                &Value::obj(vec![("expr", Value::str_val(expr)), ("value", Value::num(v)), ("result", Value::str_val(s))]),
+                !args.has("minify"),
+            );
+        }
+        return Ok(());
+    }
+
+    let (tdim, tfac) = unit_info(target).ok_or_else(|| {
+        format!("unknown target unit '{target}' (try m, km, mi, ft, kg, lb, s, min, h, c, f, k, mb, gb, l, gal, mph, deg, hex, bin)")
+    })?;
+    // Byte sizes are parsed natively by the evaluator ("1.5GB"); bare numbers are bytes.
+    let (val_base, from_unit) = match split_trailing_unit(lhs).and_then(|(n, u)| unit_info(u).map(|i| (n, u, i))) {
+        Some((num, u, (dim, fac))) => {
+            if dim != tdim {
+                return Err(format!("cannot convert '{u}' to '{target}': different kinds of unit"));
+            }
+            let v = eval_math(num)?;
+            (if dim == Dim::Temp { temp_to_k(v, fac) } else { v * fac }, u.to_string())
+        }
+        None if tdim == Dim::Bytes => (eval_math(lhs)?, "bytes".to_string()),
+        None => return Err(format!("'{lhs}' has no unit to convert from (e.g. \"10 km to mi\")")),
+    };
+    let out = if tdim == Dim::Temp { temp_from_k(val_base, tfac) } else { val_base / tfac };
+    let out = (out * 1e9).round() / 1e9;
+    if args.has("raw") {
+        crate::cli::write_stdout_line(&out.to_string());
+    } else {
+        print_json(
+            &Value::obj(vec![
+                ("expr", Value::str_val(expr)),
+                ("result", Value::num(out)),
+                ("from", Value::str_val(from_unit)),
+                ("unit", Value::str_val(target)),
+            ]),
+            !args.has("minify"),
+        );
     }
     Ok(())
 }
