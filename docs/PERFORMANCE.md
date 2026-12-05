@@ -1,4 +1,4 @@
-# Performance baseline and improvement backlog
+# Performance baseline
 
 Measured 2026-12-05 on an Apple M1 Pro (16 GB, macOS 27.2) with `scripts/bench_all.py`: 50 measured runs plus 3 warmup per command, local fixtures, local HTTP and mock CDP servers. All times are wall-clock per invocation and include about 1 ms of Python process-spawn overhead. "Before" is the v0 build (1,124,944 bytes). "After" is v0.1.0 (303,616 bytes).
 
@@ -74,45 +74,25 @@ Native launch (100 runs, `dakun bench`, no Python overhead): `--version` 3.96 to
 
 ## Spiky and uneven runs
 
-| Command | What happened | Likely cause | Fix |
-| :--- | :--- | :--- | :--- |
-| `img raster` | Bimodal: runs cluster near 150 ms and near 255 ms; max 294 ms is 1.85x p50; CV about 25%. Same on before and after. | Quick Look (`qlmanage`) is a daemon round trip; some calls generate a fresh thumbnail, others hit a warm path. | Render SVG in-process (lazy-load the system SVG renderer or a small Rust rasterizer) and skip `qlmanage`. |
-| `screen capture` (before) | One run took **9,601 ms** against a 118 ms p50 (82x). Mean 355 ms is 3x the median. | `screencapture` subprocess stalled once (window server / TCC check). | After build no longer showed it (max 135 ms), but it still shells out. Capture in-process and add a hard timeout. |
-| `screen capture` (after) | Max 135 ms vs p50 91 ms (1.48x), CV 9.5%. | Subprocess plus PNG write by `screencapture`. | Same as above. |
-| `screen displays` / `windows` (before) | CV 22% and 20%, max up to 131 ms. | Eager framework linking plus window server connection on every launch. | Fixed in the current build: CV down to under 5%. |
-| `data convert` (first run) | One 8.16 ms run against a 3.60 ms p50 (2.27x). | Did not reproduce in a second 50-run pass (max 4.05 ms), so it was system noise, not code. | None needed. Keep watching. |
-| `run`, `--help`, `list`, `data diff`, `bin strings` | CV 10 to 12%, worst runs 1.35 to 1.5x p50. | Under 1.5 ms of absolute jitter from process spawn and scheduler. `run` also spawns a child. | Low priority. |
-| `screen focus` | Max 65 ms vs p50 49 ms (1.33x). | `open -a` goes through LaunchServices. | Call LaunchServices or AppKit in-process. |
-| `bin sign` | Max 32.6 ms vs p50 25.5 ms (1.28x). | Two subprocesses (`codesign` and `xattr`). | Read xattrs with `getxattr` and parse the code signature in-process. |
+| Command | What happened | Likely cause |
+| :--- | :--- | :--- |
+| `img raster` | Bimodal: runs cluster near 150 ms and near 255 ms; max 294 ms is 1.85x p50; CV about 25%. Same on before and after. | Quick Look (`qlmanage`) is a daemon round trip; some calls generate a fresh thumbnail, others hit a warm path. |
+| `screen capture` (before) | One run took **9,601 ms** against a 118 ms p50 (82x). Mean 355 ms is 3x the median. | `screencapture` subprocess stalled once (window server / TCC check). |
+| `screen capture` (after) | Max 135 ms vs p50 91 ms (1.48x), CV 9.5%. | Subprocess plus PNG write by `screencapture`. |
+| `screen displays` / `windows` (before) | CV 22% and 20%, max up to 131 ms. | Eager framework linking plus window server connection on every launch. |
+| `data convert` (first run) | One 8.16 ms run against a 3.60 ms p50 (2.27x). | Did not reproduce in a second 50-run pass (max 4.05 ms), so it was system noise, not code. |
+| `run`, `--help`, `list`, `data diff`, `bin strings` | CV 10 to 12%, worst runs 1.35 to 1.5x p50. | Under 1.5 ms of absolute jitter from process spawn and scheduler. `run` also spawns a child. |
+| `screen focus` | Max 65 ms vs p50 49 ms (1.33x). | `open -a` goes through LaunchServices. |
+| `bin sign` | Max 32.6 ms vs p50 25.5 ms (1.28x). | Two subprocesses (`codesign` and `xattr`). |
 
 ## Failures
 
 | Command | Runs failed | Cause | Status |
 | :--- | :--- | :--- | :--- |
-| `screen capture` | 50/50, before and after, overnight run | Display was asleep: `screencapture` returned "could not create image from rect". Passed 50/50 once the display was awake. | Open: detect a sleeping or missing display and return a clear error instead of a raw tool message. |
-| `screen displays` | Not counted as failure, but returned `{"count":0}` while the display slept, on both builds | The display list API returns nothing when displays are asleep. | Open: report `display_asleep` instead of an empty list that looks like success. |
-| `screen record` | 50/50 on the before build | Old build had no `help` path, so the benchmark call tried to record and failed. | Fixed in the current build. Live recording is still not benchmarked. |
-| `media frames` | 50/50 on both builds in the first attempt | A requested timestamp at or past the end of a short clip made ffmpeg fail, and the whole command failed. | Open: skip or clamp out-of-range timestamps and report them, instead of failing everything. |
-
-## Improvement backlog (priority order)
-
-| # | Command | Now | Plan |
-| :--- | :--- | ---: | :--- |
-| 1 | `screen move` | 1,725 ms | Replace System Events AppleScript with the Accessibility API loaded on demand. |
-| 2 | `img raster` | 192 ms, spiky | In-process SVG rendering; drop `qlmanage`. |
-| 3 | `screen capture` | 93.5 ms | In-process capture with a timeout; clear error when the display sleeps. |
-| 4 | `media frames` | 78.4 ms (2 frames) | One ffmpeg call for all timestamps instead of one call per frame; clamp out-of-range times. |
-| 5 | `screen windows` | 59.5 ms | Profile framework load vs window list; cache keys; avoid CoreGraphics where a lighter API exists. |
-| 6 | `screen focus` | 50.5 ms | LaunchServices in-process instead of `open -a`. |
-| 7 | `sys ps` | 44.7 ms | Read the process table natively (libproc / sysctl) instead of running `ps`. |
-| 8 | `screen displays` | 41.2 ms | Same profiling as `windows`; report sleeping displays. |
-| 9 | `sys ports` | 35.3 ms | Enumerate sockets natively (libproc) instead of running `lsof`. |
-| 10 | `bin sign` | 25.8 ms | `getxattr` plus in-process signature parsing. |
-| 11 | `sys settings` | 10.2 ms | Read preferences in-process instead of running `defaults`. |
-| 12 | `data sqlite` | 7.30 ms | Load the system SQLite library on demand instead of running `sqlite3`. |
-| 13 | `bin info` | 5.80 ms | Hash and entropy in one pass over the file. |
-| 14 | all in-process commands | 3.0 to 4.6 ms | Remaining launch cost is about 0.3 ms above an empty binary; trim allocations on the hot path. |
-| 15 | `media probe/fixture/analyze/trim/transcode` | 35 to 42 ms | Bound by ffmpeg/ffprobe startup (about 33 ms). Nothing to gain in dakun itself. |
+| `screen capture` | 50/50, before and after, overnight run | Display was asleep: `screencapture` returned "could not create image from rect". Passed 50/50 once the display was awake. | Open |
+| `screen displays` | Not counted as failure, but returned `{"count":0}` while the display slept, on both builds | The display list API returns nothing when displays are asleep. | Open |
+| `screen record` | 50/50 on the before build | Old build had no `help` path, so the benchmark call tried to record and failed. | Fixed |
+| `media frames` | 50/50 on both builds in the first attempt | A requested timestamp at or past the end of a short clip made ffmpeg fail, and the whole command failed. | Open |
 
 ## Not yet covered by the benchmark
 
