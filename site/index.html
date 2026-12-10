@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>dakun: one tiny binary for AI agents</title>
-<meta name="description" content="dakun is a ~300 KB, JSON-first utility CLI written in Rust that replaces the Python, PowerShell and AppleScript glue AI agents keep rewriting. macOS, Linux and Windows.">
-<meta property="og:title" content="dakun: one tiny binary for AI agents">
-<meta property="og:description" content="59 JSON-first commands for screenshots, images, media, processes, ports, HTTP, archives and more. One native binary for macOS, Linux and Windows.">
+<title>dakun: 59 JSON commands for AI agents</title>
+<meta name="description" content="dakun is a ~300 KB Rust CLI with 59 JSON-first commands that replace the Python, PowerShell and AppleScript glue AI agents keep rewriting. Native builds for macOS, Linux and Windows.">
+<meta property="og:title" content="dakun: 59 JSON commands for AI agents">
+<meta property="og:description" content="59 JSON-first commands for screenshots, images, media, processes, ports, HTTP, archives and logs. One native Rust binary for macOS, Linux and Windows.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2315130f'/%3E%3Cpath d='M9 8h6.5c5 0 8.5 3.2 8.5 8s-3.5 8-8.5 8H9z' fill='none' stroke='%23ff5a1f' stroke-width='3.4'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -323,13 +323,13 @@ footer a{color:var(--ink-2)}
     <div>
       <div class="eyebrow"><span class="dot"></span>Rust · JSON-first · macOS, Linux, Windows</div>
       <h1>
-        <span class="line"><span>The glue code</span></span>
-        <span class="line"><span>agents rewrite,</span></span>
+        <span class="line"><span>Throwaway</span></span>
+        <span class="line"><span>agent scripts,</span></span>
         <span class="line"><span><em>compiled.</em></span></span>
       </h1>
       <p class="lede">
-        Every session, coding agents write the same throwaway Python, PowerShell and AppleScript to free a port, diff a screenshot, probe a video or triage a build log.
-        <strong>dakun</strong> turns those scripts into <strong>59 native commands</strong> in one tiny binary, and every one of them answers in JSON.
+        Coding agents keep rewriting the same Python, PowerShell and AppleScript to free a port, diff a screenshot, probe a video or triage a build log.
+        <strong>dakun</strong> replaces them with <strong>59 native commands</strong> in a single binary, all returning JSON.
       </p>
 
       <div class="install" data-install>
@@ -342,7 +342,7 @@ footer a{color:var(--ink-2)}
           <pre data-cmd="win" hidden><span class="ps">PS&gt; </span>irm https://raw.githubusercontent.com/HiteshRohira/dakun/main/install.ps1 | iex</pre>
           <button class="copy" type="button">Copy</button>
         </div>
-        <p class="note">Checksum-verified. Installs to <code>~/.local/bin</code> (or <code>%LOCALAPPDATA%\dakun\bin</code>). Or grab a binary from <a href="https://github.com/HiteshRohira/dakun/releases/latest">Releases</a>.</p>
+        <p class="note">Checksum-verified. Installs to <code>~/.local/bin</code> or <code>%LOCALAPPDATA%\dakun\bin</code>. Direct downloads on <a href="https://github.com/HiteshRohira/dakun/releases/latest">Releases</a>.</p>
       </div>
     </div>
 
@@ -355,10 +355,10 @@ footer a{color:var(--ink-2)}
       <dl>
         <dt>Cold launch</dt><dd><b>~1.9 ms</b> (100 runs)</dd>
         <dt>Commands</dt><dd><b>59</b> in 8 domains</dd>
-        <dt>Benchmarked</dt><dd><b>50×</b> each, every command</dd>
+        <dt>Benchmarked</dt><dd><b>50×</b> per command</dd>
         <dt>Output</dt><dd>JSON, errors on stderr</dd>
         <dt>Runtime deps</dt><dd>none to install</dd>
-        <dt>Targets</dt><dd>macOS · Linux · Windows</dd>
+        <dt>Platforms</dt><dd>macOS · Linux · Windows</dd>
       </dl>
       <div class="barcode" aria-hidden="true"></div>
       <div class="foot"><span>APPLE M1 PRO · MACOS 27.2</span><span>MEASURED, NOT ESTIMATED</span></div>
@@ -376,16 +376,16 @@ footer a{color:var(--ink-2)}
     <div class="sec-head reveal">
       <div>
         <div class="kicker">01 <i>/ before → after</i></div>
-        <h2>Stop writing<br>the same script.</h2>
+        <h2>One command.<br>Not a script.</h2>
       </div>
-      <p>On the left, the kind of one-off script agents write over and over. On the right, the dakun command and its real output, captured on a MacBook.</p>
+      <p>Left: the one-off glue an agent writes from scratch. Right: the dakun command and its real output, captured on a MacBook.</p>
     </div>
 
     <div class="demo reveal" id="demoBox">
       <div class="demo-nav" role="tablist"></div>
       <div class="demo-body">
         <div class="pane before">
-          <h3><span>What the agent writes</span><span class="count"></span></h3>
+          <h3><span>What agents write</span><span class="count"></span></h3>
           <pre></pre>
         </div>
         <div class="pane after">
@@ -395,7 +395,7 @@ footer a{color:var(--ink-2)}
         </div>
       </div>
     </div>
-    <p class="demo-foot reveal">Output is pretty-printed in a terminal and single-line when piped (what an agent sees). Force either with <code>--pretty</code> / <code>--minify</code>.</p>
+    <p class="demo-foot reveal">Pretty-printed in a terminal, single-line JSON when piped to an agent. Override with <code>--pretty</code> or <code>--minify</code>.</p>
   </div>
 </section>
 
@@ -407,14 +407,14 @@ footer a{color:var(--ink-2)}
         <div class="kicker">02 <i>/ the toolkit</i></div>
         <h2>Eight domains.<br>One binary.</h2>
       </div>
-      <p>Each command exists because it kept coming back in real macOS and Windows agent transcripts. Run <code>dakun list</code> for the full machine-readable catalog.</p>
+      <p>Built from tasks that kept repeating in real macOS and Windows agent sessions. Run <code>dakun list</code> for the full machine-readable catalog.</p>
     </div>
     <div class="domains reveal" id="domains"></div>
 
     <div class="conv reveal">
-      <div><b>JSON out</b><p>Every result is a JSON object. Errors go to stderr as <code>{"ok":false,"error":"…"}</code> with exit code 1.</p></div>
-      <div><b>Self-describing</b><p><code>dakun list</code> returns the catalog. <code>dakun &lt;domain&gt; help</code> and <code>--help</code> on any command print its flags.</p></div>
-      <div><b>Tool cache</b><p><code>dakun env ensure ffmpeg</code> fetches portable tools into <code>~/.dakun/tools</code>, with no admin rights needed.</p></div>
+      <div><b>JSON everywhere</b><p>Every result is a JSON object on stdout. Errors go to stderr as <code>{"ok":false,"error":"…"}</code> with exit code 1.</p></div>
+      <div><b>Self-describing</b><p><code>dakun list</code> prints the full catalog. Run <code>dakun &lt;domain&gt; help</code> or <code>--help</code> on any command for its flags.</p></div>
+      <div><b>Portable tool cache</b><p><code>dakun env ensure ffmpeg</code> downloads portable tools into <code>~/.dakun/tools</code> with no admin rights required.</p></div>
     </div>
   </div>
 </section>
@@ -425,18 +425,18 @@ footer a{color:var(--ink-2)}
     <div class="sec-head reveal">
       <div>
         <div class="kicker">03 <i>/ measured</i></div>
-        <h2>Faster than<br>starting python.</h2>
+        <h2>Faster than<br>starting Python.</h2>
       </div>
-      <p>No interpreter to boot and nothing to import. On the same machine, <code>python3 -c pass</code> averages <b>18.7 ms</b> over 50 runs. That is before the script does anything. <code>dakun --version</code> averages <b>2.1 ms</b>.</p>
+      <p>No interpreter to boot and no modules to import. On the same machine, <code>python3 -c pass</code> averages <b>18.7 ms</b> across 50 runs before doing any work. <code>dakun --version</code> averages <b>2.1 ms</b>.</p>
     </div>
     <div class="speed">
       <div class="reveal">
         <div class="hero-num">1.9<span>ms</span></div>
-        <p class="hero-num-cap">Cold launch of <code>dakun --version</code>, mean of 100 runs with a native harness on an Apple M1 Pro.</p>
+        <p class="hero-num-cap">Cold launch of <code>dakun --version</code>: mean of 100 runs in a native harness on an Apple M1 Pro.</p>
       </div>
       <div class="chart reveal" id="chart">
         <h3>In-process commands · mean of 50 runs</h3>
-        <p class="sub">Milliseconds, local fixtures. Each figure includes ~1 ms of harness spawn overhead.</p>
+        <p class="sub">Mean runtime in ms on local fixtures (includes ~1 ms of harness spawn overhead).</p>
         <ul class="bars" id="bars"></ul>
         <div class="axis"><span></span><div><span style="left:0">0</span><span style="left:33.333%">2</span><span style="left:66.667%">4</span><span style="left:100%">6 ms</span></div><span></span></div>
         <div class="tip" id="tip"></div>
@@ -457,26 +457,26 @@ footer a{color:var(--ink-2)}
         <div class="kicker">04 <i>/ everywhere your agent runs</i></div>
         <h2>macOS. Linux.<br>Windows.</h2>
       </div>
-      <p>Native builds for x86_64 and ARM64. The Linux binary is fully static, so it runs on any distro (tested on Alpine, Debian, Ubuntu and Fedora).</p>
+      <p>Native x86_64 and ARM64 binaries for all three platforms. The Linux build is fully static, tested on Alpine, Debian, Ubuntu and Fedora.</p>
     </div>
 
     <div class="plat-grid reveal">
       <div class="plat">
         <h3><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M16.37 12.6c-.03-2.6 2.12-3.85 2.22-3.91-1.21-1.77-3.09-2.01-3.76-2.04-1.6-.16-3.12.94-3.93.94-.81 0-2.06-.92-3.39-.89-1.74.03-3.35 1.01-4.25 2.57-1.81 3.14-.46 7.79 1.3 10.34.86 1.25 1.89 2.65 3.24 2.6 1.3-.05 1.79-.84 3.36-.84 1.57 0 2.01.84 3.38.81 1.4-.02 2.29-1.27 3.14-2.52.99-1.45 1.4-2.85 1.42-2.92-.03-.01-2.72-1.05-2.75-4.14zM13.79 4.98c.72-.87 1.2-2.07 1.07-3.27-1.03.04-2.28.69-3.02 1.56-.66.77-1.24 2-1.09 3.18 1.15.09 2.32-.58 3.04-1.47z"/></svg>macOS</h3>
         <div class="arch"><code>arm64</code><code>x86_64</code></div>
-        <p>297 KiB on Apple Silicon. System frameworks load only when a command needs them.</p>
+        <p>297 KiB on Apple Silicon. System frameworks load on demand, only when a command needs them.</p>
         <div class="mini"><pre>curl -fsSL https://raw.githubusercontent.com/HiteshRohira/dakun/main/install.sh | sh</pre><button class="copy" type="button">Copy</button></div>
       </div>
       <div class="plat">
         <h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 2.5c-2.2 0-3.3 1.9-3.3 4.3 0 1.4.3 2.3-.6 3.7C6.8 12.4 5 14.6 5 17.2c0 .7.2 1.3.4 1.8M12 2.5c2.2 0 3.3 1.9 3.3 4.3 0 1.4-.3 2.3.6 3.7 1.3 1.9 3.1 4.1 3.1 6.7 0 .7-.2 1.3-.4 1.8"/><path d="M4 19.5c1.5.4 2.6 1.5 4.3 1.5 1.3 0 1.6-1 3.7-1s2.4 1 3.7 1c1.7 0 2.8-1.1 4.3-1.5"/><circle cx="10.5" cy="7" r=".6" fill="currentColor"/><circle cx="13.5" cy="7" r=".6" fill="currentColor"/></svg>Linux</h3>
         <div class="arch"><code>x86_64</code><code>arm64</code><code>static musl</code></div>
-        <p>One self-contained binary with TLS built in. No glibc version or libssl to match, so it also works in minimal containers.</p>
+        <p>Self-contained static binary with TLS built in. No glibc or libssl dependency, so it drops straight into minimal containers.</p>
         <div class="mini"><pre>curl -fsSL https://raw.githubusercontent.com/HiteshRohira/dakun/main/install.sh | sh</pre><button class="copy" type="button">Copy</button></div>
       </div>
       <div class="plat">
         <h3><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 5.1l7.4-1v7.1H3V5.1zm0 13.8l7.4 1v-7H3v6zm8.2 1.1L21 21.4V12.9h-9.8v7.1zm0-15.9v7.1H21V2.6l-9.8 1.5z"/></svg>Windows</h3>
         <div class="arch"><code>x86_64</code><code>arm64</code></div>
-        <p>Static CRT, so no Visual C++ runtime is needed. Uses Win32, the Registry and Authenticode where macOS uses its own APIs.</p>
+        <p>Static CRT with no Visual C++ runtime required. Uses Win32, the Registry and Authenticode natively.</p>
         <div class="mini"><pre>irm https://raw.githubusercontent.com/HiteshRohira/dakun/main/install.ps1 | iex</pre><button class="copy" type="button">Copy</button></div>
       </div>
     </div>
@@ -487,10 +487,10 @@ footer a{color:var(--ink-2)}
         <tbody>
           <tr><th>data · bin · net · log · run · bench</th><td><span class="y">Full</span></td><td><span class="y">Full</span></td><td><span class="y">Full</span></td></tr>
           <tr><th>img</th><td><span class="y">Full</span><small>raster via Quick Look / sips</small></td><td><span class="y">Full</span><small>raster needs resvg or rsvg-convert</small></td><td><span class="y">Full</span><small>raster needs resvg or rsvg-convert</small></td></tr>
-          <tr><th>media</th><td colspan="3"><span class="y">Full on all three</span><small>needs ffmpeg; <code>dakun env ensure ffmpeg</code></small></td></tr>
-          <tr><th>sys</th><td><span class="y">Full</span></td><td><span class="p">Most</span><small>no <code>settings</code>; <code>ports</code> reads /proc; <code>ps</code> needs procps</small></td><td><span class="y">Full</span><small><code>settings</code> reads the Registry</small></td></tr>
-          <tr><th>screen</th><td><span class="y">Full</span></td><td><span class="n">Not on Linux</span></td><td><span class="y">Full</span><small>Win32 + GDI capture</small></td></tr>
-          <tr><th>env</th><td><span class="y">Full</span><small>Homebrew fallback</small></td><td><span class="p">Most</span><small>portable downloads for adb and jadx only</small></td><td><span class="y">Full</span><small>WinGet fallback</small></td></tr>
+          <tr><th>media</th><td colspan="3"><span class="y">Full on all three</span><small>requires ffmpeg (<code>dakun env ensure ffmpeg</code>)</small></td></tr>
+          <tr><th>sys</th><td><span class="y">Full</span></td><td><span class="p">Partial</span><small>no <code>settings</code>; <code>ports</code> reads /proc; <code>ps</code> needs procps</small></td><td><span class="y">Full</span><small><code>settings</code> reads the Registry</small></td></tr>
+          <tr><th>screen</th><td><span class="y">Full</span></td><td><span class="n">Not supported</span></td><td><span class="y">Full</span><small>Win32 + GDI capture</small></td></tr>
+          <tr><th>env</th><td><span class="y">Full</span><small>Homebrew fallback</small></td><td><span class="p">Partial</span><small>portable downloads for adb and jadx only</small></td><td><span class="y">Full</span><small>WinGet fallback</small></td></tr>
         </tbody>
       </table>
     </div>
@@ -502,7 +502,7 @@ footer a{color:var(--ink-2)}
   <div class="wrap">
     <div class="cta reveal">
       <div>
-        <h2>Give your agent<br><em>a real toolbox.</em></h2>
+        <h2>One install.<br><em>59 commands.</em></h2>
         <div class="links">
           <a href="https://github.com/HiteshRohira/dakun#command-reference">Command reference</a>
           <a href="https://github.com/HiteshRohira/dakun/blob/main/docs/PERFORMANCE.md">Benchmarks</a>
@@ -637,7 +637,7 @@ curl -sI https://example.com | grep -i \\
   -e accept-ranges -e server -e content-type
 # then parse both outputs by hand`,
       out:{url:"https://example.com",final_url:"https://example.com/",status:200,accept_ranges_bytes:true,timing_ms:{dns:2.28,connect:50.43,tls:58.89,ttfb:55.6,total:167.25},headers:{"content-type":"text/html; charset=utf-8",server:"cloudflare","accept-ranges":"bytes"}} },
-    { tab:'Benchmark anything', tag:'bench', cmd:'dakun bench --runs 20 -- dakun --version',
+    { tab:'Benchmark a command', tag:'bench', cmd:'dakun bench --runs 20 -- dakun --version',
       before:`import subprocess, time, statistics
 
 ts = []
@@ -688,15 +688,15 @@ print("min", ts[0], "p50", statistics.median(ts),
 
   /* ---------- domains ---------- */
   const domains = [
-    ['img','Visual QA without Pillow: inspect, resize, crop, diff, detect blank screenshots, build contact sheets, annotate.',['info','resize','crop','diff','blank','grid','annotate','raster']],
-    ['media','Audio and video QA on top of ffmpeg, normalized to clean JSON: probe streams, pull frames, trim, transcode.',['probe','frames','fixture','analyze','trim','transcode']],
-    ['screen','Displays and windows: list them, focus or move an app, capture a region, record a bounded clip.',['displays','windows','focus','move','capture','record']],
-    ['data','jq-style queries, structural JSON diff, format conversion, read-only SQLite, encoding fixes, math with units.',['json','diff','convert','sqlite','utf8','calc']],
-    ['sys','Processes, ports and the machine: who holds :3000, kill by port or name, disk usage, OS info.',['ports','free-port','ps','kill','du','info','settings']],
-    ['net','HTTP without curl gymnastics: fetch, timing probes, page extraction, a static server, readiness waits, CDP.',['fetch','probe','extract','serve','wait','cdp']],
-    ['bin','Archives and binary forensics: ZIP, TAR.GZ and ASAR, Mach-O / PE / ELF info, strings, hashes, signatures.',['list','unpack','pack','info','strings','hash','sign']],
-    ['env','A portable tool cache in ~/.dakun/tools: resolve or fetch tools like rg, adb and ffmpeg, audit .env files.',['list','which','ensure','dotenv','path','doctor']],
-    ['core','Top-level helpers agents reach for constantly: hard timeouts, server-then-test runs, log triage, benchmarks.',['run','log','bench','list','doctor']],
+    ['img','Visual QA without Pillow: inspect, resize, crop, diff, flag blank screenshots, build contact sheets and annotate.',['info','resize','crop','diff','blank','grid','annotate','raster']],
+    ['media','Audio and video QA over ffmpeg with normalized JSON: probe streams, extract frames, trim and transcode.',['probe','frames','fixture','analyze','trim','transcode']],
+    ['screen','Displays and windows: list screens, focus or move apps, capture a region and record bounded clips.',['displays','windows','focus','move','capture','record']],
+    ['data','jq-style queries, structural JSON diff, format conversion, read-only SQLite, UTF-8 repair and unit math.',['json','diff','convert','sqlite','utf8','calc']],
+    ['sys','Processes, ports and host info: see what holds :3000, kill by port or name, inspect disk usage and OS settings.',['ports','free-port','ps','kill','du','info','settings']],
+    ['net','HTTP without curl flags: fetch, timing probes, page extraction, static serving, readiness waits and CDP.',['fetch','probe','extract','serve','wait','cdp']],
+    ['bin','Archives and binaries: list, pack and unpack ZIP, TAR.GZ and ASAR; inspect Mach-O, PE, ELF, strings, hashes and signatures.',['list','unpack','pack','info','strings','hash','sign']],
+    ['env','Portable tool cache in ~/.dakun/tools: resolve or fetch tools like rg, adb and ffmpeg, and audit .env files.',['list','which','ensure','dotenv','path','doctor']],
+    ['core','Top-level commands for everyday loops: hard timeouts, server-then-test runs, build log triage and benchmarks.',['run','log','bench','list','doctor']],
   ];
   document.getElementById('domains').innerHTML = domains.map(([n, p, cmds], i) =>
     `<div class="dom"><span class="idx">${String(i + 1).padStart(2, '0')}</span><h3>${n}<span class="c">${cmds.length}</span></h3><p>${p}</p><div class="chips">${cmds.map(c => `<code>${c}</code>`).join('')}</div></div>`).join('');
