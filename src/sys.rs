@@ -51,7 +51,11 @@ fn cmd_free_port(args: &Args) -> Result<(), String> {
 
 pub fn list_ports(filter_port: Option<u16>) -> Result<Vec<Value>, String> {
     let mut rows = Vec::new();
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        rows = linux_listeners(filter_port);
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let (code, stdout, _) = run_cmd_capture("lsof", &["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"])?;
         if code == 0 || !stdout.is_empty() {
@@ -109,6 +113,79 @@ pub fn list_ports(filter_port: Option<u16>) -> Result<Vec<Value>, String> {
         }
     }
     Ok(rows)
+}
+
+/// Linux: read listening TCP sockets straight from /proc (no lsof/ss needed, works in minimal containers).
+#[cfg(target_os = "linux")]
+fn linux_listeners(filter_port: Option<u16>) -> Vec<Value> {
+    use std::collections::HashMap;
+    // inode -> (address, port)
+    let mut socks: Vec<(u64, String, u16)> = Vec::new();
+    for (file, v6) in [("/proc/net/tcp", false), ("/proc/net/tcp6", true)] {
+        let Ok(text) = std::fs::read_to_string(file) else { continue };
+        for line in text.lines().skip(1) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 10 || f[3] != "0A" {
+                continue; // 0A = TCP_LISTEN
+            }
+            let Some((ip_hex, port_hex)) = f[1].split_once(':') else { continue };
+            let Ok(port) = u16::from_str_radix(port_hex, 16) else { continue };
+            if filter_port.is_some_and(|fp| fp != port) {
+                continue;
+            }
+            let Ok(inode) = f[9].parse::<u64>() else { continue };
+            let mut bytes = Vec::with_capacity(16);
+            for w in 0..ip_hex.len() / 8 {
+                let Ok(word) = u32::from_str_radix(&ip_hex[w * 8..w * 8 + 8], 16) else { continue };
+                bytes.extend_from_slice(&word.to_le_bytes()); // kernel prints host-order words
+            }
+            let host = if !v6 && bytes.len() == 4 {
+                let ip = std::net::Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]);
+                if ip.is_unspecified() { "*".to_string() } else { ip.to_string() }
+            } else if v6 && bytes.len() == 16 {
+                let arr: [u8; 16] = bytes.try_into().unwrap_or([0; 16]);
+                let ip = std::net::Ipv6Addr::from(arr);
+                if ip.is_unspecified() { "*".to_string() } else { format!("[{ip}]") }
+            } else {
+                continue;
+            };
+            if !socks.iter().any(|(i, ..)| *i == inode) {
+                socks.push((inode, format!("{host}:{port}"), port));
+            }
+        }
+    }
+    let mut owners: HashMap<u64, (u64, String)> = HashMap::new();
+    if !socks.is_empty() {
+        if let Ok(procs) = std::fs::read_dir("/proc") {
+            for e in procs.flatten() {
+                let Ok(pid) = e.file_name().to_string_lossy().parse::<u64>() else { continue };
+                let Ok(fds) = std::fs::read_dir(e.path().join("fd")) else { continue };
+                for fd in fds.flatten() {
+                    let Ok(target) = std::fs::read_link(fd.path()) else { continue };
+                    let t = target.to_string_lossy();
+                    let Some(ino) = t.strip_prefix("socket:[").and_then(|r| r.strip_suffix(']')) else { continue };
+                    let Ok(ino) = ino.parse::<u64>() else { continue };
+                    if socks.iter().any(|(i, ..)| *i == ino) && !owners.contains_key(&ino) {
+                        let comm = std::fs::read_to_string(e.path().join("comm")).unwrap_or_default();
+                        owners.insert(ino, (pid, comm.trim().to_string()));
+                    }
+                }
+            }
+        }
+    }
+    socks
+        .into_iter()
+        .map(|(ino, addr, port)| {
+            // pid/process are null when the socket belongs to another user's process we cannot inspect.
+            let owner = owners.get(&ino);
+            Value::obj(vec![
+                ("pid", owner.map(|o| Value::uint(o.0)).unwrap_or(Value::Null)),
+                ("process", owner.map(|o| Value::str_val(&o.1)).unwrap_or(Value::Null)),
+                ("address", Value::str_val(&addr)),
+                ("port", Value::uint(port as u64)),
+            ])
+        })
+        .collect()
 }
 
 fn cmd_ports(args: &Args) -> Result<(), String> {
@@ -230,6 +307,18 @@ fn cmd_ps(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+/// Windows: `taskkill` without /F only posts WM_CLOSE, which console processes (dev servers,
+/// node, python) ignore. Try the graceful close first, then terminate if the process survived.
+#[cfg(target_os = "windows")]
+fn windows_kill(pid: u64, force: bool) -> bool {
+    let p_str = pid.to_string();
+    let run = |args: &[&str]| run_cmd_capture("taskkill", args).map(|(c, _, _)| c == 0).unwrap_or(false);
+    if force {
+        return run(&["/PID", &p_str, "/F"]);
+    }
+    run(&["/PID", &p_str]) || run(&["/PID", &p_str, "/F"])
+}
+
 #[cfg(unix)]
 fn unix_kill(pid: u64, force: bool) -> bool {
     unsafe extern "C" {
@@ -254,12 +343,7 @@ pub fn kill_by_port(port: u16, force: bool) -> Result<Vec<u64>, String> {
         #[cfg(unix)]
         let ok = unix_kill(*pid, force);
         #[cfg(target_os = "windows")]
-        let ok = {
-            let p_str = pid.to_string();
-            run_cmd_capture("taskkill", if force { &["/PID", &p_str, "/F"] } else { &["/PID", &p_str] })
-                .map(|(c, _, _)| c == 0)
-                .unwrap_or(false)
-        };
+        let ok = windows_kill(*pid, force);
         if ok {
             killed.push(*pid);
         }
@@ -410,12 +494,7 @@ fn cmd_kill(args: &Args) -> Result<(), String> {
         #[cfg(unix)]
         let ok = unix_kill(*pid, force);
         #[cfg(target_os = "windows")]
-        let ok = {
-            let p_str = pid.to_string();
-            run_cmd_capture("taskkill", if force { &["/PID", &p_str, "/F"] } else { &["/PID", &p_str] })
-                .map(|(c, _, _)| c == 0)
-                .unwrap_or(false)
-        };
+        let ok = windows_kill(*pid, force);
         if ok {
             killed.push(Value::uint(*pid));
         }

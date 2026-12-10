@@ -1,0 +1,68 @@
+#!/bin/sh
+# dakun installer for macOS and Linux.
+#   curl -fsSL https://raw.githubusercontent.com/HiteshRohira/dakun/main/install.sh | sh
+# Options (environment variables):
+#   DAKUN_VERSION=v0.2.0      install a specific release (default: latest)
+#   DAKUN_INSTALL_DIR=/path   install location (default: ~/.local/bin)
+set -eu
+
+REPO="HiteshRohira/dakun"
+VERSION="${DAKUN_VERSION:-latest}"
+DIR="${DAKUN_INSTALL_DIR:-$HOME/.local/bin}"
+
+err() { echo "dakun install: $*" >&2; exit 1; }
+
+case "$(uname -s)" in
+  Darwin) os=apple-darwin ;;
+  Linux)  os=unknown-linux-musl ;;
+  *) err "unsupported OS '$(uname -s)'. On Windows run: irm https://raw.githubusercontent.com/$REPO/main/install.ps1 | iex" ;;
+esac
+case "$(uname -m)" in
+  arm64|aarch64) arch=aarch64 ;;
+  x86_64|amd64)  arch=x86_64 ;;
+  *) err "unsupported architecture '$(uname -m)'" ;;
+esac
+# Apple Silicon under Rosetta reports x86_64; prefer the native build.
+if [ "$os" = apple-darwin ] && [ "$arch" = x86_64 ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" = 1 ]; then
+  arch=aarch64
+fi
+
+asset="dakun-$arch-$os.tar.gz"
+if [ "$VERSION" = latest ]; then
+  base="https://github.com/$REPO/releases/latest/download"
+else
+  base="https://github.com/$REPO/releases/download/$VERSION"
+fi
+
+if command -v curl >/dev/null 2>&1; then
+  fetch() { curl -fsSL "$1" -o "$2"; }
+elif command -v wget >/dev/null 2>&1; then
+  fetch() { wget -qO "$2" "$1"; }
+else
+  err "need curl or wget"
+fi
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+echo "Downloading $asset ($VERSION)..."
+fetch "$base/$asset" "$tmp/$asset" || err "download failed: $base/$asset"
+fetch "$base/$asset.sha256" "$tmp/$asset.sha256" || err "checksum download failed"
+
+expected="$(awk '{print $1}' "$tmp/$asset.sha256")"
+if command -v sha256sum >/dev/null 2>&1; then
+  actual="$(sha256sum "$tmp/$asset" | awk '{print $1}')"
+else
+  actual="$(shasum -a 256 "$tmp/$asset" | awk '{print $1}')"
+fi
+[ "$expected" = "$actual" ] || err "checksum mismatch (expected $expected, got $actual)"
+
+tar -xzf "$tmp/$asset" -C "$tmp"
+mkdir -p "$DIR"
+install -m 755 "$tmp/dakun" "$DIR/dakun" 2>/dev/null || { cp "$tmp/dakun" "$DIR/dakun" && chmod 755 "$DIR/dakun"; }
+
+echo "Installed $("$DIR/dakun" --version) to $DIR/dakun"
+case ":$PATH:" in
+  *":$DIR:"*) ;;
+  *) echo "Add it to your PATH:  export PATH=\"$DIR:\$PATH\"" ;;
+esac
