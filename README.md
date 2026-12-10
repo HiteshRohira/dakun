@@ -43,13 +43,13 @@ The Linux binaries are statically linked (musl, OpenSSL built in), so they run o
 
 | Domain | macOS | Linux | Windows |
 | :--- | :--- | :--- | :--- |
-| `data`, `net`, `log`, `run`, `bench` | Full | Full (`data sqlite` needs the sqlite3 CLI) | Full (`data sqlite` needs the sqlite3 CLI) |
-| `bin` | Full (`sign` uses codesign) | Partial: `sign` only reports that it is unsupported | Full (`sign` checks Authenticode via PowerShell) |
-| `img` | Full: PNG, JPEG, WebP, GIF, BMP, TIFF; `raster` via Quick Look / sips | Partial: PNG, JPEG and WebP only; `raster` needs resvg or rsvg-convert | Partial: PNG, JPEG, WebP, GIF, BMP, TIFF (lossy WebP decode uses the Windows WebP WIC codec if installed); `raster` needs resvg or rsvg-convert |
+| `data`, `net`, `log`, `run`, `bench` | Full | Full (`data sqlite` needs the sqlite3 CLI) | Full (`data sqlite` needs sqlite3; `env ensure sqlite3` downloads a portable build) |
+| `bin` | Full (`sign` uses codesign) | Partial: `sign` only reports that it is unsupported | Full (`sign` verifies Authenticode natively via WinVerifyTrust) |
+| `img` | Full: PNG, JPEG, WebP, GIF, BMP, TIFF; `raster` via Quick Look / sips | Partial: PNG, JPEG and WebP only; `raster` needs resvg or rsvg-convert | Partial: PNG, JPEG, WebP, GIF, BMP, TIFF (WebP decoding beyond dakun's own output needs the Windows "WebP Image Extensions" codec); `raster` needs resvg or rsvg-convert |
 | `media` | Full, needs ffmpeg (`env ensure ffmpeg` installs it with Homebrew) | Full, needs ffmpeg from your package manager | Full, needs ffmpeg (`env ensure ffmpeg` downloads a portable build) |
-| `sys` | Full | Partial: no `settings`; `ports`, `ps` and `kill` read `/proc` | Full (`settings` reads the Registry) |
+| `sys` | Full | Partial: no `settings`; `ports`, `ps` and `kill` read `/proc` | Full (native Win32/NT APIs for `ps`, `ports`, `kill`, `settings`, `info`) |
 | `screen` | Full | Not supported (commands exit 1 with an error) | Full (Win32 and GDI; `record` needs ffmpeg) |
-| `env` | Full: portable rg, adb, jadx; Homebrew fallback | Partial: portable adb and jadx; no package-manager fallback | Full: portable rg, adb, jadx, ffmpeg; WinGet fallback |
+| `env` | Full: portable rg, adb, jadx; Homebrew fallback | Partial: portable adb and jadx; no package-manager fallback | Full: portable rg, adb, jadx, ffmpeg, sqlite3; WinGet fallback |
 
 CI smoke-tests every build on macOS, Windows and Ubuntu, and runs the static Linux binary on Debian, Fedora and Alpine as well.
 
@@ -57,7 +57,7 @@ Build from source:
 
 ```bash
 cargo build --release          # standard build
-./scripts/build-tiny.sh        # ultra-compact build (313 KiB macOS arm64, 354 KiB Windows x86_64; needs rust-src for build-std)
+./scripts/build-tiny.sh        # ultra-compact build (313 KiB macOS arm64, 386 KiB Windows x86_64; needs rust-src for build-std)
 sh scripts/smoke.sh ./target/release/dakun   # cross-platform smoke test
 ```
 
@@ -194,7 +194,7 @@ Network figures use a local server. A real HTTPS probe of example.com took about
 | :--- | :--- | :--- | ---: |
 | `list` | `env list` | Managed tools and where each resolves | 3.61 ms |
 | `which` | `env which <tool> [--raw]` | Resolve in `~/.dakun/tools`, PATH, Homebrew, WinGet | 3.29 ms |
-| `ensure` | `env ensure <tool> [--force]` | Download a portable tool (rg, adb, jadx, ffmpeg on Windows) or install via brew/winget | 3.27 ms (already present) |
+| `ensure` | `env ensure <tool> [--force]` | Download a portable tool (rg, adb, jadx; plus ffmpeg and sqlite3 on Windows) or install via brew/winget | 3.27 ms (already present) |
 | `dotenv` | `env dotenv [file] [--example .env.example]` | `.env` audit: set and empty keys, duplicate keys with line numbers, keys missing from or not in the example. Never prints values, prefixes or lengths | 3.36 ms |
 | `path` | `env path [--json]` | Print `~/.dakun/tools/bin` for PATH export | 3.34 ms |
 | `doctor` | `env doctor` | OS, tool availability, PATH warnings | 3.70 ms |

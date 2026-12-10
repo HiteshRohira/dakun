@@ -340,7 +340,7 @@ mod win_api {
 
     struct EnumState {
         filter: Option<String>,
-        items: Vec<(isize, u32, String, RECT)>,
+        items: Vec<(isize, u32, String, String, RECT)>,
     }
 
     unsafe extern "system" fn enum_cb(hwnd: isize, lparam: isize) -> i32 {
@@ -358,13 +358,17 @@ mod win_api {
             GetWindowThreadProcessId(hwnd, &mut pid);
             let mut rect = RECT::default();
             GetWindowRect(hwnd, &mut rect);
+            if (rect.right - rect.left) < 10 || (rect.bottom - rect.top) < 10 {
+                return 1;
+            }
+            let app = crate::winapi::process_name_by_pid(pid).unwrap_or_default();
             let state = &mut *(lparam as *mut EnumState);
             if let Some(ref f) = state.filter {
-                if !title.to_ascii_lowercase().contains(f) {
+                if !app.to_ascii_lowercase().contains(f) && !title.to_ascii_lowercase().contains(f) {
                     return 1;
                 }
             }
-            state.items.push((hwnd, pid, title, rect));
+            state.items.push((hwnd, pid, app, title, rect));
             1
         }
     }
@@ -516,10 +520,11 @@ mod win_api {
         state
             .items
             .into_iter()
-            .map(|(hwnd, pid, title, r)| {
+            .map(|(hwnd, pid, app, title, r)| {
                 Value::obj(vec![
                     ("window_id", Value::int(hwnd as i64)),
                     ("pid", Value::uint(pid as u64)),
+                    ("app", Value::str_val(app)),
                     ("title", Value::str_val(title)),
                     ("x", Value::int(r.left as i64)),
                     ("y", Value::int(r.top as i64)),
@@ -539,7 +544,7 @@ mod win_api {
         unsafe {
             EnumWindows(enum_cb, &mut state as *mut EnumState as isize);
         }
-        let Some(&(hwnd, _, _, _)) = state.items.first() else {
+        let Some(&(hwnd, _, _, _, _)) = state.items.first() else {
             return Err(format!("no visible window matching '{filter}'"));
         };
         unsafe {
@@ -612,7 +617,14 @@ fn cmd_focus(args: &Args) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         let hwnd = win_api::focus_or_move(app, None)?;
-        print_json(&Value::obj(vec![("ok", Value::Bool(true)), ("window_id", Value::int(hwnd as i64))]), !args.has("minify"));
+        print_json(
+            &Value::obj(vec![
+                ("ok", Value::Bool(true)),
+                ("app", Value::str_val(app)),
+                ("window_id", Value::int(hwnd as i64)),
+            ]),
+            !args.has("minify"),
+        );
         return Ok(());
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -646,7 +658,14 @@ fn cmd_move(args: &Args) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         let hwnd = win_api::focus_or_move(app, Some((x, y, w, h)))?;
-        print_json(&Value::obj(vec![("ok", Value::Bool(true)), ("window_id", Value::int(hwnd as i64))]), !args.has("minify"));
+        print_json(
+            &Value::obj(vec![
+                ("ok", Value::Bool(true)),
+                ("app", Value::str_val(app)),
+                ("window_id", Value::int(hwnd as i64)),
+            ]),
+            !args.has("minify"),
+        );
         return Ok(());
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]

@@ -530,7 +530,7 @@ for pid in out:
       <div><b>JSON by default</b><p>Results are JSON on stdout. Plain text only where it is the point: <code>net fetch</code> prints the body, <code>bin strings</code> and <code>env path</code> print lines. Pass <code>--json</code> to wrap those too.</p></div>
       <div><b>Failures exit 1</b><p>Errors go to stderr as <code>{"ok":false,"error":"…"}</code>. <code>run</code>, <code>bin hash --expect</code> and <code>net fetch --json</code> keep their result object on stdout, with <code>"ok":false</code>.</p></div>
       <div><b>Self-describing</b><p><code>dakun list</code> prints the catalog. <code>dakun &lt;domain&gt; help</code> or <code>--help</code> on any command lists its flags.</p></div>
-      <div><b>Portable tool cache</b><p><code>dakun env ensure rg</code> fetches portable builds of rg, adb and jadx (plus ffmpeg on Windows) into <code>~/.dakun/tools</code> without admin rights, or falls back to Homebrew or WinGet.</p></div>
+      <div><b>Portable tool cache</b><p><code>dakun env ensure rg</code> fetches portable builds of rg, adb and jadx (plus ffmpeg and sqlite3 on Windows) into <code>~/.dakun/tools</code> without admin rights, or falls back to Homebrew or WinGet.</p></div>
     </div>
   </div>
 </section>
@@ -642,8 +642,8 @@ for pid in out:
       <div class="plat">
         <h3><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 5.1l7.4-1v7.1H3V5.1zm0 13.8l7.4 1v-7H3v6zm8.2 1.1L21 21.4V12.9h-9.8v7.1zm0-15.9v7.1H21V2.6l-9.8 1.5z"/></svg>Windows</h3>
         <div class="arch"><code>x86_64</code><code>arm64</code></div>
-        <p>No Visual C++ runtime to install: loads WinHTTP and WIC on demand and links only OS DLLs (including UCRT math). Displays and capture call Win32 and GDI directly; <code>sys settings</code> and <code>bin sign</code> use reg.exe and PowerShell.</p>
-        <p class="size">354 KiB binary · 199 KB download</p>
+        <p>No Visual C++ runtime to install: loads WinHTTP, WIC, iphlpapi and WinVerifyTrust on demand and links only OS DLLs (including UCRT math). Processes, ports, registry, displays and capture all call Win32/NT APIs directly.</p>
+        <p class="size">386 KiB binary · 215 KB download</p>
       </div>
     </div>
 
@@ -654,15 +654,15 @@ for pid in out:
           <tr><th>data · net · log · run · bench</th>
             <td data-os="macOS"><span class="y">Full</span></td>
             <td data-os="Linux"><span class="y">Full</span><small><code>data sqlite</code> needs the sqlite3 CLI</small></td>
-            <td data-os="Windows"><span class="y">Full</span><small><code>data sqlite</code> needs the sqlite3 CLI</small></td></tr>
+            <td data-os="Windows"><span class="y">Full</span><small><code>data sqlite</code> needs sqlite3; <code>env ensure sqlite3</code> downloads a portable build</small></td></tr>
           <tr><th>bin</th>
             <td data-os="macOS"><span class="y">Full</span><small><code>sign</code> uses codesign</small></td>
             <td data-os="Linux"><span class="p">Partial</span><small><code>sign</code> only reports that it is unsupported</small></td>
-            <td data-os="Windows"><span class="y">Full</span><small><code>sign</code> checks Authenticode via PowerShell</small></td></tr>
+            <td data-os="Windows"><span class="y">Full</span><small><code>sign</code> verifies Authenticode natively via WinVerifyTrust</small></td></tr>
           <tr><th>img</th>
             <td data-os="macOS"><span class="y">Full</span><small>PNG, JPEG, WebP, GIF, BMP, TIFF; <code>raster</code> via Quick Look</small></td>
             <td data-os="Linux"><span class="p">Partial</span><small>PNG, JPEG and WebP only; <code>raster</code> needs resvg or rsvg-convert</small></td>
-            <td data-os="Windows"><span class="p">Partial</span><small>PNG, JPEG, WebP, GIF, BMP, TIFF (lossy WebP decode needs the OS WebP WIC codec); <code>raster</code> needs resvg or rsvg-convert</small></td></tr>
+            <td data-os="Windows"><span class="p">Partial</span><small>PNG, JPEG, WebP, GIF, BMP, TIFF (WebP decoding beyond dakun's own output needs the Windows "WebP Image Extensions" codec); <code>raster</code> needs resvg or rsvg-convert</small></td></tr>
           <tr><th>media</th>
             <td data-os="macOS"><span class="y">Full</span><small>needs ffmpeg; <code>env ensure ffmpeg</code> installs it with Homebrew</small></td>
             <td data-os="Linux"><span class="y">Full</span><small>needs ffmpeg from your package manager</small></td>
@@ -670,7 +670,7 @@ for pid in out:
           <tr><th>sys</th>
             <td data-os="macOS"><span class="y">Full</span></td>
             <td data-os="Linux"><span class="p">Partial</span><small>no <code>settings</code>; <code>ports</code>, <code>ps</code> and <code>kill</code> read /proc</small></td>
-            <td data-os="Windows"><span class="y">Full</span><small><code>settings</code> reads the Registry</small></td></tr>
+            <td data-os="Windows"><span class="y">Full</span><small>native Win32/NT APIs for <code>ps</code>, <code>ports</code>, <code>kill</code>, <code>settings</code>, <code>info</code></small></td></tr>
           <tr><th>screen</th>
             <td data-os="macOS"><span class="y">Full</span></td>
             <td data-os="Linux"><span class="n">Not supported</span><small>commands exit 1 with an error</small></td>
@@ -678,7 +678,7 @@ for pid in out:
           <tr><th>env</th>
             <td data-os="macOS"><span class="y">Full</span><small>portable rg, adb, jadx; Homebrew fallback</small></td>
             <td data-os="Linux"><span class="p">Partial</span><small>portable adb and jadx; no package-manager fallback</small></td>
-            <td data-os="Windows"><span class="y">Full</span><small>portable rg, adb, jadx, ffmpeg; WinGet fallback</small></td></tr>
+            <td data-os="Windows"><span class="y">Full</span><small>portable rg, adb, jadx, ffmpeg, sqlite3; WinGet fallback</small></td></tr>
         </tbody>
       </table>
     </div>

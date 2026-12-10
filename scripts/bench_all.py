@@ -31,6 +31,7 @@ BINARY = sys.argv[2]
 OUT_JSON = Path(sys.argv[3])
 RUNS = int(sys.argv[4]) if len(sys.argv) > 4 else 50
 WARMUP = 3
+IS_WIN = sys.platform == "win32"
 
 FIX = SCRATCH / "bench_fixtures"
 OUT = SCRATCH / "bench_out"
@@ -333,13 +334,20 @@ def bench_serve(binary, web_dir, runs=RUNS, warmup=WARMUP):
 
 def bench_sys_kill(binary, runs=RUNS, warmup=WARMUP):
     def one():
-        victim = subprocess.Popen(["/bin/sleep", "30"])
+        if IS_WIN:
+            victim = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        else:
+            victim = subprocess.Popen(["/bin/sleep", "30"])
         t0 = time.perf_counter()
         p = subprocess.run([binary, "sys", "kill", str(victim.pid), "--force", "--minify"],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         dt = (time.perf_counter() - t0) * 1000.0
         try:
-            victim.wait(timeout=1)
+            victim.wait(timeout=2)
         except Exception:
             victim.kill()
         return dt, p.returncode == 0
@@ -374,11 +382,12 @@ def main():
         print(f"  [{domain:6s}] {cmd:18s} mean={st['mean_ms']:7.2f}ms  p50={st['p50_ms']:7.2f}ms  min={st['min_ms']:7.2f}ms  fail={st['failures']}", flush=True)
 
     # Top-level meta & power tools
+    noop_cmd = [b, "--version"] if IS_WIN else ["/usr/bin/true"]
     add("meta", "--version", "dakun --version", [b, "--version"])
     add("meta", "--help", "dakun --help", [b, "--help"])
     add("meta", "list", "dakun list", [b, "list", "--minify"])
-    add("top", "bench", "dakun bench", [b, "bench", "--runs", "1", "--warmup", "0", "--minify", "--", "/usr/bin/true"])
-    add("top", "run", "dakun run", [b, "run", "--timeout", "5", "--minify", "--", "/usr/bin/true"])
+    add("top", "bench", "dakun bench", [b, "bench", "--runs", "1", "--warmup", "0", "--minify", "--", *noop_cmd])
+    add("top", "run", "dakun run", [b, "run", "--timeout", "5", "--minify", "--", *noop_cmd])
     add("top", "log", "dakun log", [b, "log", str(FIX / "app.log"), "--minify"])
 
     # img (8)
@@ -402,8 +411,9 @@ def main():
     # screen (6)
     add("screen", "screen displays", "screen displays", [b, "screen", "displays", "--minify"])
     add("screen", "screen windows", "screen windows", [b, "screen", "windows", "--minify"])
-    add("screen", "screen focus", "screen focus", [b, "screen", "focus", "System Events", "--minify"])
-    add("screen", "screen move", "screen move", [b, "screen", "move", "__dakun_nonexistent_app__", "--box", "0,0,100,100", "--minify"], expect_ok=False, note="safe non-destructive osascript target")
+    focus_target = "Program Manager" if IS_WIN else "System Events"
+    add("screen", "screen focus", "screen focus", [b, "screen", "focus", focus_target, "--minify"])
+    add("screen", "screen move", "screen move", [b, "screen", "move", "__dakun_nonexistent_app__", "--box", "0,0,100,100", "--minify"], expect_ok=False, note="safe non-destructive target")
     add("screen", "screen capture", "screen capture", [b, "screen", "capture", "-o", str(OUT / "cap.png"), "--box", "0,0,64,64", "--minify"])
     add("screen", "screen record", "screen record", [b, "screen", "record", "--help"], note="safe non-recording dispatch check")
 
@@ -424,7 +434,10 @@ def main():
     print(f"  [{'sys':6s}] {'sys kill':18s} mean={st_kill['mean_ms']:7.2f}ms  p50={st_kill['p50_ms']:7.2f}ms  min={st_kill['min_ms']:7.2f}ms  fail={st_kill['failures']}", flush=True)
     add("sys", "sys du", "sys du", [b, "sys", "du", str(FIX), "--minify"])
     add("sys", "sys info", "sys info", [b, "sys", "info", "--minify"])
-    add("sys", "sys settings", "sys settings", [b, "sys", "settings", "NSGlobalDomain", "AppleLanguages", "--minify"])
+    if IS_WIN:
+        add("sys", "sys settings", "sys settings", [b, "sys", "settings", r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "ProductName", "--minify"])
+    else:
+        add("sys", "sys settings", "sys settings", [b, "sys", "settings", "NSGlobalDomain", "AppleLanguages", "--minify"])
     add("sys", "sys doctor", "sys doctor", [b, "sys", "doctor", "--minify"])
 
     # net (6)
@@ -444,7 +457,8 @@ def main():
     add("bin", "bin info", "bin info", [b, "bin", "info", b, "--minify"])
     add("bin", "bin strings", "bin strings", [b, "bin", "strings", str(FIX / "sample.asar"), "--min", "5", "--limit", "50", "--json", "--minify"])
     add("bin", "bin hash", "bin hash", [b, "bin", "hash", str(FIX / "a.png"), "--minify"])
-    add("bin", "bin sign", "bin sign", [b, "bin", "sign", "/bin/ls", "--minify"])
+    sign_target = r"C:\Windows\System32\notepad.exe" if IS_WIN else "/bin/ls"
+    add("bin", "bin sign", "bin sign", [b, "bin", "sign", sign_target, "--minify"])
 
     # env (6)
     add("env", "env list", "env list", [b, "env", "list", "--minify"])

@@ -20,6 +20,7 @@ t list     "$D" list --minify
 t sysinfo  "$D" sys info
 t freeport "$D" sys free-port
 t ps       "$D" sys ps --limit 3
+t psfields sh -c "\"$D\" sys ps --limit 3 --minify | grep -q '\"pid\":' && \"$D\" sys ps --limit 3 --minify | grep -q '\"ppid\":' && \"$D\" sys ps --limit 3 --minify | grep -q '\"rss_mb\":' && \"$D\" sys ps --limit 3 --minify | grep -q '\"cpu_pct\":' && \"$D\" sys ps --limit 3 --minify | grep -q '\"name\":' && \"$D\" sys ps --limit 3 --minify | grep -q '\"command\":'"
 t du       "$D" sys du "$T"
 t calc     "$D" data calc "1.5GB to mb"
 echo '{"a":[1,2,3]}' > "$T/a.json"
@@ -49,10 +50,28 @@ t imggif   sh -c "if \"$D\" img resize \"$T/a.png\" -o \"$T/a.gif\" >/dev/null 2
 
 t infofull sh -c "\"$D\" sys info --minify | grep -q '\"ram_gb\"'"
 
+# Empty env var must be treated as set-but-empty (not unset fallback to USERPROFILE).
+t emptyenv env D="$D" HOME="" sh -c 'out=$("$D" env path); case "$out" in .dakun*tools*bin) exit 0 ;; *) echo "got: $out"; exit 1 ;; esac'
+
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*)
     t displays sh -c "\"$D\" screen displays --minify | grep -q '\"count\":[1-9]'"
+    t winapp   sh -c "out=\$('$D' screen windows --minify); echo \"\$out\" | grep -q '\"windows\":\\[' && (echo \"\$out\" | grep -q '\"count\":0' || echo \"\$out\" | grep -q '\"app\":')"
     t capture  sh -c "\"$D\" screen capture --box 0,0,32,24 -o \"$T/s.png\" && \"$D\" img info \"$T/s.png\" --minify | grep -q '\"height\":24'"
+    t settings sh -c "\"$D\" sys settings 'HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion' ProductName --minify | grep -q '\"value\":'"
+    t sign     sh -c "\"$D\" bin sign 'C:\\Windows\\System32\\cmd.exe' --minify | grep -q '\"signed\":true'"
+    # Batch arg escaping: &, %PATH%, ^, and quotes must not inject or expand.
+    printf '@echo off\r\necho A1=%%1\r\necho A2=%%2\r\necho A3=%%3\r\necho A4=%%4\r\n' > "$T/echo.cmd"
+    WIN_CMD=$(cygpath -w "$T/echo.cmd" 2>/dev/null || echo "$T/echo.cmd")
+    t batesc   env D="$D" C="$WIN_CMD" sh -c 'out=$("$D" run --minify -- "$C" "x&echo PWNED" "%PATH%" "a^b" "q\"u&echo PWNED"); echo "$out" | grep -q "\"ok\":true" && echo "$out" | grep -q "%PATH%" && echo "$out" | grep -q "a\^b" && ! echo "$out" | grep -qi "System32" && ! echo "$out" | grep -q "\\\\nPWNED"'
+    # Truncated WebP must be rejected, not zero-filled.
+    head -c 24 "$T/a.webp" > "$T/trunc.webp"
+    t webptrunc sh -c "! \"$D\" img info \"$T/trunc.webp\" >/dev/null 2>&1"
+    # Process lookup and kill by name on Windows.
+    sleep 3017.1 &
+    sleep 0.2
+    t psfind   sh -c "\"$D\" sys ps --match sleep --args --minify | grep -q '3017.1'"
+    t killname env D="$D" K="3017.1" sh -c '"$D" sys kill "$K" --minify | grep -q "killed_pids\":\[[0-9]"'
     ;;
   *)
     # Process lookup and kill by name (Linux reads /proc; no procps needed).

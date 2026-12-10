@@ -1,6 +1,7 @@
 //! dakun: Ultra-small, ultra-fast cross-platform utility CLI built for AI agents.
 
-#![cfg_attr(any(unix, windows), no_main)]
+#![cfg_attr(all(any(unix, windows), not(test)), no_main)]
+#![cfg_attr(test, allow(dead_code, unused_imports))]
 
 mod binutil;
 mod cli;
@@ -58,7 +59,7 @@ const LIST_COMPACT: &[u8] = concat!(
 )
 .as_bytes();
 
-#[cfg(unix)]
+#[cfg(all(unix, not(test)))]
 #[unsafe(no_mangle)]
 pub extern "C" fn main(argc: i32, argv: *const *const std::ffi::c_char) -> i32 {
     if argc <= 1 {
@@ -109,7 +110,7 @@ pub extern "system" fn dakun_entry() -> ! {
     unsafe { ExitProcess(code as u32) }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 #[unsafe(no_mangle)]
 pub extern "C" fn main() -> i32 {
     let raw = winapi::cmdline_args();

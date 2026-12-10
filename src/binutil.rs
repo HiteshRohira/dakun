@@ -611,6 +611,10 @@ fn cmd_binary_info(args: &Args) -> Result<(), String> {
             pairs.push(("format", Value::str_val("PE")));
             pairs.push(("arch", Value::str_val(arch)));
             pairs.push(("sections", Value::Array(sections)));
+            let libs = parse_pe_imports(&data, pe_off, opt_size, num_sections);
+            if !libs.is_empty() {
+                pairs.push(("linked_libs", Value::Array(libs.into_iter().map(Value::String).collect())));
+            }
         } else {
             pairs.push(("format", Value::str_val("MZ/DOS")));
         }
@@ -777,6 +781,80 @@ fn push_if_match(out: &mut Vec<String>, s: &str, filter: Option<&str>, limit: us
     out.push(s.to_string());
 }
 
+/// Zero-subprocess in-memory PE Import Directory parser (extracts linked DLL names for PE32 and PE32+).
+fn parse_pe_imports(data: &[u8], pe_off: usize, opt_size: usize, num_sections: usize) -> Vec<String> {
+    let opt_off = pe_off + 24;
+    if opt_off + 2 > data.len() {
+        return Vec::new();
+    }
+    let magic = u16::from_le_bytes([data[opt_off], data[opt_off + 1]]);
+    let import_dd_rel = match magic {
+        0x10b => 96 + 8,  // PE32
+        0x20b => 112 + 8, // PE32+
+        _ => return Vec::new(),
+    };
+    if opt_size < import_dd_rel + 8 || opt_off + import_dd_rel + 8 > data.len() {
+        return Vec::new();
+    }
+    let imp_rva = u32::from_le_bytes([
+        data[opt_off + import_dd_rel],
+        data[opt_off + import_dd_rel + 1],
+        data[opt_off + import_dd_rel + 2],
+        data[opt_off + import_dd_rel + 3],
+    ]) as usize;
+    if imp_rva == 0 {
+        return Vec::new();
+    }
+    let sec_start = opt_off + opt_size;
+    let rva_to_off = |rva: usize| -> Option<usize> {
+        for s in 0..num_sections {
+            let off = sec_start + s * 40;
+            if off + 40 > data.len() {
+                break;
+            }
+            let vsize = u32::from_le_bytes([data[off + 8], data[off + 9], data[off + 10], data[off + 11]]) as usize;
+            let vaddr = u32::from_le_bytes([data[off + 12], data[off + 13], data[off + 14], data[off + 15]]) as usize;
+            let rsize = u32::from_le_bytes([data[off + 16], data[off + 17], data[off + 18], data[off + 19]]) as usize;
+            let rptr = u32::from_le_bytes([data[off + 20], data[off + 21], data[off + 22], data[off + 23]]) as usize;
+            let span = rsize.max(vsize);
+            if rva >= vaddr && rva < vaddr.saturating_add(span) {
+                let file_off = rptr.saturating_add(rva - vaddr);
+                if file_off < data.len() {
+                    return Some(file_off);
+                }
+            }
+        }
+        None
+    };
+
+    let Some(mut desc) = rva_to_off(imp_rva) else {
+        return Vec::new();
+    };
+    let mut libs = Vec::new();
+    for _ in 0..256 {
+        if desc + 20 > data.len() {
+            break;
+        }
+        let name_rva = u32::from_le_bytes([data[desc + 12], data[desc + 13], data[desc + 14], data[desc + 15]]) as usize;
+        let first_thunk = u32::from_le_bytes([data[desc + 16], data[desc + 17], data[desc + 18], data[desc + 19]]);
+        if name_rva == 0 && first_thunk == 0 {
+            break;
+        }
+        if let Some(noff) = rva_to_off(name_rva) {
+            let tail = &data[noff..data.len().min(noff + 256)];
+            let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+            if end > 0 {
+                let name = String::from_utf8_lossy(&tail[..end]).into_owned();
+                if !libs.contains(&name) {
+                    libs.push(name);
+                }
+            }
+        }
+        desc += 20;
+    }
+    libs
+}
+
 /// Zero-subprocess in-memory Mach-O LC_LOAD_DYLIB parser (handles 64-bit, 32-bit, and fat slices).
 fn parse_macho_dylibs(data: &[u8]) -> Vec<String> {
     if data.len() < 32 {
@@ -890,20 +968,21 @@ fn cmd_sign(args: &Args) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let ps_cmd = format!(
-            "$s = Get-AuthenticodeSignature -LiteralPath '{}'; @{{ status=$s.Status.ToString(); subject=$s.SignerCertificate.Subject; issuer=$s.SignerCertificate.Issuer }} | ConvertTo-Json -Compress",
-            path.replace('\'', "''")
-        );
-        let (_, stdout, stderr) = run_cmd_capture(
-            "powershell.exe",
-            &["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_cmd],
-        )?;
+        if !std::path::Path::new(path).exists() {
+            return Err(format!("file not found: '{path}'"));
+        }
+        let (signed, status, subject, issuer) = crate::winapi::verify_authenticode(path)?;
         let motw = std::fs::read_to_string(format!("{path}:Zone.Identifier")).ok();
-        let sig = json::parse(stdout.trim()).unwrap_or_else(|_| Value::str_val(stderr.trim()));
+        let sig = Value::obj(vec![
+            ("status", Value::str_val(status)),
+            ("subject", subject.map(Value::String).unwrap_or(Value::Null)),
+            ("issuer", issuer.map(Value::String).unwrap_or(Value::Null)),
+        ]);
         print_json(
             &Value::obj(vec![
                 ("path", Value::str_val(path)),
                 ("os", Value::str_val("windows")),
+                ("signed", Value::Bool(signed)),
                 ("signature", sig),
                 ("zone_identifier", motw.map(Value::String).unwrap_or(Value::Null)),
             ]),

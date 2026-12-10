@@ -156,11 +156,127 @@ fn find_exe_recursive(dir: &Path, names: &[String], depth: usize) -> Option<Path
     None
 }
 
+/// Batch-resolve a list of tools scanning each PATH/cache directory once (avoids ~1,000+ stat calls on Windows).
+fn resolve_many_tools(tools: &[&str], path_var: Option<&str>) -> Vec<Option<String>> {
+    let mut results: Vec<Option<String>> = vec![None; tools.len()];
+    let mut remaining = tools.len();
+
+    let scan_dir = |dir: &Path, skip_py_stub: bool, results: &mut [Option<String>], remaining: &mut usize| {
+        if *remaining == 0 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for ent in rd.flatten() {
+            let fname_os = ent.file_name();
+            let Some(fname) = fname_os.to_str() else {
+                continue;
+            };
+            #[cfg(target_os = "windows")]
+            let stem = {
+                let b = fname.as_bytes();
+                if b.len() > 4
+                    && (b[b.len() - 4..].eq_ignore_ascii_case(b".exe")
+                        || b[b.len() - 4..].eq_ignore_ascii_case(b".cmd"))
+                {
+                    &fname[..b.len() - 4]
+                } else {
+                    fname
+                }
+            };
+            for (idx, &tool) in tools.iter().enumerate() {
+                if results[idx].is_some() {
+                    continue;
+                }
+                if skip_py_stub && matches!(tool, "python" | "python3") {
+                    continue;
+                }
+                #[cfg(target_os = "windows")]
+                let matched = stem.eq_ignore_ascii_case(tool);
+                #[cfg(not(target_os = "windows"))]
+                let matched = fname == tool;
+                if matched && ent.path().is_file() {
+                    results[idx] = Some(ent.path().to_string_lossy().into_owned());
+                    *remaining -= 1;
+                }
+            }
+            if *remaining == 0 {
+                break;
+            }
+        }
+    };
+
+    // 1. Check ~/.dakun/tools/bin and ~/.dakun/tools/<name>
+    scan_dir(&dakun_bin_dir(), false, &mut results, &mut remaining);
+    let tools_dir = dakun_tools_dir();
+    if tools_dir.is_dir() && remaining > 0 {
+        for (idx, &tool) in tools.iter().enumerate() {
+            if results[idx].is_some() {
+                continue;
+            }
+            let sub = tools_dir.join(tool);
+            if sub.is_dir() {
+                let exe_names: Vec<String> = if cfg!(target_os = "windows") {
+                    vec![format!("{tool}.exe"), format!("{tool}.cmd"), tool.to_string()]
+                } else {
+                    vec![tool.to_string()]
+                };
+                if let Some(found) = find_exe_recursive(&sub, &exe_names, 4) {
+                    results[idx] = Some(found.to_string_lossy().into_owned());
+                    remaining -= 1;
+                }
+            }
+        }
+    }
+
+    // 2. Scan each unique PATH directory once
+    if let Some(pv) = path_var {
+        let sep = if cfg!(target_os = "windows") { ';' } else { ':' };
+        let mut seen: Vec<String> = Vec::new();
+        for raw_dir in pv.split(sep) {
+            if remaining == 0 {
+                break;
+            }
+            let dir = raw_dir.trim().trim_matches('"');
+            if dir.is_empty() {
+                continue;
+            }
+            let key = if cfg!(target_os = "windows") {
+                dir.to_ascii_lowercase()
+            } else {
+                dir.to_string()
+            };
+            if seen.contains(&key) {
+                continue;
+            }
+            let skip_py = cfg!(target_os = "windows") && key.contains("windowsapps");
+            seen.push(key);
+            scan_dir(Path::new(dir), skip_py, &mut results, &mut remaining);
+        }
+    }
+
+    // 3. Common fallback locations
+    #[cfg(target_os = "macos")]
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+        scan_dir(Path::new(dir), false, &mut results, &mut remaining);
+    }
+    #[cfg(target_os = "windows")]
+    if remaining > 0 {
+        if let Some(local_app) = crate::cli::env_var("LOCALAPPDATA") {
+            let winget_links = PathBuf::from(&local_app).join("Microsoft\\WinGet\\Links");
+            scan_dir(&winget_links, false, &mut results, &mut remaining);
+        }
+    }
+
+    results
+}
+
 fn cmd_list(args: &Args) -> Result<(), String> {
     let path_var = crate::cli::env_var("PATH");
+    let resolved_all = resolve_many_tools(MANAGED_TOOLS, path_var.as_deref());
     let mut rows = Vec::new();
-    for &t in MANAGED_TOOLS {
-        let resolved = resolve_tool_with_path(t, path_var.as_deref());
+    for (&t, resolved) in MANAGED_TOOLS.iter().zip(resolved_all.into_iter()) {
         let source = match &resolved {
             Some(p) if p.contains(".dakun") => "dakun-cache",
             Some(_) => "system",
@@ -244,6 +360,8 @@ fn cmd_ensure(args: &Args) -> Result<(), String> {
         ("rg", "macos", "aarch64") => Some("https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-aarch64-apple-darwin.tar.gz"),
         ("rg", "macos", "x86_64") => Some("https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-x86_64-apple-darwin.tar.gz"),
         ("rg", "windows", "x86_64") => Some("https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-x86_64-pc-windows-msvc.zip"),
+        ("sqlite3", "windows", "x86_64") => Some("https://www.sqlite.org/2026/sqlite-tools-win-x64-3550000.zip"),
+        ("sqlite3", "windows", "aarch64") => Some("https://www.sqlite.org/2026/sqlite-tools-win-arm64-3550000.zip"),
         _ => None,
     };
 
@@ -335,10 +453,11 @@ fn cmd_ensure(args: &Args) -> Result<(), String> {
 
 pub fn cmd_doctor(args: &Args) -> Result<(), String> {
     let path_var = crate::cli::env_var("PATH");
+    let resolved_all = resolve_many_tools(MANAGED_TOOLS, path_var.as_deref());
     let mut available = Vec::new();
     let mut missing = Vec::new();
-    for &t in MANAGED_TOOLS {
-        if let Some(p) = resolve_tool_with_path(t, path_var.as_deref()) {
+    for (&t, resolved) in MANAGED_TOOLS.iter().zip(resolved_all.into_iter()) {
+        if let Some(p) = resolved {
             available.push(Value::obj(vec![
                 ("tool", Value::str_val(t)),
                 ("path", Value::str_val(p)),

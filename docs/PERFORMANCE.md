@@ -11,20 +11,93 @@ Measured 2026-12-10 on the same Apple M1 Pro (16 GB, macOS 27.2) with `dakun ben
 | `dakun list --minify` | 2.17 | 2.10 | 2.81 | 3.39 |
 | `python3 -c pass` (Python 3.12.10, for comparison) | 21.14 | 21.16 | 21.69 | 22.27 |
 
-## Windows x86_64 binary size and launch time
+## Windows x86_64 binary size, launch time, and per-command results
 
-Measured 2026-12-10 on Windows 10.0.26300 (AMD Ryzen 5 5600 6-Core / 12 logical cores, 16 GB RAM, Rust 1.100.1, MSVC 14.44).
+Measured 2026-12-11 on Windows 10.0.26300 (AMD Ryzen 5 5600 6-Core / 12 logical cores, 16 GB RAM, Rust 1.100.1, MSVC 14.44).
 
-- Before (`cargo build --release --target x86_64-pc-windows-msvc` with `RUSTFLAGS="-C target-feature=+crt-static"`): **1,281,536 bytes** (1,251.5 KiB; 1,282,560 bytes in CI).
-- After (`TARGET=x86_64-pc-windows-msvc ./scripts/build-tiny.sh`, zero external crate dependencies, lazy WinHTTP + WIC, pure-Rust RFC 1951 deflate/inflate, direct Win32 process/thread/stdio/entry, `build-std` with `optimize_for_size,compiler-builtins-mem`, linking only OS DLLs including `api-ms-win-crt-math-l1-1-0.dll`): **362,496 bytes** (354.0 KiB), **198,725 bytes** zipped (-71.7%).
+- Baseline (`cargo build --release --target x86_64-pc-windows-msvc` with `RUSTFLAGS="-C target-feature=+crt-static"`): **1,281,536 bytes** (1,251.5 KiB; 1,282,560 bytes in CI).
+- Initial tiny build (`TARGET=x86_64-pc-windows-msvc ./scripts/build-tiny.sh`, zero external crate dependencies, lazy WinHTTP + WIC, pure-Rust RFC 1951 deflate/inflate, direct Win32 process/thread/stdio/entry, `build-std` with `optimize_for_size,compiler-builtins-mem`): **362,496 bytes** (354.0 KiB).
+- After replacing PowerShell/netstat/reg/taskkill subprocesses with native Win32/NT APIs (`NtQuerySystemInformation`, `NtQueryInformationProcess`, `GetExtendedTcpTable`, `RegOpenKeyExW`/`RegQueryValueExW`, `WinVerifyTrust`, `TerminateProcess`), fast pure-Rust PNG codec, blocking pipe capture, and single-pass PATH scanning: **395,264 bytes** (386.0 KiB), **214,800 bytes** zipped (-69.2% vs baseline).
 
-Cold launch measured with `dakun bench --runs 100 --warmup 5` on the 362,496-byte binary:
+Cold launch measured with `dakun bench --runs 100 --warmup 5` on the 395,264-byte binary:
 
 | Command | Mean (ms) | p50 (ms) | p95 (ms) | Max (ms) |
 | :--- | ---: | ---: | ---: | ---: |
-| `dakun --version` | 10.32 | 10.02 | 12.87 | 16.60 |
-| `dakun --help` | 9.78 | 9.61 | 11.56 | 12.69 |
-| `dakun list --minify` | 11.00 | 9.93 | 16.55 | 28.07 |
+| `dakun --version` | 9.72 | 9.44 | 11.25 | 15.84 |
+| `dakun --help` | 12.43 | 10.43 | 20.75 | 75.36 |
+| `dakun list --minify` | 9.82 | 9.68 | 11.21 | 13.33 |
+
+### Windows x86_64 per-command results
+
+Measured 2026-12-11 on the same Windows 10.0.26300 host with `scripts/bench_all.py`: 50 measured runs plus 3 warmup per command, local fixtures, local HTTP and mock CDP servers, and portable `sqlite3` installed via `dakun env ensure sqlite3`. "Before mean" is the 362,496-byte build before native Win32 replacements (where `data sqlite` exited 1 without `sqlite3` installed). "Mean" through "Flag" are the 395,264-byte build. Anything with CV above 10% or max/p50 above 1.5 is flagged.
+
+| Domain | Command | Before mean | Mean | p50 | p95 | Max | CV | max/p50 | Fail | Flag |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| meta | `--version` | 10.50 | 8.91 | 8.88 | 9.99 | 10.14 | 5.6% | 1.14 | 0 | |
+| meta | `--help` | 10.82 | 8.83 | 8.74 | 10.03 | 10.16 | 6.7% | 1.16 | 0 | |
+| meta | `list` | 9.84 | 8.93 | 8.84 | 10.38 | 11.41 | 7.8% | 1.29 | 0 | |
+| top | `bench` | 22.66 | 21.89 | 20.09 | 24.12 | 85.19 | 42.4% | 4.24 | 0 | **spiky** |
+| top | `run` | 32.14 | 21.08 | 20.13 | 22.89 | 47.56 | 19.7% | 2.36 | 0 | **spiky** |
+| top | `log` | 10.41 | 9.84 | 9.43 | 13.32 | 16.69 | 15.5% | 1.77 | 0 | **spiky** |
+| img | `info` | 17.20 | 11.58 | 11.43 | 14.07 | 14.19 | 8.5% | 1.24 | 0 | |
+| img | `resize` | 21.58 | 12.25 | 12.05 | 15.31 | 16.26 | 10.4% | 1.35 | 0 | jitter |
+| img | `crop` | 20.62 | 12.09 | 11.68 | 14.15 | 16.67 | 9.9% | 1.43 | 0 | |
+| img | `diff` | 21.30 | 15.64 | 14.99 | 19.89 | 20.48 | 13.8% | 1.37 | 0 | **spiky** |
+| img | `blank` | 17.25 | 11.28 | 10.83 | 15.69 | 18.12 | 18.1% | 1.67 | 0 | **spiky** |
+| img | `grid` | 22.22 | 14.70 | 14.39 | 17.94 | 18.53 | 9.3% | 1.29 | 0 | |
+| img | `annotate` | 21.48 | 12.75 | 12.47 | 16.14 | 16.87 | 11.7% | 1.35 | 0 | jitter |
+| img | `raster` | 16.38 | 15.64 | 15.22 | 17.78 | 19.29 | 7.7% | 1.27 | 50 | no resvg |
+| media | `probe` | 71.73 | 51.81 | 51.43 | 55.82 | 67.37 | 6.3% | 1.31 | 0 | ext |
+| media | `frames` | 145.15 | 115.48 | 113.18 | 125.72 | 130.81 | 4.2% | 1.16 | 0 | ext |
+| media | `fixture` | 63.83 | 55.30 | 52.77 | 62.12 | 106.69 | 14.6% | 2.02 | 0 | ext, **spiky** |
+| media | `analyze` | 63.90 | 56.54 | 55.06 | 65.00 | 66.79 | 6.9% | 1.21 | 0 | ext |
+| media | `trim` | 65.97 | 53.55 | 53.03 | 60.26 | 60.84 | 5.8% | 1.15 | 0 | ext |
+| media | `transcode` | 81.18 | 70.20 | 67.13 | 88.42 | 132.49 | 16.9% | 1.97 | 0 | ext, **spiky** |
+| screen | `displays` | 10.23 | 9.16 | 9.01 | 10.56 | 11.06 | 6.8% | 1.23 | 0 | |
+| screen | `windows` | 10.55 | 9.69 | 9.79 | 10.80 | 10.88 | 5.3% | 1.11 | 0 | |
+| screen | `focus` | 10.74 | 10.37 | 10.00 | 12.02 | 19.42 | 14.7% | 1.94 | 0 | **spiky** |
+| screen | `move` | 10.30 | 10.29 | 9.89 | 12.62 | 15.09 | 11.1% | 1.53 | 0 | **spiky** |
+| screen | `capture` | 25.41 | 17.73 | 16.62 | 22.63 | 23.95 | 14.6% | 1.44 | 0 | **spiky** |
+| screen | `record` (help only) | 9.89 | 9.19 | 8.77 | 11.38 | 12.04 | 10.8% | 1.37 | 0 | not measured live, jitter |
+| data | `json` | 11.16 | 9.24 | 9.08 | 10.70 | 12.30 | 8.3% | 1.35 | 0 | |
+| data | `diff` | 10.72 | 9.58 | 9.35 | 11.40 | 12.50 | 8.4% | 1.34 | 0 | |
+| data | `convert` | 10.04 | 9.97 | 9.40 | 12.11 | 18.35 | 17.0% | 1.95 | 0 | **spiky** |
+| data | `sqlite` | 13.77 | 23.30 | 22.66 | 28.67 | 30.24 | 9.4% | 1.33 | 0 | ext |
+| data | `utf8` | 10.82 | 10.63 | 10.32 | 12.30 | 15.33 | 11.1% | 1.48 | 0 | **spiky** |
+| data | `calc` | 9.91 | 10.32 | 9.96 | 13.47 | 15.24 | 15.7% | 1.53 | 0 | **spiky** |
+| sys | `ports` | 49.45 | 10.39 | 10.26 | 11.95 | 12.59 | 6.6% | 1.23 | 0 | |
+| sys | `free-port` | 11.11 | 10.87 | 10.51 | 12.84 | 13.71 | 10.3% | 1.30 | 0 | jitter |
+| sys | `ps` | 1181.95 | 16.76 | 15.59 | 23.83 | 26.31 | 20.0% | 1.69 | 0 | **spiky** |
+| sys | `kill` | 85.67 | 13.05 | 12.48 | 15.74 | 16.69 | 9.6% | 1.34 | 0 | |
+| sys | `du` | 10.97 | 9.62 | 9.50 | 10.92 | 11.53 | 6.1% | 1.21 | 0 | |
+| sys | `info` | 9.71 | 9.55 | 9.35 | 11.02 | 11.67 | 8.4% | 1.25 | 0 | |
+| sys | `settings` | 31.42 | 9.36 | 9.20 | 10.86 | 11.73 | 8.2% | 1.27 | 0 | |
+| sys | `doctor` | 39.41 | 21.77 | 20.98 | 26.96 | 27.21 | 11.7% | 1.30 | 0 | **spiky** |
+| net | `fetch` | 12.70 | 12.45 | 11.99 | 15.38 | 18.02 | 12.0% | 1.50 | 0 | **spiky** |
+| net | `probe` | 11.75 | 11.48 | 11.13 | 13.81 | 14.98 | 9.2% | 1.35 | 0 | |
+| net | `extract` | 12.45 | 11.54 | 11.40 | 12.91 | 13.17 | 5.6% | 1.16 | 0 | |
+| net | `serve` (to ready) | 9.66 | 10.08 | 9.55 | 13.72 | 17.57 | 16.4% | 1.84 | 0 | **spiky** |
+| net | `wait` | 11.85 | 10.70 | 10.58 | 12.03 | 12.19 | 5.7% | 1.15 | 0 | |
+| net | `cdp eval` | 12.54 | 11.99 | 11.74 | 14.05 | 14.80 | 8.4% | 1.26 | 0 | |
+| bin | `list` | 10.47 | 9.64 | 9.44 | 12.39 | 15.01 | 12.8% | 1.59 | 0 | **spiky** |
+| bin | `unpack` | 12.15 | 11.33 | 11.15 | 13.10 | 14.33 | 7.9% | 1.29 | 0 | |
+| bin | `pack` | 11.26 | 11.10 | 10.76 | 13.74 | 14.51 | 10.2% | 1.35 | 0 | jitter |
+| bin | `info` | 12.66 | 11.88 | 11.86 | 12.95 | 13.04 | 5.0% | 1.10 | 0 | |
+| bin | `strings` | 10.34 | 9.80 | 9.59 | 11.44 | 11.93 | 7.8% | 1.24 | 0 | |
+| bin | `hash` | 10.77 | 9.81 | 9.74 | 10.84 | 10.95 | 5.5% | 1.12 | 0 | |
+| bin | `sign` | 1041.68 | 38.47 | 37.79 | 43.62 | 44.33 | 6.3% | 1.17 | 0 | |
+| env | `list` | 45.48 | 22.66 | 20.11 | 37.04 | 72.12 | 38.6% | 3.59 | 0 | **spiky** |
+| env | `which` | 11.97 | 10.98 | 10.78 | 13.66 | 14.03 | 11.4% | 1.30 | 0 | jitter |
+| env | `ensure` (present) | 11.49 | 11.57 | 11.25 | 14.09 | 19.40 | 13.9% | 1.72 | 0 | **spiky** |
+| env | `dotenv` | 11.46 | 9.97 | 9.61 | 11.89 | 12.67 | 9.3% | 1.32 | 0 | |
+| env | `path` | 11.04 | 10.34 | 10.41 | 12.66 | 13.56 | 12.6% | 1.30 | 0 | jitter |
+| env | `doctor` | 41.34 | 23.40 | 22.47 | 37.00 | 44.02 | 21.2% | 1.96 | 0 | **spiky** |
+
+Notes on Windows measurements:
+- `img raster` failed 50/50 because neither `resvg` nor `rsvg-convert` was installed on the test machine.
+- `data sqlite` failed 50/50 on the "before" run (no `sqlite3` CLI present, returning an immediate error at 13.77 ms) and passed 50/50 at 23.30 ms after `dakun env ensure sqlite3`.
+- Isolated single-run outliers on otherwise ~9–20 ms commands (such as `bench` max 85.2 ms vs p95 24.1 ms, `run` max 47.6 ms vs p95 22.9 ms, `env list` max 72.1 ms vs p50 20.1 ms, and `media fixture`/`transcode` file-write runs) reflect Windows scheduler and real-time Defender scan pauses on process creation and newly written files.
+- Removing `Sleep(1)`/`Sleep(2)` pipe-polling loops (which quantize to Windows' 15.6 ms timer tick) cut `run` from 32.14 ms to 21.08 ms and cut 8–30 ms from every `media` subcommand.
 
 ## v0.1.0 per-command results
 
@@ -124,4 +197,4 @@ Native launch (100 runs, `dakun bench`, no Python overhead): `--version` 3.96 to
 
 ### Not yet covered by the benchmark
 
-Live `screen record`, the success path of `screen move`, `env ensure` downloads, real internet fetches, `sys kill` by port or name, `run --wait/--then`, and Windows builds.
+Live `screen record`, the success path of `screen move`, `env ensure` downloads, real internet fetches, `sys kill` by port or name, and `run --wait/--then`.

@@ -1167,6 +1167,51 @@ pub fn raw_deflate(input: &[u8]) -> Vec<u8> {
     bw.finish()
 }
 
+fn adler32(data: &[u8]) -> u32 {
+    const MOD: u32 = 65521;
+    let mut a = 1u32;
+    let mut b = 0u32;
+    for &byte in data {
+        a += byte as u32;
+        if a >= MOD {
+            a -= MOD;
+        }
+        b += a;
+        if b >= MOD {
+            b -= MOD;
+        }
+    }
+    (b << 16) | a
+}
+
+/// Decompress a zlib-wrapped RFC 1950 stream (used for fast PNG decoding without COM/WIC).
+pub fn zlib_inflate(input: &[u8]) -> Result<Vec<u8>, String> {
+    if input.len() < 6 {
+        return Err("truncated zlib stream".to_string());
+    }
+    let cmf = input[0];
+    let flg = input[1];
+    if (cmf & 0x0F) != 8 || (((cmf as u16) << 8) | flg as u16) % 31 != 0 {
+        return Err("invalid zlib header".to_string());
+    }
+    let start = if (flg & 0x20) != 0 { 6 } else { 2 };
+    if start + 4 > input.len() {
+        return Err("truncated zlib payload".to_string());
+    }
+    raw_inflate(&input[start..input.len() - 4])
+}
+
+/// Compress into a zlib-wrapped RFC 1950 stream (used for fast PNG encoding without COM/WIC).
+pub fn zlib_deflate(input: &[u8]) -> Vec<u8> {
+    let body = raw_deflate(input);
+    let mut out = Vec::with_capacity(body.len() + 6);
+    out.push(0x78);
+    out.push(0x01);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&adler32(input).to_be_bytes());
+    out
+}
+
 // ============================================================================
 // Direct Win32 Process, Thread, Stdio, Env & Cmdline helpers (replaces fat std wrappers)
 // ============================================================================
@@ -1230,11 +1275,19 @@ struct SystemInfo {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn Sleep(ms: u32);
+    fn SetLastError(code: u32);
     fn GetStdHandle(n_std_handle: u32) -> isize;
     fn WriteFile(h: isize, buf: *const u8, len: u32, written: *mut u32, overlapped: *mut c_void) -> i32;
     fn ReadFile(h: isize, buf: *mut u8, len: u32, read: *mut u32, overlapped: *mut c_void) -> i32;
+    fn WriteConsoleW(h: isize, buf: *const u16, len: u32, written: *mut u32, reserved: *mut c_void) -> i32;
+    fn ReadConsoleW(h: isize, buf: *mut u16, len: u32, read: *mut u32, input_control: *mut c_void) -> i32;
     fn GetConsoleMode(h: isize, mode: *mut u32) -> i32;
+    fn GetFileType(h: isize) -> u32;
+    fn GetFileInformationByHandleEx(h: isize, class: u32, info: *mut c_void, size: u32) -> i32;
     fn GetEnvironmentVariableW(name: *const u16, buf: *mut u16, size: u32) -> u32;
+    fn GetSystemDirectoryW(buf: *mut u16, size: u32) -> u32;
+    fn GetWindowsDirectoryW(buf: *mut u16, size: u32) -> u32;
+    fn GetFileAttributesW(name: *const u16) -> u32;
     fn GetCurrentProcessId() -> u32;
     fn GetCommandLineW() -> *const u16;
     fn GetSystemInfo(info: *mut SystemInfo);
@@ -1261,18 +1314,14 @@ unsafe extern "system" {
         si: *const StartupInfoW,
         pi: *mut ProcessInformation,
     ) -> i32;
-    fn PeekNamedPipe(
-        h: isize,
-        buf: *mut u8,
-        size: u32,
-        read: *mut u32,
-        avail: *mut u32,
-        left: *mut u32,
-    ) -> i32;
     fn WaitForSingleObject(h: isize, ms: u32) -> u32;
     fn GetExitCodeProcess(h: isize, code: *mut u32) -> i32;
     fn TerminateProcess(h: isize, code: u32) -> i32;
     fn CloseHandle(h: isize) -> i32;
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+    fn QueryFullProcessImageNameW(h: isize, flags: u32, buf: *mut u16, size: *mut u32) -> i32;
+    fn GetSystemTimeAsFileTime(ft: *mut u64);
+    fn GetComputerNameW(buf: *mut u16, size: *mut u32) -> i32;
     fn CreateThread(
         sa: *const c_void,
         stack: usize,
@@ -1302,6 +1351,25 @@ fn write_std_handle(std_id: u32, mut bytes: &[u8]) {
     if h == 0 || h == INVALID_HANDLE_VALUE {
         return;
     }
+    let mut mode = 0u32;
+    if unsafe { GetConsoleMode(h, &mut mode) != 0 } {
+        let text = String::from_utf8_lossy(bytes);
+        let u16s: Vec<u16> = text.encode_utf16().collect();
+        let mut slice = u16s.as_slice();
+        while !slice.is_empty() {
+            let mut chunk = slice.len().min(16384);
+            if chunk < slice.len() && (0xD800..=0xDBFF).contains(&slice[chunk - 1]) {
+                chunk -= 1;
+            }
+            let mut written = 0u32;
+            let ok = unsafe { WriteConsoleW(h, slice.as_ptr(), chunk as u32, &mut written, std::ptr::null_mut()) };
+            if ok == 0 || written == 0 {
+                break;
+            }
+            slice = &slice[written as usize..];
+        }
+        return;
+    }
     while !bytes.is_empty() {
         let chunk = bytes.len().min(u32::MAX as usize) as u32;
         let mut written = 0u32;
@@ -1326,6 +1394,27 @@ pub fn read_stdin() -> Result<Vec<u8>, String> {
     if h == 0 || h == INVALID_HANDLE_VALUE {
         return Err("failed opening stdin".to_string());
     }
+    let mut mode = 0u32;
+    if unsafe { GetConsoleMode(h, &mut mode) != 0 } {
+        let mut u16s = Vec::new();
+        let mut chunk = [0u16; 4096];
+        loop {
+            let mut got = 0u32;
+            let ok = unsafe {
+                ReadConsoleW(h, chunk.as_mut_ptr(), chunk.len() as u32, &mut got, std::ptr::null_mut())
+            };
+            if ok == 0 || got == 0 {
+                break;
+            }
+            let slice = &chunk[..got as usize];
+            if let Some(eof_pos) = slice.iter().position(|&c| c == 0x001A) {
+                u16s.extend_from_slice(&slice[..eof_pos]);
+                break;
+            }
+            u16s.extend_from_slice(slice);
+        }
+        return Ok(String::from_utf16_lossy(&u16s).into_bytes());
+    }
     let mut out = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
@@ -1345,21 +1434,68 @@ pub fn stdout_is_tty() -> bool {
         return false;
     }
     let mut mode = 0u32;
-    unsafe { GetConsoleMode(h, &mut mode) != 0 }
+    if unsafe { GetConsoleMode(h, &mut mode) != 0 } {
+        return true;
+    }
+    // Check for MSYS / Git Bash / Cygwin mintty pty pipes (FILE_TYPE_PIPE = 3, FileNameInfo = 2).
+    if unsafe { GetFileType(h) } != 3 {
+        return false;
+    }
+    #[repr(C)]
+    struct FileNameInfo {
+        file_name_length: u32,
+        file_name: [u16; 260],
+    }
+    let mut info = FileNameInfo {
+        file_name_length: 0,
+        file_name: [0u16; 260],
+    };
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            h,
+            2,
+            (&mut info as *mut FileNameInfo).cast(),
+            std::mem::size_of::<FileNameInfo>() as u32,
+        )
+    };
+    if ok == 0 || info.file_name_length == 0 {
+        return false;
+    }
+    let units = (info.file_name_length as usize / 2).min(info.file_name.len());
+    let name = String::from_utf16_lossy(&info.file_name[..units]).to_ascii_lowercase();
+    (name.contains("msys-") || name.contains("cygwin-")) && name.contains("-pty")
 }
 
 pub fn env_var(key: &str) -> Option<String> {
+    const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
     let k = wide(key);
-    let len = unsafe { GetEnvironmentVariableW(k.as_ptr(), std::ptr::null_mut(), 0) };
-    if len == 0 {
-        return None;
+    unsafe {
+        SetLastError(0);
+        let mut len = GetEnvironmentVariableW(k.as_ptr(), std::ptr::null_mut(), 0);
+        if len == 0 {
+            return if GetLastError() == ERROR_ENVVAR_NOT_FOUND {
+                None
+            } else {
+                Some(String::new())
+            };
+        }
+        loop {
+            let mut buf = vec![0u16; len as usize];
+            SetLastError(0);
+            let got = GetEnvironmentVariableW(k.as_ptr(), buf.as_mut_ptr(), len);
+            if got == 0 {
+                return if GetLastError() == ERROR_ENVVAR_NOT_FOUND {
+                    None
+                } else {
+                    Some(String::new())
+                };
+            }
+            if got < len {
+                return Some(String::from_utf16_lossy(&buf[..got as usize]));
+            }
+            len = got;
+        }
     }
-    let mut buf = vec![0u16; len as usize];
-    let got = unsafe { GetEnvironmentVariableW(k.as_ptr(), buf.as_mut_ptr(), len) };
-    if got == 0 {
-        return None;
-    }
-    Some(String::from_utf16_lossy(&buf[..got as usize]))
 }
 
 /// Parse Windows command line (excluding argv[0]) per standard MSVC rules.
@@ -1493,6 +1629,190 @@ fn quote_win_arg(out: &mut String, arg: &str) {
     out.push('"');
 }
 
+fn is_existing_file(path: &str) -> bool {
+    const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    let w = wide(path);
+    let attrs = unsafe { GetFileAttributesW(w.as_ptr()) };
+    attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0
+}
+
+fn system_dir() -> Option<String> {
+    let mut buf = [0u16; 260];
+    let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+    if n == 0 || n as usize > buf.len() {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..n as usize]))
+}
+
+fn windows_dir() -> Option<String> {
+    let mut buf = [0u16; 260];
+    let n = unsafe { GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+    if n == 0 || n as usize > buf.len() {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..n as usize]))
+}
+
+fn system_cmd_exe() -> String {
+    if let Some(sys) = system_dir() {
+        let p = format!("{sys}\\cmd.exe");
+        if is_existing_file(&p) {
+            return p;
+        }
+    }
+    "C:\\Windows\\System32\\cmd.exe".to_string()
+}
+
+fn pathext_list() -> Vec<String> {
+    let raw = env_var("PATHEXT").unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string());
+    let mut exts: Vec<String> = raw
+        .split(';')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.starts_with('.') {
+                s.to_string()
+            } else {
+                format!(".{s}")
+            }
+        })
+        .collect();
+    if exts.is_empty() {
+        exts = vec![".COM".into(), ".EXE".into(), ".BAT".into(), ".CMD".into()];
+    }
+    exts
+}
+
+/// Resolve an executable without ever searching the application directory or current directory for bare names.
+/// Search order for bare names: System32 -> Windows dir -> PATH (with PATHEXT).
+fn resolve_program(program: &str) -> Result<String, (u32, String)> {
+    if program.is_empty() || program.bytes().any(|b| b == 0) {
+        return Err((87, format!("invalid program '{program}'")));
+    }
+    let exts = pathext_list();
+    let has_sep = program.contains('\\') || program.contains('/') || program.contains(':');
+    if has_sep {
+        if is_existing_file(program) {
+            return Ok(program.to_string());
+        }
+        for ext in &exts {
+            let cand = format!("{program}{ext}");
+            if is_existing_file(&cand) {
+                return Ok(cand);
+            }
+        }
+        return Err((2, format!("failed to run '{program}': file not found")));
+    }
+
+    let mut dirs = Vec::new();
+    if let Some(sys) = system_dir() {
+        dirs.push(sys);
+    }
+    if let Some(win) = windows_dir() {
+        dirs.push(win);
+    }
+    if let Some(path_env) = env_var("PATH") {
+        for raw_dir in path_env.split(';') {
+            let dir = raw_dir.trim().trim_matches('"').trim_end_matches(['\\', '/']);
+            if dir.is_empty() || dir == "." {
+                continue;
+            }
+            dirs.push(dir.to_string());
+        }
+    }
+
+    let has_dot = program.contains('.');
+    for dir in &dirs {
+        if has_dot {
+            let direct = format!("{dir}\\{program}");
+            if is_existing_file(&direct) {
+                return Ok(direct);
+            }
+        }
+        for ext in &exts {
+            let cand = format!("{dir}\\{program}{ext}");
+            if is_existing_file(&cand) {
+                return Ok(cand);
+            }
+        }
+    }
+    Err((2, format!("failed to run '{program}': program not found")))
+}
+
+fn is_batch_path(path: &str) -> bool {
+    let trimmed = path.trim_end_matches(['.', ' ']);
+    let lc = trimmed.to_ascii_lowercase();
+    lc.ends_with(".cmd") || lc.ends_with(".bat")
+}
+
+/// Escape an argument for `cmd.exe /e:ON /v:OFF /d /s /c "..."` per Rust std's CVE-2024-24576 rules.
+fn append_bat_arg(out: &mut String, arg: &str) -> Result<(), String> {
+    if arg.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n')) {
+        return Err("batch argument contains CR/LF/NUL which cannot be safely passed to cmd.exe".to_string());
+    }
+    const UNQUOTED: &str = r"#$*+-./:?@\_";
+    let mut quote = arg.is_empty() || arg.ends_with('\\');
+    if !quote {
+        for ch in arg.chars() {
+            let ascii_needs_quotes = ch.is_ascii() && !(ch.is_ascii_alphanumeric() || UNQUOTED.contains(ch));
+            if ascii_needs_quotes || ch.is_control() {
+                quote = true;
+                break;
+            }
+        }
+    }
+    if quote {
+        out.push('"');
+    }
+    let mut bs = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            bs += 1;
+        } else {
+            if ch == '"' {
+                for _ in 0..bs {
+                    out.push('\\');
+                }
+                out.push('"');
+            } else if ch == '%' {
+                // Neutralize %VAR% expansion inside cmd.exe /e:ON /c using zero-length %cd:~,%
+                out.push_str("%%cd:~,");
+            }
+            bs = 0;
+        }
+        out.push(ch);
+    }
+    if quote {
+        for _ in 0..bs {
+            out.push('\\');
+        }
+        out.push('"');
+    }
+    Ok(())
+}
+
+fn make_bat_cmdline(script: &str, args: &[&str]) -> Result<String, String> {
+    if script.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n' | b'"')) || script.ends_with('\\') {
+        return Err(format!("invalid batch script path '{script}'"));
+    }
+    let mut cmd = String::from("cmd.exe /e:ON /v:OFF /d /s /c \"\"");
+    for ch in script.chars() {
+        if ch == '%' {
+            cmd.push_str("%%cd:~,");
+        }
+        cmd.push(ch);
+    }
+    cmd.push('"');
+    for a in args {
+        cmd.push(' ');
+        append_bat_arg(&mut cmd, a)?;
+    }
+    cmd.push('"');
+    Ok(cmd)
+}
+
 pub struct WinChild {
     pub pid: u32,
     proc_handle: isize,
@@ -1502,35 +1822,36 @@ pub struct WinChild {
 
 impl WinChild {
     pub fn spawn(program: &str, args: &[&str], capture: bool) -> Result<Self, String> {
+        for a in args {
+            if a.bytes().any(|b| b == 0) {
+                return Err("argument contains NUL byte".to_string());
+            }
+        }
+        let resolved = resolve_program(program).map_err(|(_, msg)| msg)?;
+        if is_batch_path(&resolved) {
+            let cmdline = make_bat_cmdline(&resolved, args)?;
+            let cmd_exe = system_cmd_exe();
+            return Self::spawn_process(&cmd_exe, &cmdline, capture, program).map_err(|(_, msg)| msg);
+        }
         let mut cmdline = String::new();
-        quote_win_arg(&mut cmdline, program);
+        quote_win_arg(&mut cmdline, &resolved);
         for a in args {
             cmdline.push(' ');
             quote_win_arg(&mut cmdline, a);
         }
-        let is_batch = program.to_ascii_lowercase().ends_with(".cmd")
-            || program.to_ascii_lowercase().ends_with(".bat");
-        if is_batch {
-            return Self::spawn_raw_cmdline(&format!("cmd.exe /C {cmdline}"), capture, program)
-                .map_err(|(_, msg)| msg);
-        }
-        match Self::spawn_raw_cmdline(&cmdline, capture, program) {
-            Ok(c) => Ok(c),
-            Err((193, _)) => {
-                // ERROR_BAD_EXE_FORMAT: likely a .cmd/.bat script resolved on PATH
-                Self::spawn_raw_cmdline(&format!("cmd.exe /C {cmdline}"), capture, program)
-                    .map_err(|(_, msg)| msg)
-            }
-            Err((_, msg)) => Err(msg),
-        }
+        Self::spawn_process(&resolved, &cmdline, capture, program).map_err(|(_, msg)| msg)
     }
 
     pub fn spawn_shell(shell_cmd: &str, capture: bool) -> Result<Self, String> {
-        Self::spawn_raw_cmdline(&format!("cmd.exe /C {shell_cmd}"), capture, "cmd.exe")
+        if shell_cmd.bytes().any(|b| b == 0) {
+            return Err("shell command contains NUL byte".to_string());
+        }
+        let cmd_exe = system_cmd_exe();
+        Self::spawn_process(&cmd_exe, &format!("cmd.exe /d /s /c \"{shell_cmd}\""), capture, "cmd.exe")
             .map_err(|(_, msg)| msg)
     }
 
-    fn spawn_raw_cmdline(cmdline: &str, capture: bool, label: &str) -> Result<Self, (u32, String)> {
+    fn spawn_process(app_path: &str, cmdline: &str, capture: bool, label: &str) -> Result<Self, (u32, String)> {
         let sa = SecurityAttributes {
             n_length: std::mem::size_of::<SecurityAttributes>() as u32,
             lp_security_descriptor: std::ptr::null_mut(),
@@ -1568,9 +1889,10 @@ impl WinChild {
             si.h_std_error = if capture { err_w } else { nul_h };
 
             let mut pi: ProcessInformation = std::mem::zeroed();
+            let app_w = wide(app_path);
             let mut cmd_w = wide(cmdline);
             let ok = CreateProcessW(
-                std::ptr::null(),
+                app_w.as_ptr(),
                 cmd_w.as_mut_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
@@ -1645,46 +1967,107 @@ impl WinChild {
         }
     }
 
-    /// Non-blocking drain of any available bytes from stdout/stderr pipes.
-    /// Returns true if any bytes were read.
-    pub fn drain_pipes(&mut self, out: &mut Vec<u8>, err: &mut Vec<u8>) -> bool {
-        let mut got_any = false;
-        let mut buf = [0u8; 4096];
-        for (h_slot, dst) in [(&mut self.stdout_h, out), (&mut self.stderr_h, err)] {
-            while *h_slot != INVALID_HANDLE_VALUE {
-                let mut avail = 0u32;
-                let ok = unsafe {
-                    PeekNamedPipe(
-                        *h_slot,
-                        std::ptr::null_mut(),
-                        0,
-                        std::ptr::null_mut(),
-                        &mut avail,
-                        std::ptr::null_mut(),
-                    )
-                };
-                if ok == 0 {
-                    unsafe { CloseHandle(*h_slot) };
-                    *h_slot = INVALID_HANDLE_VALUE;
-                    break;
-                }
-                if avail == 0 {
-                    break;
-                }
-                let want = (avail as usize).min(buf.len()) as u32;
-                let mut got = 0u32;
-                let rok = unsafe { ReadFile(*h_slot, buf.as_mut_ptr(), want, &mut got, std::ptr::null_mut()) };
-                if rok != 0 && got > 0 {
-                    dst.extend_from_slice(&buf[..got as usize]);
-                    got_any = true;
-                } else {
-                    unsafe { CloseHandle(*h_slot) };
-                    *h_slot = INVALID_HANDLE_VALUE;
-                    break;
-                }
-            }
+    /// Blocking capture of stdout & stderr with optional hard timeout.
+    /// Uses blocking ReadFile + WaitForSingleObject (zero Sleep/polling jitter).
+    pub fn capture_output(mut self, timeout_ms: Option<u32>) -> (i32, bool, Vec<u8>, Vec<u8>) {
+        struct PipeReader {
+            h: isize,
+            buf: Vec<u8>,
         }
-        got_any
+        unsafe extern "system" fn read_pipe_thread(arg: *mut c_void) -> u32 {
+            let task = unsafe { &mut *(arg as *mut PipeReader) };
+            let mut chunk = [0u8; 8192];
+            loop {
+                let mut got = 0u32;
+                let ok = unsafe {
+                    ReadFile(task.h, chunk.as_mut_ptr(), chunk.len() as u32, &mut got, std::ptr::null_mut())
+                };
+                if ok == 0 || got == 0 {
+                    break;
+                }
+                task.buf.extend_from_slice(&chunk[..got as usize]);
+            }
+            unsafe { CloseHandle(task.h) };
+            0
+        }
+
+        let spawn_reader = |h: isize| -> (isize, *mut PipeReader) {
+            if h == INVALID_HANDLE_VALUE {
+                return (0, std::ptr::null_mut());
+            }
+            let ptr = Box::into_raw(Box::new(PipeReader { h, buf: Vec::new() }));
+            let th = unsafe { CreateThread(std::ptr::null(), 0, read_pipe_thread, ptr.cast(), 0, std::ptr::null_mut()) };
+            if th == 0 {
+                // Fallback: close handle and return empty
+                unsafe {
+                    CloseHandle(h);
+                    drop(Box::from_raw(ptr));
+                }
+                (0, std::ptr::null_mut())
+            } else {
+                (th, ptr)
+            }
+        };
+
+        let join_reader = |th: isize, ptr: *mut PipeReader, wait_ms: u32| -> Vec<u8> {
+            if th == 0 || ptr.is_null() {
+                return Vec::new();
+            }
+            let r = unsafe { WaitForSingleObject(th, wait_ms) };
+            unsafe { CloseHandle(th) };
+            if r == 0 {
+                unsafe { Box::from_raw(ptr) }.buf
+            } else {
+                // Thread still blocked on an inherited grandchild pipe; avoid UAF.
+                Vec::new()
+            }
+        };
+
+        let out_h = std::mem::replace(&mut self.stdout_h, INVALID_HANDLE_VALUE);
+        let err_h = std::mem::replace(&mut self.stderr_h, INVALID_HANDLE_VALUE);
+
+        if let Some(ms) = timeout_ms {
+            let (t_out, p_out) = spawn_reader(out_h);
+            let (t_err, p_err) = spawn_reader(err_h);
+            let w = unsafe { WaitForSingleObject(self.proc_handle, ms) };
+            let (code, timed_out) = if w == 0 {
+                let mut c = 0u32;
+                unsafe { GetExitCodeProcess(self.proc_handle, &mut c) };
+                unsafe { CloseHandle(self.proc_handle) };
+                self.proc_handle = INVALID_HANDLE_VALUE;
+                (c as i32, false)
+            } else {
+                kill_process_tree(self.pid);
+                self.terminate();
+                unsafe { WaitForSingleObject(self.proc_handle, 2000) };
+                unsafe { CloseHandle(self.proc_handle) };
+                self.proc_handle = INVALID_HANDLE_VALUE;
+                (-1, true)
+            };
+            let out = join_reader(t_out, p_out, 2000);
+            let err = join_reader(t_err, p_err, 2000);
+            (code, timed_out, out, err)
+        } else {
+            let (t_err, p_err) = spawn_reader(err_h);
+            let mut out = Vec::new();
+            if out_h != INVALID_HANDLE_VALUE {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    let mut got = 0u32;
+                    let ok = unsafe {
+                        ReadFile(out_h, chunk.as_mut_ptr(), chunk.len() as u32, &mut got, std::ptr::null_mut())
+                    };
+                    if ok == 0 || got == 0 {
+                        break;
+                    }
+                    out.extend_from_slice(&chunk[..got as usize]);
+                }
+                unsafe { CloseHandle(out_h) };
+            }
+            let err = join_reader(t_err, p_err, 0xFFFF_FFFF);
+            let code = self.wait();
+            (code, false, out, err)
+        }
     }
 }
 
@@ -1695,5 +2078,1060 @@ impl Drop for WinChild {
             unsafe { CloseHandle(self.proc_handle) };
             self.proc_handle = INVALID_HANDLE_VALUE;
         }
+    }
+}
+
+// ============================================================================
+// Native Win32/NT System, Process, Port, Registry & Authenticode APIs
+// Replaces PowerShell CIM, netstat.exe, reg.exe, taskkill.exe & Get-AuthenticodeSignature.
+// ============================================================================
+
+pub fn computer_name() -> Option<String> {
+    let mut buf = [0u16; 256];
+    let mut len = buf.len() as u32;
+    if unsafe { GetComputerNameW(buf.as_mut_ptr(), &mut len) } != 0 && len > 0 {
+        Some(String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]))
+    } else {
+        None
+    }
+}
+
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    max_length: u16,
+    buffer: *const u16,
+}
+
+#[repr(C)]
+struct SystemProcessInfo {
+    next_entry_offset: u32,
+    number_of_threads: u32,
+    working_set_private_size: i64,
+    hard_fault_count: u32,
+    number_of_threads_high_watermark: u32,
+    cycle_time: u64,
+    create_time: i64,
+    user_time: i64,
+    kernel_time: i64,
+    image_name: UnicodeString,
+    base_priority: i32,
+    unique_process_id: usize,
+    inherited_from_unique_process_id: usize,
+    handle_count: u32,
+    session_id: u32,
+    unique_process_key: usize,
+    peak_virtual_size: usize,
+    virtual_size: usize,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQuerySystemInformation(class: u32, info: *mut c_void, len: u32, ret_len: *mut u32) -> i32;
+    fn NtQueryInformationProcess(
+        h: isize,
+        class: u32,
+        info: *mut c_void,
+        len: u32,
+        ret_len: *mut u32,
+    ) -> i32;
+}
+
+pub struct WinProc {
+    pub pid: u64,
+    pub ppid: u64,
+    pub rss_kb: u64,
+    pub cpu_pct: f64,
+    pub name: String,
+    pub cmd: String,
+}
+
+fn query_system_processes_raw() -> Vec<u8> {
+    const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+    let mut size = 256 * 1024usize;
+    for _ in 0..8 {
+        let mut buf = vec![0u8; size];
+        let mut ret_len = 0u32;
+        let st = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PROCESS_INFORMATION,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut ret_len,
+            )
+        };
+        if st == 0 {
+            return buf;
+        }
+        if st == STATUS_INFO_LENGTH_MISMATCH {
+            size = (ret_len as usize).max(size * 2) + 65536;
+        } else {
+            break;
+        }
+    }
+    Vec::new()
+}
+
+pub fn process_command_line(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+    const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
+
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h == 0 {
+        return None;
+    }
+    let mut res = None;
+    let mut buf = vec![0u8; 1024];
+    for _ in 0..2 {
+        let mut ret_len = 0u32;
+        let st = unsafe {
+            NtQueryInformationProcess(
+                h,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut ret_len,
+            )
+        };
+        if st == 0 && buf.len() >= std::mem::size_of::<UnicodeString>() {
+            let us = unsafe { &*(buf.as_ptr() as *const UnicodeString) };
+            if !us.buffer.is_null() && us.length > 0 {
+                let units = (us.length / 2) as usize;
+                let s = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(us.buffer, units) });
+                let trimmed = s.trim().to_string();
+                if !trimmed.is_empty() {
+                    res = Some(trimmed);
+                }
+            }
+            break;
+        }
+        if (st == STATUS_INFO_LENGTH_MISMATCH || st == STATUS_BUFFER_TOO_SMALL) && ret_len > 0 {
+            buf.resize(ret_len as usize + 64, 0);
+        } else {
+            break;
+        }
+    }
+    if res.is_none() {
+        let mut wbuf = [0u16; 1024];
+        let mut wlen = wbuf.len() as u32;
+        if unsafe { QueryFullProcessImageNameW(h, 0, wbuf.as_mut_ptr(), &mut wlen) } != 0 && wlen > 0 {
+            res = Some(String::from_utf16_lossy(&wbuf[..(wlen as usize).min(wbuf.len())]));
+        }
+    }
+    unsafe { CloseHandle(h) };
+    res
+}
+
+pub fn process_name_by_pid(pid: u32) -> Option<String> {
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h == 0 {
+        return None;
+    }
+    let mut wbuf = [0u16; 1024];
+    let mut wlen = wbuf.len() as u32;
+    let out = if unsafe { QueryFullProcessImageNameW(h, 0, wbuf.as_mut_ptr(), &mut wlen) } != 0 && wlen > 0 {
+        let full = String::from_utf16_lossy(&wbuf[..(wlen as usize).min(wbuf.len())]);
+        Some(full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string())
+    } else {
+        None
+    };
+    unsafe { CloseHandle(h) };
+    out
+}
+
+/// Fast native process listing via NtQuerySystemInformation + ProcessCommandLineInformation.
+/// Skips `exclude_pid` (and its direct children), applies optional `filter` (`--match` / `--args`),
+/// and stops fetching command lines once `limit` rows are collected.
+pub fn list_processes(
+    exclude_pid: u64,
+    filter: Option<&str>,
+    in_args: bool,
+    limit: usize,
+) -> Vec<WinProc> {
+    let raw = query_system_processes_raw();
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let mut now_ft = 0u64;
+    unsafe { GetSystemTimeAsFileTime(&mut now_ft) };
+    let now = now_ft as i64;
+
+    // Collect basic info first and sort by PID so output order matches macOS/Linux `ps`.
+    let mut entries: Vec<(u64, u64, u64, f64, String)> = Vec::with_capacity(256);
+    let mut off = 0usize;
+    while off + std::mem::size_of::<SystemProcessInfo>() <= raw.len() {
+        let p = unsafe { &*(raw.as_ptr().add(off) as *const SystemProcessInfo) };
+        let pid = p.unique_process_id as u64;
+        let ppid = p.inherited_from_unique_process_id as u64;
+        let name = if !p.image_name.buffer.is_null() && p.image_name.length > 0 {
+            let units = (p.image_name.length / 2) as usize;
+            String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p.image_name.buffer, units) })
+        } else if pid == 0 {
+            "System Idle Process".to_string()
+        } else {
+            "System".to_string()
+        };
+        let rss_kb = (p.working_set_size as u64) / 1024;
+        let cpu_pct = if p.create_time > 0 && now > p.create_time {
+            let elapsed = (now - p.create_time) as f64;
+            let used = (p.kernel_time.saturating_add(p.user_time)).max(0) as f64;
+            ((used / elapsed * 1000.0).round() / 10.0).min(100.0 * cpu_count() as f64)
+        } else {
+            0.0
+        };
+        if pid != 0 && pid != exclude_pid && ppid != exclude_pid {
+            entries.push((pid, ppid, rss_kb, cpu_pct, name));
+        }
+        if p.next_entry_offset == 0 {
+            break;
+        }
+        let next = off.saturating_add(p.next_entry_offset as usize);
+        if next <= off {
+            break;
+        }
+        off = next;
+    }
+
+    crate::cli::sort_by(&mut entries, |a, b| a.0.cmp(&b.0));
+
+    let mut out = Vec::with_capacity(limit.min(entries.len()));
+    for (pid, ppid, rss_kb, cpu_pct, name) in entries {
+        if out.len() >= limit {
+            break;
+        }
+        let name_hit = filter.is_none_or(|f| name.to_ascii_lowercase().contains(f));
+        if !name_hit && !in_args {
+            continue;
+        }
+        let cmd = process_command_line(pid as u32).unwrap_or_else(|| name.clone());
+        if !name_hit {
+            if let Some(f) = filter {
+                if !cmd.to_ascii_lowercase().contains(f) {
+                    continue;
+                }
+            }
+        }
+        out.push(WinProc {
+            pid,
+            ppid,
+            rss_kb,
+            cpu_pct,
+            name,
+            cmd,
+        });
+    }
+    out
+}
+
+/// Kill a process natively via Win32. When `!force`, posts WM_CLOSE to any top-level windows first,
+/// then falls back to TerminateProcess if no GUI windows exist or it didn't exit within 250ms.
+pub fn kill_pid(pid: u32, force: bool) -> bool {
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    if pid == 0 {
+        return false;
+    }
+    let h = unsafe { OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid) };
+    if h == 0 {
+        return false;
+    }
+    if !force {
+        if let Ok(u32_lib) = WinLib::open(b"user32.dll\0") {
+            type EnumWindowsFn = unsafe extern "system" fn(unsafe extern "system" fn(isize, isize) -> i32, isize) -> i32;
+            type GetWinPidFn = unsafe extern "system" fn(isize, *mut u32) -> u32;
+            type PostMsgFn = unsafe extern "system" fn(isize, u32, usize, isize) -> i32;
+            if let (Ok(enum_w), Ok(get_pid_fn), Ok(post_msg)) = unsafe {
+                (
+                    u32_lib.sym::<EnumWindowsFn>(b"EnumWindows\0"),
+                    u32_lib.sym::<GetWinPidFn>(b"GetWindowThreadProcessId\0"),
+                    u32_lib.sym::<PostMsgFn>(b"PostMessageW\0"),
+                )
+            } {
+                struct CloseCtx {
+                    pid: u32,
+                    sent: bool,
+                    get_pid: GetWinPidFn,
+                    post_msg: PostMsgFn,
+                }
+                unsafe extern "system" fn close_cb(hwnd: isize, lparam: isize) -> i32 {
+                    let ctx = unsafe { &mut *(lparam as *mut CloseCtx) };
+                    let mut wpid = 0u32;
+                    unsafe { (ctx.get_pid)(hwnd, &mut wpid) };
+                    if wpid == ctx.pid {
+                        // WM_CLOSE = 0x0010
+                        unsafe { (ctx.post_msg)(hwnd, 0x0010, 0, 0) };
+                        ctx.sent = true;
+                    }
+                    1
+                }
+                let mut ctx = CloseCtx {
+                    pid,
+                    sent: false,
+                    get_pid: get_pid_fn,
+                    post_msg,
+                };
+                unsafe { enum_w(close_cb, &mut ctx as *mut CloseCtx as isize) };
+                if ctx.sent && unsafe { WaitForSingleObject(h, 250) } == 0 {
+                    unsafe { CloseHandle(h) };
+                    return true;
+                }
+            }
+        }
+    }
+    let ok = unsafe { TerminateProcess(h, 1) } != 0;
+    if ok {
+        unsafe { WaitForSingleObject(h, 2000) };
+    }
+    unsafe { CloseHandle(h) };
+    ok
+}
+
+/// Kill `root_pid` and all its descendant processes natively without spawning taskkill.exe.
+pub fn kill_process_tree(root_pid: u32) {
+    let raw = query_system_processes_raw();
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    let mut off = 0usize;
+    while off + std::mem::size_of::<SystemProcessInfo>() <= raw.len() {
+        let p = unsafe { &*(raw.as_ptr().add(off) as *const SystemProcessInfo) };
+        pairs.push((p.unique_process_id as u32, p.inherited_from_unique_process_id as u32));
+        if p.next_entry_offset == 0 {
+            break;
+        }
+        let next = off.saturating_add(p.next_entry_offset as usize);
+        if next <= off {
+            break;
+        }
+        off = next;
+    }
+    let mut to_kill = vec![root_pid];
+    let mut idx = 0;
+    while idx < to_kill.len() {
+        let parent = to_kill[idx];
+        idx += 1;
+        for &(pid, ppid) in &pairs {
+            if ppid == parent && pid != 0 && !to_kill.contains(&pid) {
+                to_kill.push(pid);
+            }
+        }
+    }
+    // Kill children first, then root.
+    for &pid in to_kill.iter().rev() {
+        let _ = kill_pid(pid, true);
+    }
+}
+
+// ============================================================================
+// Native TCP Listening Ports via iphlpapi.dll GetExtendedTcpTable
+// ============================================================================
+
+pub struct TcpListenerRow {
+    pub pid: u64,
+    pub process: Option<String>,
+    pub address: String,
+    pub port: u16,
+}
+
+pub fn list_tcp_listeners(filter_port: Option<u16>) -> Result<Vec<TcpListenerRow>, String> {
+    let lib = WinLib::open(b"iphlpapi.dll\0")?;
+    type GetExtTcpTableFn = unsafe extern "system" fn(*mut c_void, *mut u32, i32, u32, u32, u32) -> u32;
+    let get_table: GetExtTcpTableFn = unsafe { lib.sym(b"GetExtendedTcpTable\0")? };
+
+    const AF_INET: u32 = 2;
+    const AF_INET6: u32 = 23;
+    const TCP_TABLE_OWNER_PID_LISTENER: u32 = 3;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+    #[repr(C)]
+    struct MibTcpRowOwnerPid {
+        state: u32,
+        local_addr: u32,
+        local_port: u32,
+        remote_addr: u32,
+        remote_port: u32,
+        owning_pid: u32,
+    }
+
+    #[repr(C)]
+    struct MibTcp6RowOwnerPid {
+        local_addr: [u8; 16],
+        local_scope_id: u32,
+        local_port: u32,
+        remote_addr: [u8; 16],
+        remote_scope_id: u32,
+        remote_port: u32,
+        state: u32,
+        owning_pid: u32,
+    }
+
+    let query_family = |family: u32| -> Vec<u8> {
+        let mut size = 0u32;
+        let rc = unsafe { get_table(std::ptr::null_mut(), &mut size, 0, family, TCP_TABLE_OWNER_PID_LISTENER, 0) };
+        if (rc != 0 && rc != ERROR_INSUFFICIENT_BUFFER) || size == 0 {
+            return Vec::new();
+        }
+        let mut buf = vec![0u8; size as usize + 256];
+        let mut sz = buf.len() as u32;
+        if unsafe { get_table(buf.as_mut_ptr().cast(), &mut sz, 0, family, TCP_TABLE_OWNER_PID_LISTENER, 0) } == 0 {
+            buf.truncate(sz as usize);
+            buf
+        } else {
+            Vec::new()
+        }
+    };
+
+    let mut pid_cache: Vec<(u32, Option<String>)> = Vec::new();
+    let mut lookup_name = |pid: u32| -> Option<String> {
+        if let Some((_, cached)) = pid_cache.iter().find(|(p, _)| *p == pid) {
+            return cached.clone();
+        }
+        let name = if pid == 4 {
+            Some("System".to_string())
+        } else {
+            process_name_by_pid(pid)
+        };
+        pid_cache.push((pid, name.clone()));
+        name
+    };
+
+    let mut rows = Vec::new();
+
+    // IPv4 listeners
+    let v4 = query_family(AF_INET);
+    if v4.len() >= 4 {
+        let count = u32::from_ne_bytes([v4[0], v4[1], v4[2], v4[3]]) as usize;
+        let row_sz = std::mem::size_of::<MibTcpRowOwnerPid>();
+        for i in 0..count {
+            let off = 4 + i * row_sz;
+            if off + row_sz > v4.len() {
+                break;
+            }
+            let r = unsafe { &*(v4.as_ptr().add(off) as *const MibTcpRowOwnerPid) };
+            let port = u16::from_be((r.local_port & 0xFFFF) as u16);
+            if filter_port.is_some_and(|fp| fp != port) {
+                continue;
+            }
+            let ip = r.local_addr.to_ne_bytes();
+            let address = if ip == [0, 0, 0, 0] {
+                format!("*:{port}")
+            } else {
+                format!("{}.{}.{}.{}:{port}", ip[0], ip[1], ip[2], ip[3])
+            };
+            let pid = r.owning_pid as u64;
+            if !rows.iter().any(|e: &TcpListenerRow| e.pid == pid && e.address == address) {
+                rows.push(TcpListenerRow {
+                    pid,
+                    process: lookup_name(r.owning_pid),
+                    address,
+                    port,
+                });
+            }
+        }
+    }
+
+    // IPv6 listeners
+    let v6 = query_family(AF_INET6);
+    if v6.len() >= 4 {
+        let count = u32::from_ne_bytes([v6[0], v6[1], v6[2], v6[3]]) as usize;
+        let row_sz = std::mem::size_of::<MibTcp6RowOwnerPid>();
+        for i in 0..count {
+            let off = 4 + i * row_sz;
+            if off + row_sz > v6.len() {
+                break;
+            }
+            let r = unsafe { &*(v6.as_ptr().add(off) as *const MibTcp6RowOwnerPid) };
+            let port = u16::from_be((r.local_port & 0xFFFF) as u16);
+            if filter_port.is_some_and(|fp| fp != port) {
+                continue;
+            }
+            let address = if r.local_addr == [0u8; 16] {
+                format!("*:{port}")
+            } else if r.local_addr == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] {
+                format!("[::1]:{port}")
+            } else {
+                let mut s = String::from("[");
+                for g in 0..8 {
+                    if g > 0 {
+                        s.push(':');
+                    }
+                    let w = u16::from_be_bytes([r.local_addr[g * 2], r.local_addr[g * 2 + 1]]);
+                    s.push_str(&format!("{w:x}"));
+                }
+                s.push_str(&format!("]:{port}"));
+                s
+            };
+            let pid = r.owning_pid as u64;
+            if !rows.iter().any(|e: &TcpListenerRow| e.pid == pid && e.address == address) {
+                rows.push(TcpListenerRow {
+                    pid,
+                    process: lookup_name(r.owning_pid),
+                    address,
+                    port,
+                });
+            }
+        }
+    }
+
+    Ok(rows)
+}
+
+// ============================================================================
+// Native Registry Reader via advapi32.dll (replaces reg.exe)
+// ============================================================================
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn RegOpenKeyExW(hkey: isize, sub: *const u16, opts: u32, sam: u32, out: *mut isize) -> i32;
+    fn RegQueryValueExW(
+        hkey: isize,
+        name: *const u16,
+        reserved: *const u32,
+        kind: *mut u32,
+        data: *mut u8,
+        len: *mut u32,
+    ) -> i32;
+    fn RegEnumValueW(
+        hkey: isize,
+        index: u32,
+        name: *mut u16,
+        name_len: *mut u32,
+        reserved: *const u32,
+        kind: *mut u32,
+        data: *mut u8,
+        data_len: *mut u32,
+    ) -> i32;
+    fn RegCloseKey(hkey: isize) -> i32;
+}
+
+fn format_reg_data(kind: u32, data: &[u8]) -> crate::json::Value {
+    use crate::json::Value;
+    match kind {
+        1 | 2 => {
+            // REG_SZ / REG_EXPAND_SZ
+            let u16s: Vec<u16> = data
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let s = String::from_utf16_lossy(&u16s).trim_end_matches('\0').to_string();
+            Value::str_val(s)
+        }
+        4 if data.len() >= 4 => {
+            let v = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+            Value::str_val(v.to_string())
+        }
+        11 if data.len() >= 8 => {
+            let v = u64::from_le_bytes([data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7]]);
+            Value::str_val(v.to_string())
+        }
+        7 => {
+            // REG_MULTI_SZ
+            let u16s: Vec<u16> = data
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let parts: Vec<String> = u16s
+                .split(|&c| c == 0)
+                .filter(|s| !s.is_empty())
+                .map(String::from_utf16_lossy)
+                .collect();
+            Value::str_val(parts.join("\n"))
+        }
+        _ => {
+            // REG_BINARY or other: hex string
+            Value::str_val(crate::crypto::to_hex(data))
+        }
+    }
+}
+
+pub fn reg_query(domain: &str, value_name: Option<&str>) -> Result<crate::json::Value, String> {
+    let norm = domain.replace('/', "\\");
+    let (hive_str, subkey) = norm.split_once('\\').unwrap_or((&norm, ""));
+    let hive: isize = match hive_str.to_ascii_uppercase().as_str() {
+        "HKCR" | "HKEY_CLASSES_ROOT" => 0x8000_0000u32 as i32 as isize,
+        "HKCU" | "HKEY_CURRENT_USER" => 0x8000_0001u32 as i32 as isize,
+        "HKLM" | "HKEY_LOCAL_MACHINE" => 0x8000_0002u32 as i32 as isize,
+        "HKU" | "HKEY_USERS" => 0x8000_0003u32 as i32 as isize,
+        "HKCC" | "HKEY_CURRENT_CONFIG" => 0x8000_0005u32 as i32 as isize,
+        other => return Err(format!("unknown registry root '{other}' (expected HKLM, HKCU, HKCR, HKU, HKCC)")),
+    };
+
+    const KEY_READ: u32 = 0x20019;
+    let sub_w = wide(subkey);
+    let mut hkey: isize = 0;
+    let rc = unsafe { RegOpenKeyExW(hive, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if rc != 0 {
+        return Err(format!("registry open failed for '{domain}' (error {rc})"));
+    }
+
+    let result = if let Some(vname) = value_name {
+        let name_w = wide(vname);
+        let mut kind = 0u32;
+        let mut len = 0u32;
+        let rc1 = unsafe {
+            RegQueryValueExW(hkey, name_w.as_ptr(), std::ptr::null(), &mut kind, std::ptr::null_mut(), &mut len)
+        };
+        if rc1 != 0 {
+            Err(format!("registry value '{vname}' not found under '{domain}' (error {rc1})"))
+        } else {
+            let mut buf = vec![0u8; len as usize];
+            let rc2 = unsafe {
+                RegQueryValueExW(hkey, name_w.as_ptr(), std::ptr::null(), &mut kind, buf.as_mut_ptr(), &mut len)
+            };
+            if rc2 != 0 {
+                Err(format!("registry read failed for '{vname}' (error {rc2})"))
+            } else {
+                buf.truncate(len as usize);
+                Ok(format_reg_data(kind, &buf))
+            }
+        }
+    } else {
+        let mut pairs = Vec::new();
+        let mut idx = 0u32;
+        let mut name_buf = vec![0u16; 512];
+        let mut data_buf = vec![0u8; 4096];
+        loop {
+            let mut nlen = name_buf.len() as u32;
+            let mut dlen = data_buf.len() as u32;
+            let mut kind = 0u32;
+            let rc = unsafe {
+                RegEnumValueW(
+                    hkey,
+                    idx,
+                    name_buf.as_mut_ptr(),
+                    &mut nlen,
+                    std::ptr::null(),
+                    &mut kind,
+                    data_buf.as_mut_ptr(),
+                    &mut dlen,
+                )
+            };
+            if rc == 259 {
+                // ERROR_NO_MORE_ITEMS
+                break;
+            }
+            if rc == 234 {
+                // ERROR_MORE_DATA
+                data_buf.resize(dlen as usize + 64, 0);
+                continue;
+            }
+            if rc != 0 {
+                break;
+            }
+            let vname = String::from_utf16_lossy(&name_buf[..(nlen as usize).min(name_buf.len())]);
+            let key_label = if vname.is_empty() { "(Default)".to_string() } else { vname };
+            pairs.push((key_label, format_reg_data(kind, &data_buf[..dlen as usize])));
+            idx += 1;
+        }
+        Ok(crate::json::Value::Object(pairs))
+    };
+
+    unsafe { RegCloseKey(hkey) };
+    result
+}
+
+// ============================================================================
+// Native Authenticode Verification via wintrust.dll + crypt32.dll (replaces PowerShell)
+// ============================================================================
+
+pub fn verify_authenticode(path: &str) -> Result<(bool, String, Option<String>, Option<String>), String> {
+    const WINTRUST_ACTION_GENERIC_VERIFY_V2: Guid = Guid {
+        d1: 0x00aa_c56b,
+        d2: 0xcd44,
+        d3: 0x11d0,
+        d4: [0x8c, 0xc2, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee],
+    };
+    const WTD_UI_NONE: u32 = 2;
+    const WTD_REVOKE_NONE: u32 = 0;
+    const WTD_CHOICE_FILE: u32 = 1;
+    const WTD_CHOICE_CATALOG: u32 = 2;
+    const WTD_STATEACTION_VERIFY: u32 = 1;
+    const WTD_STATEACTION_CLOSE: u32 = 2;
+    const WTD_PROV_FLAGS: u32 = 0x0000_0010 | 0x0000_1000; // REVOCATION_CHECK_NONE | CACHE_ONLY_URL_RETRIEVAL
+    const TRUST_E_NOSIGNATURE: u32 = 0x800B_0100;
+
+    #[repr(C)]
+    struct WinTrustFileInfo {
+        cb_struct: u32,
+        pcwsz_file_path: *const u16,
+        h_file: isize,
+        pg_known_subject: *const Guid,
+    }
+
+    #[repr(C)]
+    struct WinTrustCatalogInfo {
+        cb_struct: u32,
+        dw_catalog_version: u32,
+        pcwsz_catalog_file_path: *const u16,
+        pcwsz_member_tag: *const u16,
+        pcwsz_member_file_path: *const u16,
+        h_member_file: isize,
+        pb_calculated_file_hash: *mut u8,
+        cb_calculated_file_hash: u32,
+        pc_catalog_context: *const c_void,
+        h_cat_admin: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct WinTrustData {
+        cb_struct: u32,
+        p_policy_callback_data: *mut c_void,
+        p_sip_client_data: *mut c_void,
+        dw_ui_choice: u32,
+        fdw_revocation_checks: u32,
+        dw_union_choice: u32,
+        p_union: *mut c_void,
+        dw_state_action: u32,
+        h_wvt_state_data: *mut c_void,
+        pwsz_url_reference: *mut u16,
+        dw_prov_flags: u32,
+        dw_ui_context: u32,
+        p_signature_settings: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct CatalogInfo {
+        cb_struct: u32,
+        wsz_catalog_file: [u16; 260],
+    }
+
+    #[repr(C)]
+    struct CryptoApiBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[repr(C)]
+    struct CryptAlgorithmIdentifier {
+        psz_obj_id: *mut u8,
+        parameters: CryptoApiBlob,
+    }
+
+    #[repr(C)]
+    struct CertInfo {
+        dw_version: u32,
+        serial_number: CryptoApiBlob,
+        signature_algorithm: CryptAlgorithmIdentifier,
+        issuer: CryptoApiBlob,
+        not_before: u64,
+        not_after: u64,
+        subject: CryptoApiBlob,
+    }
+
+    #[repr(C)]
+    struct CertContext {
+        dw_cert_encoding_type: u32,
+        pb_cert_encoded: *const u8,
+        cb_cert_encoded: u32,
+        p_cert_info: *const CertInfo,
+        h_cert_store: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct CryptProviderCert {
+        cb_struct: u32,
+        p_cert: *const CertContext,
+    }
+
+    let wt = WinLib::open(b"wintrust.dll\0")?;
+    let c32 = WinLib::open(b"crypt32.dll\0")?;
+
+    type WinVerifyTrustFn = unsafe extern "system" fn(isize, *const Guid, *mut WinTrustData) -> i32;
+    type ProvDataFn = unsafe extern "system" fn(*mut c_void) -> *mut c_void;
+    type SignerFn = unsafe extern "system" fn(*mut c_void, u32, i32, u32) -> *mut c_void;
+    type CertFn = unsafe extern "system" fn(*mut c_void, u32) -> *const CryptProviderCert;
+    type CertNameToStrWFn = unsafe extern "system" fn(u32, *const CryptoApiBlob, u32, *mut u16, u32) -> u32;
+
+    let win_verify: WinVerifyTrustFn = unsafe { wt.sym(b"WinVerifyTrust\0")? };
+    let prov_data_fn: ProvDataFn = unsafe { wt.sym(b"WTHelperProvDataFromStateData\0")? };
+    let signer_fn: SignerFn = unsafe { wt.sym(b"WTHelperGetProvSignerFromChain\0")? };
+    let cert_fn: CertFn = unsafe { wt.sym(b"WTHelperGetProvCertFromChain\0")? };
+    let cert_name_to_str: CertNameToStrWFn = unsafe { c32.sym(b"CertNameToStrW\0")? };
+
+    let extract_names = |state_data: *mut c_void| -> (Option<String>, Option<String>) {
+        if state_data.is_null() {
+            return (None, None);
+        }
+        unsafe {
+            let pd = prov_data_fn(state_data);
+            if pd.is_null() {
+                return (None, None);
+            }
+            let signer = signer_fn(pd, 0, 0, 0);
+            if signer.is_null() {
+                return (None, None);
+            }
+            let pcert = cert_fn(signer, 0);
+            if pcert.is_null() || (*pcert).p_cert.is_null() || (*(*pcert).p_cert).p_cert_info.is_null() {
+                return (None, None);
+            }
+            let info = &*(*(*pcert).p_cert).p_cert_info;
+            let read_blob = |blob: &CryptoApiBlob| -> Option<String> {
+                let mut buf = [0u16; 512];
+                // X509_ASN_ENCODING = 1, CERT_X500_NAME_STR = 3
+                let n = cert_name_to_str(1, blob as *const CryptoApiBlob, 3, buf.as_mut_ptr(), buf.len() as u32);
+                if n > 1 {
+                    let s = String::from_utf16_lossy(&buf[..(n as usize - 1).min(buf.len())]);
+                    Some(s)
+                } else {
+                    None
+                }
+            };
+            (read_blob(&info.subject), read_blob(&info.issuer))
+        }
+    };
+
+    let path_w = wide(path);
+    let mut file_info = WinTrustFileInfo {
+        cb_struct: std::mem::size_of::<WinTrustFileInfo>() as u32,
+        pcwsz_file_path: path_w.as_ptr(),
+        h_file: 0,
+        pg_known_subject: std::ptr::null(),
+    };
+    let mut wtd = WinTrustData {
+        cb_struct: std::mem::size_of::<WinTrustData>() as u32,
+        p_policy_callback_data: std::ptr::null_mut(),
+        p_sip_client_data: std::ptr::null_mut(),
+        dw_ui_choice: WTD_UI_NONE,
+        fdw_revocation_checks: WTD_REVOKE_NONE,
+        dw_union_choice: WTD_CHOICE_FILE,
+        p_union: (&mut file_info as *mut WinTrustFileInfo).cast(),
+        dw_state_action: WTD_STATEACTION_VERIFY,
+        h_wvt_state_data: std::ptr::null_mut(),
+        pwsz_url_reference: std::ptr::null_mut(),
+        dw_prov_flags: WTD_PROV_FLAGS,
+        dw_ui_context: 0,
+        p_signature_settings: std::ptr::null_mut(),
+    };
+
+    let mut hr = unsafe { win_verify(INVALID_HANDLE_VALUE, &WINTRUST_ACTION_GENERIC_VERIFY_V2, &mut wtd) };
+    let (mut subject, mut issuer) = extract_names(wtd.h_wvt_state_data);
+    wtd.dw_state_action = WTD_STATEACTION_CLOSE;
+    unsafe { win_verify(INVALID_HANDLE_VALUE, &WINTRUST_ACTION_GENERIC_VERIFY_V2, &mut wtd) };
+
+    // If not embedded-signed, check Windows security catalogs (many OS binaries like notepad.exe are catalog-signed).
+    if hr as u32 == TRUST_E_NOSIGNATURE {
+        type AcquireCtx2Fn = unsafe extern "system" fn(*mut *mut c_void, *const Guid, *const u16, *const c_void, u32) -> i32;
+        type CalcHash2Fn = unsafe extern "system" fn(*mut c_void, isize, *mut u32, *mut u8, u32) -> i32;
+        type EnumCatFn = unsafe extern "system" fn(*mut c_void, *const u8, u32, u32, *mut *mut c_void) -> *mut c_void;
+        type CatInfoFn = unsafe extern "system" fn(*mut c_void, *mut CatalogInfo, u32) -> i32;
+        type RelCatFn = unsafe extern "system" fn(*mut c_void, *mut c_void, u32) -> i32;
+        type RelCtxFn = unsafe extern "system" fn(*mut c_void, u32) -> i32;
+
+        if let (Ok(acq), Ok(calc), Ok(enum_cat), Ok(cat_info), Ok(rel_cat), Ok(rel_ctx)) = unsafe {
+            (
+                wt.sym::<AcquireCtx2Fn>(b"CryptCATAdminAcquireContext2\0"),
+                wt.sym::<CalcHash2Fn>(b"CryptCATAdminCalcHashFromFileHandle2\0"),
+                wt.sym::<EnumCatFn>(b"CryptCATAdminEnumCatalogFromHash\0"),
+                wt.sym::<CatInfoFn>(b"CryptCATCatalogInfoFromContext\0"),
+                wt.sym::<RelCatFn>(b"CryptCATAdminReleaseCatalogContext\0"),
+                wt.sym::<RelCtxFn>(b"CryptCATAdminReleaseContext\0"),
+            )
+        } {
+            let hfile = unsafe {
+                // GENERIC_READ (0x80000000), FILE_SHARE_READ|WRITE|DELETE (7), OPEN_EXISTING (3)
+                CreateFileW(path_w.as_ptr(), 0x8000_0000, 7, std::ptr::null(), 3, 0, 0)
+            };
+            if hfile != INVALID_HANDLE_VALUE {
+                for alg in ["SHA256", "SHA1"] {
+                    let alg_w = wide(alg);
+                    let mut h_admin: *mut c_void = std::ptr::null_mut();
+                    if unsafe { acq(&mut h_admin, std::ptr::null(), alg_w.as_ptr(), std::ptr::null(), 0) } == 0 {
+                        continue;
+                    }
+                    let mut hash_len = 0u32;
+                    let _ = unsafe { calc(h_admin, hfile, &mut hash_len, std::ptr::null_mut(), 0) };
+                    if hash_len > 0 && hash_len <= 64 {
+                        let mut hash = vec![0u8; hash_len as usize];
+                        if unsafe { calc(h_admin, hfile, &mut hash_len, hash.as_mut_ptr(), 0) } != 0 {
+                            let h_cat = unsafe { enum_cat(h_admin, hash.as_ptr(), hash_len, 0, std::ptr::null_mut()) };
+                            if !h_cat.is_null() {
+                                let mut ci = CatalogInfo {
+                                    cb_struct: std::mem::size_of::<CatalogInfo>() as u32,
+                                    wsz_catalog_file: [0u16; 260],
+                                };
+                                if unsafe { cat_info(h_cat, &mut ci, 0) } != 0 {
+                                    let tag = crate::crypto::to_hex(&hash).to_ascii_uppercase();
+                                    let tag_w = wide(&tag);
+                                    let mut wci = WinTrustCatalogInfo {
+                                        cb_struct: std::mem::size_of::<WinTrustCatalogInfo>() as u32,
+                                        dw_catalog_version: 0,
+                                        pcwsz_catalog_file_path: ci.wsz_catalog_file.as_ptr(),
+                                        pcwsz_member_tag: tag_w.as_ptr(),
+                                        pcwsz_member_file_path: path_w.as_ptr(),
+                                        h_member_file: hfile,
+                                        pb_calculated_file_hash: hash.as_mut_ptr(),
+                                        cb_calculated_file_hash: hash_len,
+                                        pc_catalog_context: std::ptr::null(),
+                                        h_cat_admin: h_admin,
+                                    };
+                                    let mut cwtd = WinTrustData {
+                                        cb_struct: std::mem::size_of::<WinTrustData>() as u32,
+                                        p_policy_callback_data: std::ptr::null_mut(),
+                                        p_sip_client_data: std::ptr::null_mut(),
+                                        dw_ui_choice: WTD_UI_NONE,
+                                        fdw_revocation_checks: WTD_REVOKE_NONE,
+                                        dw_union_choice: WTD_CHOICE_CATALOG,
+                                        p_union: (&mut wci as *mut WinTrustCatalogInfo).cast(),
+                                        dw_state_action: WTD_STATEACTION_VERIFY,
+                                        h_wvt_state_data: std::ptr::null_mut(),
+                                        pwsz_url_reference: std::ptr::null_mut(),
+                                        dw_prov_flags: WTD_PROV_FLAGS,
+                                        dw_ui_context: 0,
+                                        p_signature_settings: std::ptr::null_mut(),
+                                    };
+                                    hr = unsafe { win_verify(INVALID_HANDLE_VALUE, &WINTRUST_ACTION_GENERIC_VERIFY_V2, &mut cwtd) };
+                                    let (s, i) = extract_names(cwtd.h_wvt_state_data);
+                                    subject = s;
+                                    issuer = i;
+                                    cwtd.dw_state_action = WTD_STATEACTION_CLOSE;
+                                    unsafe { win_verify(INVALID_HANDLE_VALUE, &WINTRUST_ACTION_GENERIC_VERIFY_V2, &mut cwtd) };
+                                }
+                                unsafe { rel_cat(h_admin, h_cat, 0) };
+                                unsafe { rel_ctx(h_admin, 0) };
+                                break;
+                            }
+                        }
+                    }
+                    unsafe { rel_ctx(h_admin, 0) };
+                }
+                unsafe { CloseHandle(hfile) };
+            }
+        }
+    }
+
+    let status = match hr as u32 {
+        0 => "Valid".to_string(),
+        0x800B_0100 => "NotSigned".to_string(),
+        0x8009_6010 => "HashMismatch".to_string(),
+        0x800B_0101 => "Expired".to_string(),
+        0x800B_0109 | 0x800B_010A | 0x800B_0111 => "Untrusted".to_string(),
+        code => format!("Error(0x{code:08x})"),
+    };
+    Ok((hr == 0, status, subject, issuer))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetEnvironmentVariableW(name: *const u16, val: *const u16) -> i32;
+    }
+
+    #[test]
+    fn env_var_distinguishes_empty_from_unset() {
+        let key = "DAKUN_TEST_EMPTY_ENV_VAR_91827";
+        let kw = wide(key);
+        unsafe { SetEnvironmentVariableW(kw.as_ptr(), std::ptr::null()) };
+        assert_eq!(env_var(key), None);
+
+        let empty = wide("");
+        assert_ne!(unsafe { SetEnvironmentVariableW(kw.as_ptr(), empty.as_ptr()) }, 0);
+        assert_eq!(env_var(key), Some(String::new()));
+
+        let non_ascii = wide("café");
+        assert_ne!(unsafe { SetEnvironmentVariableW(kw.as_ptr(), non_ascii.as_ptr()) }, 0);
+        assert_eq!(env_var(key), Some("café".to_string()));
+
+        unsafe { SetEnvironmentVariableW(kw.as_ptr(), std::ptr::null()) };
+        assert_eq!(env_var(key), None);
+    }
+
+    #[test]
+    fn resolve_program_prefers_system32_and_never_searches_cwd() {
+        let resolved = resolve_program("cmd").expect("cmd must resolve");
+        let sys = system_dir().expect("system dir").to_ascii_lowercase();
+        assert!(
+            resolved.to_ascii_lowercase().starts_with(&sys),
+            "expected System32 cmd.exe, got {resolved}"
+        );
+
+        let planted = std::env::current_dir()
+            .unwrap()
+            .join("dakun_planted_probe_91827.exe");
+        std::fs::write(&planted, b"MZ").unwrap();
+        let res = resolve_program("dakun_planted_probe_91827");
+        let _ = std::fs::remove_file(&planted);
+        assert!(res.is_err(), "bare name must not resolve planted file in cwd: {res:?}");
+    }
+
+    #[test]
+    fn batch_escaping_blocks_injection_and_preserves_metachars() {
+        let dir = std::env::temp_dir().join(format!("dakun bat test {}", get_pid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("check.cmd");
+        let sentinel = dir.join("pwned.txt");
+        let _ = std::fs::remove_file(&sentinel);
+        // Use %* / %~1 safely by calling powershell or printing args with delayed expansion off.
+        // In batch, `set "A=%~1"` fails if %1 contains quotes, so pass args to a small python/dakun or
+        // simply echo via `setlocal EnableDelayedExpansion`? Even simpler: have the batch script echo `OK`
+        // AND write its raw args to stdout using `echo [%1] [%2] [%3] [%4]`.
+        std::fs::write(&script, "@echo off\r\necho A1=%1\r\necho A2=%2\r\necho A3=%3\r\necho A4=%4\r\n").unwrap();
+        let script_s = script.to_string_lossy().into_owned();
+        let pwn_arg = format!("x&echo PWNED>\"{}\"", sentinel.display());
+
+        let (code, stdout, stderr) = crate::cli::run_cmd_capture(
+            &script_s,
+            &[&pwn_arg, "%PATH%", "a^b", "q\"u&echo PWNED"],
+        )
+        .expect("batch execution should succeed");
+
+        assert_eq!(code, 0, "stderr={stderr}");
+        assert!(!sentinel.exists(), "command injection ran! stdout={stdout}");
+        assert!(!stdout.contains("System32"), "%PATH% was expanded! stdout={stdout}");
+        assert!(stdout.contains("%PATH%"), "literal %PATH% missing: {stdout}");
+        assert!(stdout.contains("a^b"), "literal a^b missing: {stdout}");
+        assert!(!stdout.lines().any(|l| l.trim() == "PWNED"), "quoted injection ran: {stdout}");
+
+        // Arguments containing CR or LF must be rejected cleanly.
+        let err = crate::cli::run_cmd_capture(&script_s, &["ok\necho PWNED"]).unwrap_err();
+        assert!(err.contains("CR/LF"), "expected CR/LF rejection, got: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_ps_ports_reg_and_authenticode_work() {
+        // 1. Native process listing: find self by passing exclude_pid = 0
+        let me = get_pid() as u64;
+        let procs = list_processes(0, None, false, usize::MAX);
+        assert!(procs.len() > 5, "expected real process list, got {}", procs.len());
+        let self_proc = procs.iter().find(|p| p.pid == me).expect("must find own PID");
+        assert!(self_proc.rss_kb > 0, "expected non-zero RSS for self");
+        assert!(!self_proc.name.is_empty());
+        assert!(!self_proc.cmd.is_empty());
+
+        // 2. Native TCP listeners: bind a real port and verify we see it with our PID and process name
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let rows = list_tcp_listeners(Some(port)).expect("GetExtendedTcpTable should succeed");
+        assert!(
+            rows.iter().any(|r| r.port == port && r.pid == me && r.process.is_some()),
+            "expected listener on port {port} owned by {me}"
+        );
+        drop(listener);
+
+        // 3. Native Registry read
+        let prod = reg_query(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion", Some("ProductName"))
+            .expect("reg_query ProductName should succeed");
+        assert!(prod.as_str().is_some_and(|s| s.contains("Windows")), "unexpected ProductName: {prod:?}");
+
+        // 4. Native Authenticode verification on signed Windows binary
+        let (signed, status, subject, issuer) =
+            verify_authenticode(r"C:\Windows\System32\notepad.exe").expect("verify_authenticode should succeed");
+        assert!(signed, "notepad.exe should be signed, got status={status}");
+        assert_eq!(status, "Valid");
+        assert!(subject.as_deref().is_some_and(|s| s.contains("Microsoft")), "subject={subject:?}");
+        assert!(issuer.as_deref().is_some_and(|s| s.contains("Microsoft")), "issuer={issuer:?}");
     }
 }

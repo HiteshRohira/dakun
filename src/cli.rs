@@ -687,22 +687,8 @@ pub fn run_cmd_capture(program: &str, args: &[&str]) -> Result<(i32, String, Str
     }
     #[cfg(target_os = "windows")]
     {
-        let mut child = crate::winapi::WinChild::spawn(program, args, true)?;
-        let mut out_bytes = Vec::new();
-        let mut err_bytes = Vec::new();
-        loop {
-            let drained = child.drain_pipes(&mut out_bytes, &mut err_bytes);
-            if child.try_wait().is_some() {
-                // Drain remaining buffered bytes after exit
-                while child.drain_pipes(&mut out_bytes, &mut err_bytes) {}
-                child.close_pipes();
-                break;
-            }
-            if !drained {
-                crate::winapi::sleep_ms(1);
-            }
-        }
-        let code = child.wait();
+        let child = crate::winapi::WinChild::spawn(program, args, true)?;
+        let (code, _, out_bytes, err_bytes) = child.capture_output(None);
         Ok((
             code,
             String::from_utf8_lossy(&out_bytes).into_owned(),

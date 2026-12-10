@@ -838,6 +838,7 @@ fn cmd_sqlite(args: &Args) -> Result<(), String> {
 
     // Default: schema & table summary
     let mut tables = Value::Array(Vec::new());
+    let has_sqlite = sqlite_bin.is_some();
     if let Some(bin) = sqlite_bin {
         let (code, stdout, _) = run_cmd_capture(
             &bin,
@@ -855,15 +856,21 @@ fn cmd_sqlite(args: &Args) -> Result<(), String> {
         }
     }
 
-    let info = Value::obj(vec![
+    let mut pairs = vec![
         ("path", Value::str_val(db_path)),
         ("size_bytes", Value::uint(file_size)),
         ("page_size", Value::uint(page_size as u64)),
         ("page_count", Value::uint(page_count as u64)),
         ("text_encoding", Value::str_val(encoding)),
         ("tables", tables),
-    ]);
-    print_json(&info, !args.has("minify"));
+    ];
+    if !has_sqlite {
+        pairs.push((
+            "note",
+            Value::str_val("sqlite3 CLI not found; run 'dakun env ensure sqlite3' to inspect tables and run queries"),
+        ));
+    }
+    print_json(&Value::obj(pairs), !args.has("minify"));
     Ok(())
 }
 

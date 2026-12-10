@@ -138,7 +138,10 @@ fn cmd_probe(args: &Args) -> Result<(), String> {
 fn cmd_frames(args: &Args) -> Result<(), String> {
     let path = args.req_pos(0, "video")?;
     let ffmpeg = require_ffmpeg()?;
-    let out_dir = PathBuf::from(args.opt("out").unwrap_or("/tmp/dakun_frames"));
+    let out_dir = args
+        .opt("out")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::cli::temp_dir().join("dakun_frames"));
     std::fs::create_dir_all(&out_dir).map_err(|e| format!("cannot create frame dir: {e}"))?;
 
     let mut extracted: Vec<String> = Vec::new();

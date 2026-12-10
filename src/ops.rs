@@ -433,37 +433,15 @@ fn wait_with_timeout(mut child: crate::cli::UnixChild, timeout_sec: u64) -> Resu
 }
 
 #[cfg(target_os = "windows")]
-fn wait_with_timeout(mut child: crate::winapi::WinChild, timeout_sec: u64) -> Result<(i32, bool, String, String), String> {
-    let deadline = Instant::now() + Duration::from_secs(timeout_sec.max(1));
-    let mut out_bytes = Vec::new();
-    let mut err_bytes = Vec::new();
-
-    loop {
-        let drained = child.drain_pipes(&mut out_bytes, &mut err_bytes);
-        if let Some(code) = child.try_wait() {
-            while child.drain_pipes(&mut out_bytes, &mut err_bytes) {}
-            child.close_pipes();
-            let _ = child.wait();
-            return Ok((
-                code,
-                false,
-                String::from_utf8_lossy(&out_bytes).into_owned(),
-                String::from_utf8_lossy(&err_bytes).into_owned(),
-            ));
-        }
-        if Instant::now() >= deadline {
-            kill_child(&mut child);
-            return Ok((
-                -1,
-                true,
-                String::from_utf8_lossy(&out_bytes).into_owned(),
-                String::from_utf8_lossy(&err_bytes).into_owned(),
-            ));
-        }
-        if !drained {
-            crate::cli::sleep_ms(2);
-        }
-    }
+fn wait_with_timeout(child: crate::winapi::WinChild, timeout_sec: u64) -> Result<(i32, bool, String, String), String> {
+    let ms = (timeout_sec.max(1).saturating_mul(1000)).min(u32::MAX as u64) as u32;
+    let (code, timed_out, out_bytes, err_bytes) = child.capture_output(Some(ms));
+    Ok((
+        code,
+        timed_out,
+        String::from_utf8_lossy(&out_bytes).into_owned(),
+        String::from_utf8_lossy(&err_bytes).into_owned(),
+    ))
 }
 
 #[cfg(not(any(unix, target_os = "windows")))]
@@ -526,10 +504,7 @@ fn kill_child(child: &mut crate::cli::UnixChild) {
 
 #[cfg(target_os = "windows")]
 fn kill_child(child: &mut crate::winapi::WinChild) {
-    let pid_s = child.pid.to_string();
-    if let Ok(mut tk) = crate::winapi::WinChild::spawn("taskkill", &["/PID", &pid_s, "/T", "/F"], false) {
-        let _ = tk.wait();
-    }
+    crate::winapi::kill_process_tree(child.pid);
     child.terminate();
     child.close_pipes();
     let _ = child.wait();

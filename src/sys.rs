@@ -1,6 +1,8 @@
 //! Domain 5: Cross-Platform Processes, Ports, System Hardware Info, OS Settings & Doctor.
 
-use crate::cli::{Args, print_json, run_cmd_capture};
+#[cfg(target_os = "macos")]
+use crate::cli::run_cmd_capture;
+use crate::cli::{Args, print_json};
 use crate::envmgr;
 use crate::json::Value;
 
@@ -90,26 +92,13 @@ pub fn list_ports(filter_port: Option<u16>) -> Result<Vec<Value>, String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let (_, stdout, _) = run_cmd_capture("netstat", &["-ano", "-p", "TCP"])?;
-        for line in stdout.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 5 && parts[3].eq_ignore_ascii_case("LISTENING") {
-                let addr = parts[1];
-                let port = addr.rsplit(':').next().and_then(|s| s.parse::<u16>().ok());
-                let pid = parts[4].parse::<u64>().unwrap_or(0);
-                if let (Some(fp), Some(p)) = (filter_port, port) {
-                    if fp != p {
-                        continue;
-                    }
-                } else if filter_port.is_some() {
-                    continue;
-                }
-                rows.push(Value::obj(vec![
-                    ("pid", Value::uint(pid)),
-                    ("address", Value::str_val(addr)),
-                    ("port", port.map(|p| Value::uint(p as u64)).unwrap_or(Value::Null)),
-                ]));
-            }
+        for r in crate::winapi::list_tcp_listeners(filter_port)? {
+            rows.push(Value::obj(vec![
+                ("pid", Value::uint(r.pid)),
+                ("process", r.process.map(Value::String).unwrap_or(Value::Null)),
+                ("address", Value::str_val(r.address)),
+                ("port", Value::uint(r.port as u64)),
+            ]));
         }
     }
     Ok(rows)
@@ -219,8 +208,6 @@ fn cmd_ps(args: &Args) -> Result<(), String> {
     let full = args.has("full");
     let me = crate::cli::get_pid() as u64;
     let mut procs = Vec::new();
-    #[cfg(target_os = "windows")]
-    let _ = (me, full);
 
     #[cfg(not(target_os = "windows"))]
     {
@@ -282,31 +269,24 @@ fn cmd_ps(args: &Args) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let ps_cmd = "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,WorkingSetSize,CommandLine | ConvertTo-Json -Compress";
-        let (_, stdout, _) = run_cmd_capture(
-            "powershell.exe",
-            &["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
-        )?;
-        if let Ok(parsed) = crate::json::parse(stdout.trim()) {
-            let items = match parsed {
-                Value::Array(a) => a,
-                other => vec![other],
-            };
-            for item in items {
-                let name = item.get("Name").and_then(|v| v.as_str()).unwrap_or("");
-                let cmd = item.get("CommandLine").and_then(|v| v.as_str()).unwrap_or("");
-                if let Some(ref f) = filter {
-                    let hit = name.to_ascii_lowercase().contains(f)
-                        || (in_args && cmd.to_ascii_lowercase().contains(f));
-                    if !hit {
-                        continue;
-                    }
+        for row in crate::winapi::list_processes(me, filter.as_deref(), in_args, limit) {
+            let mut cmd = row.cmd;
+            if !full && cmd.len() > 160 {
+                let mut cut = 160;
+                while !cmd.is_char_boundary(cut) {
+                    cut -= 1;
                 }
-                procs.push(item);
-                if procs.len() >= limit {
-                    break;
-                }
+                cmd.truncate(cut);
+                cmd.push_str("...");
             }
+            procs.push(Value::obj(vec![
+                ("pid", Value::uint(row.pid)),
+                ("ppid", Value::uint(row.ppid)),
+                ("rss_mb", Value::num(((row.rss_kb as f64 / 1024.0) * 10.0).round() / 10.0)),
+                ("cpu_pct", Value::num(row.cpu_pct)),
+                ("name", Value::str_val(row.name)),
+                ("command", Value::str_val(cmd)),
+            ]));
         }
     }
 
@@ -320,16 +300,10 @@ fn cmd_ps(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-/// Windows: `taskkill` without /F only posts WM_CLOSE, which console processes (dev servers,
-/// node, python) ignore. Try the graceful close first, then terminate if the process survived.
+/// Windows: try WM_CLOSE on top-level windows when `!force`, then TerminateProcess natively.
 #[cfg(target_os = "windows")]
 fn windows_kill(pid: u64, force: bool) -> bool {
-    let p_str = pid.to_string();
-    let run = |args: &[&str]| run_cmd_capture("taskkill", args).map(|(c, _, _)| c == 0).unwrap_or(false);
-    if force {
-        return run(&["/PID", &p_str, "/F"]);
-    }
-    run(&["/PID", &p_str]) || run(&["/PID", &p_str, "/F"])
+    crate::winapi::kill_pid(pid as u32, force)
 }
 
 #[cfg(unix)]
@@ -503,12 +477,14 @@ fn cmd_kill(args: &Args) -> Result<(), String> {
         }
         #[cfg(target_os = "windows")]
         {
-            let (_, _, _) = run_cmd_capture("taskkill", &["/IM", target, "/F"])?;
-            print_json(
-                &Value::obj(vec![("ok", Value::Bool(true)), ("target", Value::str_val(target))]),
-                !args.has("minify"),
-            );
-            return Ok(());
+            // Match by process name or full command line (like `pgrep -f`), skipping self.
+            let me = crate::cli::get_pid() as u64;
+            let needle = target.to_ascii_lowercase();
+            for p in crate::winapi::list_processes(me, Some(&needle), true, usize::MAX) {
+                if p.pid > 0 && !pids.contains(&p.pid) {
+                    pids.push(p.pid);
+                }
+            }
         }
     }
 
@@ -605,7 +581,10 @@ fn cmd_info(args: &Args) -> Result<(), String> {
         if let Some(bytes) = ram {
             pairs.push(("ram_gb", Value::num((bytes as f64 / 1073741824.0 * 10.0).round() / 10.0)));
         }
-        if let Some(host) = crate::cli::env_var("COMPUTERNAME") {
+        if let Some(host) = crate::cli::env_var("COMPUTERNAME")
+            .filter(|s| !s.is_empty())
+            .or_else(crate::winapi::computer_name)
+        {
             pairs.push(("hostname", Value::str_val(host)));
         }
     }
@@ -639,20 +618,12 @@ fn cmd_settings(args: &Args) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let mut cmd_args = vec!["query", domain];
-        if let Some(k) = key {
-            cmd_args.push("/v");
-            cmd_args.push(k);
-        }
-        let (code, stdout, stderr) = run_cmd_capture("reg", &cmd_args)?;
-        if code != 0 {
-            return Err(format!("reg query failed: {}", stderr.trim()));
-        }
+        let val = crate::winapi::reg_query(domain, key)?;
         print_json(
             &Value::obj(vec![
-                ("key", Value::str_val(domain)),
-                ("value_name", key.map(Value::str_val).unwrap_or(Value::Null)),
-                ("output", Value::str_val(stdout.trim())),
+                ("domain", Value::str_val(domain)),
+                ("key", key.map(Value::str_val).unwrap_or(Value::Null)),
+                ("value", val),
             ]),
             !args.has("minify"),
         );
@@ -803,40 +774,18 @@ mod win_info {
     unsafe extern "system" {
         fn RtlGetVersion(info: *mut OsVersionInfoW) -> i32;
     }
-    #[link(name = "advapi32")]
-    unsafe extern "system" {
-        fn RegGetValueW(
-            hkey: isize,
-            sub_key: *const u16,
-            value: *const u16,
-            flags: u32,
-            kind: *mut u32,
-            data: *mut u16,
-            len: *mut u32,
-        ) -> i32;
-    }
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
 
     /// (os_version, cpu, total_ram_bytes)
     pub fn query() -> (Option<String>, Option<String>, Option<u64>) {
         let mut v = OsVersionInfoW { size: std::mem::size_of::<OsVersionInfoW>() as u32, major: 0, minor: 0, build: 0, platform: 0, csd: [0; 128] };
         let ver = (unsafe { RtlGetVersion(&mut v) } == 0).then(|| format!("{}.{}.{}", v.major, v.minor, v.build));
 
-        // HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ
-        let key = wide("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0");
-        let name = wide("ProcessorNameString");
-        let mut buf = [0u16; 256];
-        let mut len = (buf.len() * 2) as u32;
-        let rc = unsafe {
-            RegGetValueW(0x8000_0002u32 as i32 as isize, key.as_ptr(), name.as_ptr(), 0x2, std::ptr::null_mut(), buf.as_mut_ptr(), &mut len)
-        };
-        let cpu = (rc == 0).then(|| {
-            let n = (len as usize / 2).min(buf.len());
-            String::from_utf16_lossy(&buf[..n]).trim_end_matches('\0').trim().to_string()
-        });
+        let cpu = crate::winapi::reg_query(
+            "HKLM\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
+            Some("ProcessorNameString"),
+        )
+        .ok()
+        .and_then(|v| v.as_str().map(|s| s.trim().to_string()));
 
         let mut m = MemoryStatusEx { length: std::mem::size_of::<MemoryStatusEx>() as u32, memory_load: 0, total_phys: 0, avail_phys: 0, total_page_file: 0, avail_page_file: 0, total_virtual: 0, avail_virtual: 0, avail_extended_virtual: 0 };
         let ram = (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.total_phys);
