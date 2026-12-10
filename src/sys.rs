@@ -235,7 +235,7 @@ fn cmd_ps(args: &Args) -> Result<(), String> {
                 .collect()
         };
         for row in rows {
-            let ProcRow { pid, ppid, rss_kb, cpu, name, mut cmd } = row;
+            let ProcRow { pid, ppid, rss_kb, cpu, name, mut cmd, .. } = row;
             if pid == me || ppid == me {
                 continue; // dakun itself and its own `ps` child
             }
@@ -269,7 +269,7 @@ fn cmd_ps(args: &Args) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        for row in crate::winapi::list_processes(me, filter.as_deref(), in_args, limit) {
+        for row in crate::winapi::list_processes(me, false, filter.as_deref(), in_args, limit) {
             let mut cmd = row.cmd;
             if !full && cmd.len() > 160 {
                 let mut cut = 160;
@@ -455,21 +455,59 @@ fn cmd_kill(args: &Args) -> Result<(), String> {
     } else {
         #[cfg(target_os = "linux")]
         {
-            // Same semantics as `pgrep -f`: match anywhere in the full command line.
+            // Same semantics as `pgrep -f`: match anywhere in the full command line,
+            // excluding dakun itself, its children, and its ancestor chain.
             let me = crate::cli::get_pid() as u64;
-            for p in linux_procs() {
-                if p.pid != me && (p.cmd.contains(target) || p.name.contains(target)) {
+            let procs = linux_procs();
+            let mut excluded = vec![me];
+            if let Some(mut cur) = procs.iter().find(|p| p.pid == me) {
+                for p in &procs {
+                    if p.ppid == me && p.starttime >= cur.starttime && !excluded.contains(&p.pid) {
+                        excluded.push(p.pid);
+                    }
+                }
+                while cur.ppid != 0 && !excluded.contains(&cur.ppid) {
+                    let Some(parent) = procs.iter().find(|p| p.pid == cur.ppid) else {
+                        break;
+                    };
+                    if cur.starttime < parent.starttime {
+                        break;
+                    }
+                    excluded.push(parent.pid);
+                    cur = parent;
+                }
+            }
+            for p in &procs {
+                if !excluded.contains(&p.pid) && (p.cmd.contains(target) || p.name.contains(target)) {
                     pids.push(p.pid);
                 }
             }
         }
         #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
-            let (_, stdout, _) = run_cmd_capture("pgrep", &["-f", target])?;
             let me = crate::cli::get_pid() as u64;
+            let mut excluded = vec![me];
+            if let Ok((_, ps_out, _)) = run_cmd_capture("ps", &["-axo", "pid=,ppid="]) {
+                let pairs: Vec<(u64, u64)> = ps_out
+                    .lines()
+                    .filter_map(|l| {
+                        let mut it = l.split_whitespace();
+                        Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+                    })
+                    .collect();
+                let mut cur = me;
+                while let Some(&(_, ppid)) = pairs.iter().find(|&&(p, _)| p == cur) {
+                    if ppid == 0 || excluded.contains(&ppid) {
+                        break;
+                    }
+                    excluded.push(ppid);
+                    cur = ppid;
+                }
+            }
+            let (_, stdout, _) = run_cmd_capture("pgrep", &["-f", target])?;
             for l in stdout.lines() {
                 if let Ok(pid) = l.trim().parse::<u64>() {
-                    if pid != me {
+                    if !excluded.contains(&pid) {
                         pids.push(pid);
                     }
                 }
@@ -477,10 +515,11 @@ fn cmd_kill(args: &Args) -> Result<(), String> {
         }
         #[cfg(target_os = "windows")]
         {
-            // Match by process name or full command line (like `pgrep -f`), skipping self.
+            // Match by process name or full command line (like `pgrep -f`), skipping self,
+            // descendants, and the validated ancestor chain so we never kill the caller's shell.
             let me = crate::cli::get_pid() as u64;
             let needle = target.to_ascii_lowercase();
-            for p in crate::winapi::list_processes(me, Some(&needle), true, usize::MAX) {
+            for p in crate::winapi::list_processes(me, true, Some(&needle), true, usize::MAX) {
                 if p.pid > 0 && !pids.contains(&p.pid) {
                     pids.push(p.pid);
                 }
@@ -693,6 +732,8 @@ fn mac_sysctl_u64(name: &[u8]) -> Option<u64> {
 struct ProcRow {
     pid: u64,
     ppid: u64,
+    #[cfg(target_os = "linux")]
+    starttime: u64,
     rss_kb: u64,
     cpu: f64,
     name: String,
@@ -735,7 +776,7 @@ fn linux_procs() -> Vec<ProcRow> {
             .collect::<Vec<_>>()
             .join(" ");
         let cmd = if cmd.is_empty() { format!("[{name}]") } else { cmd };
-        out.push(ProcRow { pid, ppid: num(1), rss_kb: num(21) * page_kb, cpu, name, cmd });
+        out.push(ProcRow { pid, ppid: num(1), starttime: num(19), rss_kb: num(21) * page_kb, cpu, name, cmd });
     }
     out.sort_by_key(|p| p.pid);
     out

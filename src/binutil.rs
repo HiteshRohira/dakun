@@ -812,12 +812,10 @@ fn parse_pe_imports(data: &[u8], pe_off: usize, opt_size: usize, num_sections: u
             if off + 40 > data.len() {
                 break;
             }
-            let vsize = u32::from_le_bytes([data[off + 8], data[off + 9], data[off + 10], data[off + 11]]) as usize;
             let vaddr = u32::from_le_bytes([data[off + 12], data[off + 13], data[off + 14], data[off + 15]]) as usize;
             let rsize = u32::from_le_bytes([data[off + 16], data[off + 17], data[off + 18], data[off + 19]]) as usize;
             let rptr = u32::from_le_bytes([data[off + 20], data[off + 21], data[off + 22], data[off + 23]]) as usize;
-            let span = rsize.max(vsize);
-            if rva >= vaddr && rva < vaddr.saturating_add(span) {
+            if rva >= vaddr && rva - vaddr < rsize {
                 let file_off = rptr.saturating_add(rva - vaddr);
                 if file_off < data.len() {
                     return Some(file_off);
@@ -1001,5 +999,58 @@ fn cmd_sign(args: &Args) -> Result<(), String> {
             !args.has("minify"),
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_pe_imports_ignores_virtual_tail_rvas() {
+        // Minimal synthetic PE32+ image:
+        // pe_off = 0x80, opt_off = 0x98, opt_size = 0xF0, sec_start = 0x188 (2 sections = 80 bytes -> 0x1D8)
+        // Section 0: vaddr=0x1000, vsize=0x2000, rsize=0x200, rptr=0x200 (raw file range 0x200..0x400)
+        // Section 1: vaddr=0x3000, vsize=0x200,  rsize=0x200, rptr=0x400 (raw file range 0x400..0x600)
+        // At file 0x400 (section 1) we place "BOGUS.DLL\0".
+        // Import descriptor 0 at RVA 0x1000 -> name_rva 0x1080 (in raw range -> "REAL.DLL\0").
+        // Import descriptor 1 at RVA 0x1014 -> name_rva 0x1200 (in section 0's virtual tail:
+        //   0x1200 - 0x1000 == 0x200 == rsize; buggy rsize.max(vsize) would map to 0x400 = "BOGUS.DLL").
+        let mut data = vec![0u8; 0x600];
+        let pe_off = 0x80usize;
+        let opt_off = pe_off + 24;
+        let opt_size = 0xF0usize;
+        data[opt_off..opt_off + 2].copy_from_slice(&0x20bu16.to_le_bytes()); // PE32+
+        // Import data directory at opt_off + 112 + 8 = opt_off + 120
+        data[opt_off + 120..opt_off + 124].copy_from_slice(&0x1000u32.to_le_bytes());
+
+        let sec_start = opt_off + opt_size;
+        // Section 0
+        data[sec_start + 8..sec_start + 12].copy_from_slice(&0x2000u32.to_le_bytes()); // vsize
+        data[sec_start + 12..sec_start + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // vaddr
+        data[sec_start + 16..sec_start + 20].copy_from_slice(&0x200u32.to_le_bytes()); // rsize
+        data[sec_start + 20..sec_start + 24].copy_from_slice(&0x200u32.to_le_bytes()); // rptr
+        // Section 1
+        let sec1 = sec_start + 40;
+        data[sec1 + 8..sec1 + 12].copy_from_slice(&0x200u32.to_le_bytes());
+        data[sec1 + 12..sec1 + 16].copy_from_slice(&0x3000u32.to_le_bytes());
+        data[sec1 + 16..sec1 + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        data[sec1 + 20..sec1 + 24].copy_from_slice(&0x400u32.to_le_bytes());
+
+        // Import descriptor 0 at file 0x200 (RVA 0x1000)
+        data[0x200 + 12..0x200 + 16].copy_from_slice(&0x1080u32.to_le_bytes());
+        data[0x200 + 16..0x200 + 20].copy_from_slice(&0x1050u32.to_le_bytes());
+        // Import descriptor 1 at file 0x214 (RVA 0x1014): name_rva in virtual tail (0x1200)
+        data[0x214 + 12..0x214 + 16].copy_from_slice(&0x1200u32.to_le_bytes());
+        data[0x214 + 16..0x214 + 20].copy_from_slice(&0x1060u32.to_le_bytes());
+        // Descriptor 2 at 0x228 is all zeros (terminator)
+
+        // Real DLL name at file 0x280 (RVA 0x1080)
+        data[0x280..0x289].copy_from_slice(b"REAL.DLL\0");
+        // Bogus DLL name at file 0x400 (start of section 1)
+        data[0x400..0x40A].copy_from_slice(b"BOGUS.DLL\0");
+
+        let libs = parse_pe_imports(&data, pe_off, opt_size, 2);
+        assert_eq!(libs, vec!["REAL.DLL".to_string()]);
     }
 }

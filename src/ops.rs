@@ -432,9 +432,15 @@ fn wait_with_timeout(mut child: crate::cli::UnixChild, timeout_sec: u64) -> Resu
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn clamp_timeout_ms(timeout_sec: u64) -> u32 {
+    // WaitForSingleObject treats u32::MAX (0xFFFF_FFFF) as INFINITE; clamp to u32::MAX - 1.
+    (timeout_sec.max(1).saturating_mul(1000)).min((u32::MAX - 1) as u64) as u32
+}
+
 #[cfg(target_os = "windows")]
 fn wait_with_timeout(child: crate::winapi::WinChild, timeout_sec: u64) -> Result<(i32, bool, String, String), String> {
-    let ms = (timeout_sec.max(1).saturating_mul(1000)).min(u32::MAX as u64) as u32;
+    let ms = clamp_timeout_ms(timeout_sec);
     let (code, timed_out, out_bytes, err_bytes) = child.capture_output(Some(ms));
     Ok((
         code,
@@ -645,4 +651,18 @@ fn normalize_log_signature(line: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeout_clamp_never_returns_infinite() {
+        assert_eq!(clamp_timeout_ms(0), 1000);
+        assert_eq!(clamp_timeout_ms(5), 5000);
+        assert_eq!(clamp_timeout_ms(u32::MAX as u64), u32::MAX - 1);
+        assert_eq!(clamp_timeout_ms(u64::MAX), u32::MAX - 1);
+        assert_ne!(clamp_timeout_ms(u64::MAX), 0xFFFF_FFFF);
+    }
 }

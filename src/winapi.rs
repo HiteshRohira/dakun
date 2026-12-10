@@ -278,14 +278,20 @@ pub fn winhttp_request(
         if !follow_redirects {
             // WINHTTP_OPTION_DISABLE_FEATURE (63) = WINHTTP_DISABLE_REDIRECTS (2)
             let disable: u32 = 2;
-            (f.set_option)(h_req, 63, &disable as *const u32 as *const c_void, 4);
+            if (f.set_option)(h_req, 63, &disable as *const u32 as *const c_void, 4) == 0 {
+                return Err(win_err("WinHttpSetOption(DISABLE_REDIRECTS) failed"));
+            }
         } else {
             // WINHTTP_OPTION_REDIRECT_POLICY (88) = ALWAYS (2)
             let policy: u32 = 2;
-            (f.set_option)(h_req, 88, &policy as *const u32 as *const c_void, 4);
-            // WINHTTP_OPTION_MAX_HTTP_AUTOMATIC_REDIRECTS (84) = 10
+            if (f.set_option)(h_req, 88, &policy as *const u32 as *const c_void, 4) == 0 {
+                return Err(win_err("WinHttpSetOption(REDIRECT_POLICY) failed"));
+            }
+            // WINHTTP_OPTION_MAX_HTTP_AUTOMATIC_REDIRECTS (89) = 10
             let max_redirs: u32 = 10;
-            (f.set_option)(h_req, 84, &max_redirs as *const u32 as *const c_void, 4);
+            if (f.set_option)(h_req, 89, &max_redirs as *const u32 as *const c_void, 4) == 0 {
+                return Err(win_err("WinHttpSetOption(MAX_HTTP_AUTOMATIC_REDIRECTS) failed"));
+            }
         }
     }
 
@@ -1315,6 +1321,7 @@ unsafe extern "system" {
         pi: *mut ProcessInformation,
     ) -> i32;
     fn WaitForSingleObject(h: isize, ms: u32) -> u32;
+    fn CancelSynchronousIo(h_thread: isize) -> i32;
     fn GetExitCodeProcess(h: isize, code: *mut u32) -> i32;
     fn TerminateProcess(h: isize, code: u32) -> i32;
     fn CloseHandle(h: isize) -> i32;
@@ -1333,7 +1340,7 @@ unsafe extern "system" {
 }
 
 pub fn sleep_ms(ms: u64) {
-    unsafe { Sleep(ms.min(u32::MAX as u64) as u32) };
+    unsafe { Sleep(ms.min((u32::MAX - 1) as u64) as u32) };
 }
 
 pub fn get_pid() -> u32 {
@@ -1969,13 +1976,17 @@ impl WinChild {
 
     /// Blocking capture of stdout & stderr with optional hard timeout.
     /// Uses blocking ReadFile + WaitForSingleObject (zero Sleep/polling jitter).
+    /// Shares reader buffers via Arc<Mutex<Vec<u8>>> and cancels blocked reads with
+    /// CancelSynchronousIo so output written before a daemon holds the pipe open is preserved.
     pub fn capture_output(mut self, timeout_ms: Option<u32>) -> (i32, bool, Vec<u8>, Vec<u8>) {
+        use std::sync::{Arc, Mutex};
+
         struct PipeReader {
             h: isize,
-            buf: Vec<u8>,
+            buf: Arc<Mutex<Vec<u8>>>,
         }
         unsafe extern "system" fn read_pipe_thread(arg: *mut c_void) -> u32 {
-            let task = unsafe { &mut *(arg as *mut PipeReader) };
+            let task = unsafe { Box::from_raw(arg as *mut PipeReader) };
             let mut chunk = [0u8; 8192];
             loop {
                 let mut got = 0u32;
@@ -1985,51 +1996,65 @@ impl WinChild {
                 if ok == 0 || got == 0 {
                     break;
                 }
-                task.buf.extend_from_slice(&chunk[..got as usize]);
+                if let Ok(mut b) = task.buf.lock() {
+                    b.extend_from_slice(&chunk[..got as usize]);
+                }
             }
             unsafe { CloseHandle(task.h) };
             0
         }
 
-        let spawn_reader = |h: isize| -> (isize, *mut PipeReader) {
+        let spawn_reader = |h: isize| -> (isize, Arc<Mutex<Vec<u8>>>) {
+            let buf = Arc::new(Mutex::new(Vec::new()));
             if h == INVALID_HANDLE_VALUE {
-                return (0, std::ptr::null_mut());
+                return (0, buf);
             }
-            let ptr = Box::into_raw(Box::new(PipeReader { h, buf: Vec::new() }));
+            let ptr = Box::into_raw(Box::new(PipeReader {
+                h,
+                buf: Arc::clone(&buf),
+            }));
             let th = unsafe { CreateThread(std::ptr::null(), 0, read_pipe_thread, ptr.cast(), 0, std::ptr::null_mut()) };
             if th == 0 {
-                // Fallback: close handle and return empty
+                // Fallback: close handle and return empty buffer
                 unsafe {
                     CloseHandle(h);
                     drop(Box::from_raw(ptr));
                 }
-                (0, std::ptr::null_mut())
+                (0, buf)
             } else {
-                (th, ptr)
+                (th, buf)
             }
         };
 
-        let join_reader = |th: isize, ptr: *mut PipeReader, wait_ms: u32| -> Vec<u8> {
-            if th == 0 || ptr.is_null() {
+        let join_reader = |th: isize, buf: Arc<Mutex<Vec<u8>>>, wait_ms: u32| -> Vec<u8> {
+            if th == 0 {
                 return Vec::new();
             }
-            let r = unsafe { WaitForSingleObject(th, wait_ms) };
-            unsafe { CloseHandle(th) };
-            if r == 0 {
-                unsafe { Box::from_raw(ptr) }.buf
-            } else {
-                // Thread still blocked on an inherited grandchild pipe; avoid UAF.
-                Vec::new()
+            let mut r = unsafe { WaitForSingleObject(th, wait_ms) };
+            if r != 0 {
+                // Thread is still blocked in ReadFile (e.g., an inherited grandchild daemon holds the pipe).
+                // Cancel its synchronous I/O so it wakes and exits cleanly, then collect everything read so far.
+                for _ in 0..5 {
+                    unsafe { CancelSynchronousIo(th) };
+                    r = unsafe { WaitForSingleObject(th, 100) };
+                    if r == 0 {
+                        break;
+                    }
+                }
             }
+            unsafe { CloseHandle(th) };
+            let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
         };
 
         let out_h = std::mem::replace(&mut self.stdout_h, INVALID_HANDLE_VALUE);
         let err_h = std::mem::replace(&mut self.stderr_h, INVALID_HANDLE_VALUE);
 
         if let Some(ms) = timeout_ms {
-            let (t_out, p_out) = spawn_reader(out_h);
-            let (t_err, p_err) = spawn_reader(err_h);
-            let w = unsafe { WaitForSingleObject(self.proc_handle, ms) };
+            let (t_out, b_out) = spawn_reader(out_h);
+            let (t_err, b_err) = spawn_reader(err_h);
+            let wait_ms = ms.min(u32::MAX - 1);
+            let w = unsafe { WaitForSingleObject(self.proc_handle, wait_ms) };
             let (code, timed_out) = if w == 0 {
                 let mut c = 0u32;
                 unsafe { GetExitCodeProcess(self.proc_handle, &mut c) };
@@ -2044,11 +2069,11 @@ impl WinChild {
                 self.proc_handle = INVALID_HANDLE_VALUE;
                 (-1, true)
             };
-            let out = join_reader(t_out, p_out, 2000);
-            let err = join_reader(t_err, p_err, 2000);
+            let out = join_reader(t_out, b_out, 2000);
+            let err = join_reader(t_err, b_err, 2000);
             (code, timed_out, out, err)
         } else {
-            let (t_err, p_err) = spawn_reader(err_h);
+            let (t_err, b_err) = spawn_reader(err_h);
             let mut out = Vec::new();
             if out_h != INVALID_HANDLE_VALUE {
                 let mut chunk = [0u8; 8192];
@@ -2064,7 +2089,7 @@ impl WinChild {
                 }
                 unsafe { CloseHandle(out_h) };
             }
-            let err = join_reader(t_err, p_err, 0xFFFF_FFFF);
+            let err = join_reader(t_err, b_err, 0xFFFF_FFFF);
             let code = self.wait();
             (code, false, out, err)
         }
@@ -2249,11 +2274,112 @@ pub fn process_name_by_pid(pid: u32) -> Option<String> {
     out
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ProcSnap {
+    pid: u64,
+    ppid: u64,
+    create_time: i64,
+}
+
+fn parse_proc_snaps(raw: &[u8]) -> Vec<ProcSnap> {
+    let mut snaps = Vec::with_capacity(256);
+    let mut off = 0usize;
+    while off + std::mem::size_of::<SystemProcessInfo>() <= raw.len() {
+        let p = unsafe { &*(raw.as_ptr().add(off) as *const SystemProcessInfo) };
+        snaps.push(ProcSnap {
+            pid: p.unique_process_id as u64,
+            ppid: p.inherited_from_unique_process_id as u64,
+            create_time: p.create_time,
+        });
+        if p.next_entry_offset == 0 {
+            break;
+        }
+        let next = off.saturating_add(p.next_entry_offset as usize);
+        if next <= off {
+            break;
+        }
+        off = next;
+    }
+    snaps
+}
+
+/// Collect `root_pid` and all its validated descendants from a single SystemProcessInfo snapshot.
+/// A process is counted as a child only if its `create_time` is strictly later than its parent's,
+/// preventing Windows PID reuse and stale parent PIDs from matching unrelated processes.
+fn collect_descendants(snaps: &[ProcSnap], root_pid: u64) -> Vec<u64> {
+    let Some(root) = snaps.iter().find(|s| s.pid == root_pid) else {
+        return Vec::new();
+    };
+    let mut to_kill: Vec<(u64, i64)> = vec![(root.pid, root.create_time)];
+    let mut idx = 0;
+    while idx < to_kill.len() {
+        let (parent_pid, parent_ct) = to_kill[idx];
+        idx += 1;
+        for s in snaps {
+            if s.pid != 0
+                && s.ppid == parent_pid
+                && s.create_time > parent_ct
+                && !to_kill.iter().any(|&(p, _)| p == s.pid)
+            {
+                to_kill.push((s.pid, s.create_time));
+            }
+        }
+    }
+    to_kill.into_iter().map(|(pid, _)| pid).collect()
+}
+
+/// Collect `pid` and its validated ancestor chain (walking ppids where child.create_time > parent.create_time).
+fn collect_ancestors(snaps: &[ProcSnap], pid: u64) -> Vec<u64> {
+    let Some(mut cur) = snaps.iter().find(|s| s.pid == pid).copied() else {
+        return Vec::new();
+    };
+    let mut chain = vec![cur.pid];
+    while cur.ppid != 0 && !chain.contains(&cur.ppid) {
+        let Some(parent) = snaps.iter().find(|s| s.pid == cur.ppid).copied() else {
+            break;
+        };
+        if cur.create_time <= parent.create_time {
+            break;
+        }
+        chain.push(parent.pid);
+        cur = parent;
+    }
+    chain
+}
+
+fn excluded_pids_for_list(snaps: &[ProcSnap], exclude_pid: u64, exclude_ancestors: bool) -> Vec<u64> {
+    if exclude_pid == 0 {
+        return Vec::new();
+    }
+    let mut excluded = vec![exclude_pid];
+    if exclude_ancestors {
+        for pid in collect_descendants(snaps, exclude_pid) {
+            if !excluded.contains(&pid) {
+                excluded.push(pid);
+            }
+        }
+        for pid in collect_ancestors(snaps, exclude_pid) {
+            if !excluded.contains(&pid) {
+                excluded.push(pid);
+            }
+        }
+    } else if let Some(me) = snaps.iter().find(|s| s.pid == exclude_pid) {
+        for s in snaps {
+            if s.pid != 0 && s.ppid == exclude_pid && s.create_time > me.create_time && !excluded.contains(&s.pid) {
+                excluded.push(s.pid);
+            }
+        }
+    }
+    excluded
+}
+
 /// Fast native process listing via NtQuerySystemInformation + ProcessCommandLineInformation.
-/// Skips `exclude_pid` (and its direct children), applies optional `filter` (`--match` / `--args`),
+/// Skips `exclude_pid` (and its validated direct children; when `exclude_ancestors` is true, also
+/// its validated descendants and full ancestor chain), applies optional `filter` (`--match` / `--args`),
 /// and stops fetching command lines once `limit` rows are collected.
 pub fn list_processes(
     exclude_pid: u64,
+    exclude_ancestors: bool,
     filter: Option<&str>,
     in_args: bool,
     limit: usize,
@@ -2266,31 +2392,36 @@ pub fn list_processes(
     unsafe { GetSystemTimeAsFileTime(&mut now_ft) };
     let now = now_ft as i64;
 
-    // Collect basic info first and sort by PID so output order matches macOS/Linux `ps`.
-    let mut entries: Vec<(u64, u64, u64, f64, String)> = Vec::with_capacity(256);
+    // Collect basic info first so we have create_time for every PID in the same snapshot,
+    // then filter exclusions and sort by PID so output order matches macOS/Linux `ps`.
+    let mut snaps: Vec<ProcSnap> = Vec::with_capacity(256);
+    let mut all_entries: Vec<(u64, u64, u64, f64, String)> = Vec::with_capacity(256);
     let mut off = 0usize;
     while off + std::mem::size_of::<SystemProcessInfo>() <= raw.len() {
         let p = unsafe { &*(raw.as_ptr().add(off) as *const SystemProcessInfo) };
         let pid = p.unique_process_id as u64;
         let ppid = p.inherited_from_unique_process_id as u64;
-        let name = if !p.image_name.buffer.is_null() && p.image_name.length > 0 {
-            let units = (p.image_name.length / 2) as usize;
-            String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p.image_name.buffer, units) })
-        } else if pid == 0 {
-            "System Idle Process".to_string()
-        } else {
-            "System".to_string()
-        };
-        let rss_kb = (p.working_set_size as u64) / 1024;
-        let cpu_pct = if p.create_time > 0 && now > p.create_time {
-            let elapsed = (now - p.create_time) as f64;
-            let used = (p.kernel_time.saturating_add(p.user_time)).max(0) as f64;
-            ((used / elapsed * 1000.0).round() / 10.0).min(100.0 * cpu_count() as f64)
-        } else {
-            0.0
-        };
-        if pid != 0 && pid != exclude_pid && ppid != exclude_pid {
-            entries.push((pid, ppid, rss_kb, cpu_pct, name));
+        snaps.push(ProcSnap {
+            pid,
+            ppid,
+            create_time: p.create_time,
+        });
+        if pid != 0 {
+            let name = if !p.image_name.buffer.is_null() && p.image_name.length > 0 {
+                let units = (p.image_name.length / 2) as usize;
+                String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p.image_name.buffer, units) })
+            } else {
+                "System".to_string()
+            };
+            let rss_kb = (p.working_set_size as u64) / 1024;
+            let cpu_pct = if p.create_time > 0 && now > p.create_time {
+                let elapsed = (now - p.create_time) as f64;
+                let used = (p.kernel_time.saturating_add(p.user_time)).max(0) as f64;
+                ((used / elapsed * 1000.0).round() / 10.0).min(100.0 * cpu_count() as f64)
+            } else {
+                0.0
+            };
+            all_entries.push((pid, ppid, rss_kb, cpu_pct, name));
         }
         if p.next_entry_offset == 0 {
             break;
@@ -2301,6 +2432,12 @@ pub fn list_processes(
         }
         off = next;
     }
+
+    let excluded = excluded_pids_for_list(&snaps, exclude_pid, exclude_ancestors);
+    let mut entries: Vec<(u64, u64, u64, f64, String)> = all_entries
+        .into_iter()
+        .filter(|(pid, ..)| !excluded.contains(pid))
+        .collect();
 
     crate::cli::sort_by(&mut entries, |a, b| a.0.cmp(&b.0));
 
@@ -2396,37 +2533,14 @@ pub fn kill_pid(pid: u32, force: bool) -> bool {
     ok
 }
 
-/// Kill `root_pid` and all its descendant processes natively without spawning taskkill.exe.
+/// Kill `root_pid` and all its validated descendant processes natively without spawning taskkill.exe.
 pub fn kill_process_tree(root_pid: u32) {
     let raw = query_system_processes_raw();
-    let mut pairs: Vec<(u32, u32)> = Vec::new();
-    let mut off = 0usize;
-    while off + std::mem::size_of::<SystemProcessInfo>() <= raw.len() {
-        let p = unsafe { &*(raw.as_ptr().add(off) as *const SystemProcessInfo) };
-        pairs.push((p.unique_process_id as u32, p.inherited_from_unique_process_id as u32));
-        if p.next_entry_offset == 0 {
-            break;
-        }
-        let next = off.saturating_add(p.next_entry_offset as usize);
-        if next <= off {
-            break;
-        }
-        off = next;
-    }
-    let mut to_kill = vec![root_pid];
-    let mut idx = 0;
-    while idx < to_kill.len() {
-        let parent = to_kill[idx];
-        idx += 1;
-        for &(pid, ppid) in &pairs {
-            if ppid == parent && pid != 0 && !to_kill.contains(&pid) {
-                to_kill.push(pid);
-            }
-        }
-    }
+    let snaps = parse_proc_snaps(&raw);
+    let to_kill = collect_descendants(&snaps, root_pid as u64);
     // Kill children first, then root.
     for &pid in to_kill.iter().rev() {
-        let _ = kill_pid(pid, true);
+        let _ = kill_pid(pid as u32, true);
     }
 }
 
@@ -2609,6 +2723,20 @@ unsafe extern "system" {
         data: *mut u8,
         data_len: *mut u32,
     ) -> i32;
+    fn RegQueryInfoKeyW(
+        hkey: isize,
+        class: *mut u16,
+        class_len: *mut u32,
+        reserved: *const u32,
+        subkeys: *mut u32,
+        max_subkey_len: *mut u32,
+        max_class_len: *mut u32,
+        values: *mut u32,
+        max_value_name_len: *mut u32,
+        max_value_len: *mut u32,
+        sec_desc: *mut u32,
+        last_write: *mut u64,
+    ) -> i32;
     fn RegCloseKey(hkey: isize) -> i32;
 }
 
@@ -2694,10 +2822,30 @@ pub fn reg_query(domain: &str, value_name: Option<&str>) -> Result<crate::json::
             }
         }
     } else {
+        let mut max_name_len = 0u32;
+        let mut max_data_len = 0u32;
+        let _ = unsafe {
+            RegQueryInfoKeyW(
+                hkey,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut max_name_len,
+                &mut max_data_len,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
         let mut pairs = Vec::new();
         let mut idx = 0u32;
-        let mut name_buf = vec![0u16; 512];
-        let mut data_buf = vec![0u8; 4096];
+        let mut retries = 0u32;
+        let mut enum_err: Option<String> = None;
+        let mut name_buf = vec![0u16; (max_name_len as usize).saturating_add(2).max(512)];
+        let mut data_buf = vec![0u8; (max_data_len as usize).saturating_add(64).max(4096)];
         loop {
             let mut nlen = name_buf.len() as u32;
             let mut dlen = data_buf.len() as u32;
@@ -2719,8 +2867,28 @@ pub fn reg_query(domain: &str, value_name: Option<&str>) -> Result<crate::json::
                 break;
             }
             if rc == 234 {
-                // ERROR_MORE_DATA
-                data_buf.resize(dlen as usize + 64, 0);
+                // ERROR_MORE_DATA: either data_buf or name_buf was too small.
+                retries += 1;
+                if retries > 8 {
+                    enum_err = Some(format!(
+                        "registry enumerate failed for '{domain}' at index {idx} (error 234)"
+                    ));
+                    break;
+                }
+                let mut grew = false;
+                if (dlen as usize) > data_buf.len() {
+                    data_buf.resize((dlen as usize).saturating_add(64), 0);
+                    grew = true;
+                }
+                if !grew || nlen >= name_buf.len() as u32 {
+                    let new_nlen = name_buf.len().saturating_mul(2).min(65536);
+                    if new_nlen > name_buf.len() {
+                        name_buf.resize(new_nlen, 0);
+                    } else {
+                        let new_dlen = data_buf.len().saturating_mul(2).max(4096);
+                        data_buf.resize(new_dlen, 0);
+                    }
+                }
                 continue;
             }
             if rc != 0 {
@@ -2728,10 +2896,15 @@ pub fn reg_query(domain: &str, value_name: Option<&str>) -> Result<crate::json::
             }
             let vname = String::from_utf16_lossy(&name_buf[..(nlen as usize).min(name_buf.len())]);
             let key_label = if vname.is_empty() { "(Default)".to_string() } else { vname };
-            pairs.push((key_label, format_reg_data(kind, &data_buf[..dlen as usize])));
+            let data_end = (dlen as usize).min(data_buf.len());
+            pairs.push((key_label, format_reg_data(kind, &data_buf[..data_end])));
             idx += 1;
+            retries = 0;
         }
-        Ok(crate::json::Value::Object(pairs))
+        match enum_err {
+            Some(e) => Err(e),
+            None => Ok(crate::json::Value::Object(pairs)),
+        }
     };
 
     unsafe { RegCloseKey(hkey) };
@@ -3104,7 +3277,7 @@ mod tests {
     fn native_ps_ports_reg_and_authenticode_work() {
         // 1. Native process listing: find self by passing exclude_pid = 0
         let me = get_pid() as u64;
-        let procs = list_processes(0, None, false, usize::MAX);
+        let procs = list_processes(0, false, None, false, usize::MAX);
         assert!(procs.len() > 5, "expected real process list, got {}", procs.len());
         let self_proc = procs.iter().find(|p| p.pid == me).expect("must find own PID");
         assert!(self_proc.rss_kb > 0, "expected non-zero RSS for self");
@@ -3133,5 +3306,173 @@ mod tests {
         assert_eq!(status, "Valid");
         assert!(subject.as_deref().is_some_and(|s| s.contains("Microsoft")), "subject={subject:?}");
         assert!(issuer.as_deref().is_some_and(|s| s.contains("Microsoft")), "issuer={issuer:?}");
+    }
+
+    #[test]
+    fn proc_tree_and_ancestors_validate_create_time() {
+        let snaps = vec![
+            // Older unrelated process (e.g., explorer.exe) whose stale ppid happens to equal reused PID 500
+            ProcSnap { pid: 600, ppid: 500, create_time: 200 },
+            // Explorer's own child
+            ProcSnap { pid: 601, ppid: 600, create_time: 300 },
+            // Reused PID 400 started AFTER shell 450 (stale ppid link must break ancestor walk)
+            ProcSnap { pid: 400, ppid: 4, create_time: 5800 },
+            // Shell (PID 450) whose original parent PID 400 exited and was reused
+            ProcSnap { pid: 450, ppid: 400, create_time: 4000 },
+            // Root process (reused PID 500) spawned by shell 450
+            ProcSnap { pid: 500, ppid: 450, create_time: 5000 },
+            // Real child and grandchild of PID 500
+            ProcSnap { pid: 700, ppid: 500, create_time: 5100 },
+            ProcSnap { pid: 701, ppid: 700, create_time: 5200 },
+            // Equal create_time must not count as child
+            ProcSnap { pid: 702, ppid: 500, create_time: 5000 },
+        ];
+
+        // 1. Descendant tree must include real descendants only, never stale explorer (600/601) or equal-time (702)
+        let desc = collect_descendants(&snaps, 500);
+        assert_eq!(desc, vec![500, 700, 701]);
+        assert!(collect_descendants(&snaps, 9999).is_empty());
+
+        // 2. Ancestor walk from 700 walks 700 -> 500 -> 450 and stops before reused PID 400 (ct 5800 > 4000)
+        let anc = collect_ancestors(&snaps, 700);
+        assert_eq!(anc, vec![700, 500, 450]);
+
+        // 3. list_processes exclusion without ancestors excludes self (500) and real direct child (700), not stale 600
+        let excl_ps = excluded_pids_for_list(&snaps, 500, false);
+        assert!(excl_ps.contains(&500));
+        assert!(excl_ps.contains(&700));
+        assert!(!excl_ps.contains(&600));
+        assert!(!excl_ps.contains(&450));
+
+        // 4. list_processes exclusion with ancestors excludes self (700), descendants (701), and valid ancestors (500, 450), not 400 or 600
+        let excl_kill = excluded_pids_for_list(&snaps, 700, true);
+        assert!(excl_kill.contains(&700));
+        assert!(excl_kill.contains(&701));
+        assert!(excl_kill.contains(&500));
+        assert!(excl_kill.contains(&450));
+        assert!(!excl_kill.contains(&400));
+        assert!(!excl_kill.contains(&600));
+    }
+
+    #[test]
+    fn capture_output_preserves_stdout_when_daemon_holds_pipe() {
+        let dir = std::env::temp_dir().join(format!("dakun_daemon_cap_{}", get_pid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("daemon.cmd");
+        std::fs::write(
+            &script,
+            "@echo off\r\necho BEFORE_DAEMON_OUTPUT\r\nstart /b \"\" cmd /c \"ping -n 5 127.0.0.1 >nul\"\r\n",
+        )
+        .unwrap();
+        let script_s = script.to_string_lossy().into_owned();
+        let child = WinChild::spawn(&script_s, &[], true).expect("spawn daemon.cmd");
+        let (code, timed_out, out, _err) = child.capture_output(Some(10_000));
+        let stdout = String::from_utf8_lossy(&out);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, 0);
+        assert!(!timed_out);
+        assert!(
+            stdout.contains("BEFORE_DAEMON_OUTPUT"),
+            "expected stdout preserved after reader timeout, got: {stdout:?}"
+        );
+    }
+
+    #[test]
+    fn reg_query_enumerates_long_value_name_without_hanging() {
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn RegCreateKeyExW(
+                hkey: isize,
+                sub: *const u16,
+                reserved: u32,
+                class: *const u16,
+                opts: u32,
+                sam: u32,
+                sa: *const c_void,
+                out: *mut isize,
+                disp: *mut u32,
+            ) -> i32;
+            fn RegSetValueExW(
+                hkey: isize,
+                name: *const u16,
+                reserved: u32,
+                kind: u32,
+                data: *const u8,
+                len: u32,
+            ) -> i32;
+            fn RegDeleteKeyW(hkey: isize, sub: *const u16) -> i32;
+        }
+        const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+        const KEY_ALL_ACCESS: u32 = 0xF003F;
+        let sub = format!("Software\\dakun_reg_long_test_{}", get_pid());
+        let sub_w = wide(&sub);
+        let mut hkey: isize = 0;
+        let rc = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                sub_w.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_ALL_ACCESS,
+                std::ptr::null(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0, "RegCreateKeyExW failed: {rc}");
+        let long_name = "k".repeat(600);
+        let name_w = wide(&long_name);
+        let val_w = wide("ok_long_value");
+        let rc_set = unsafe {
+            RegSetValueExW(
+                hkey,
+                name_w.as_ptr(),
+                0,
+                1, // REG_SZ
+                val_w.as_ptr() as *const u8,
+                (val_w.len() * 2) as u32,
+            )
+        };
+        unsafe { RegCloseKey(hkey) };
+        assert_eq!(rc_set, 0, "RegSetValueExW failed: {rc_set}");
+
+        let queried = reg_query(&format!("HKCU\\{sub}"), None);
+        unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, sub_w.as_ptr()) };
+
+        let obj = queried.expect("reg_query must succeed on >512-unit value name");
+        let got = obj.get(&long_name).and_then(|v| v.as_str());
+        assert_eq!(got, Some("ok_long_value"));
+    }
+
+    #[test]
+    fn winhttp_follows_and_disables_redirects() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut req = [0u8; 1024];
+                let n = stream.read(&mut req).unwrap_or(0);
+                let head = String::from_utf8_lossy(&req[..n]);
+                let resp = if head.starts_with("GET /start ") {
+                    "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\narrived"
+                };
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let url = format!("http://127.0.0.1:{port}/start");
+        let r_follow = winhttp_request("GET", &url, &[], None, 5, true)
+            .expect("winhttp follow_redirects=true should succeed");
+        assert_eq!(r_follow.status, 200);
+        assert_eq!(r_follow.body, b"arrived");
+
+        let r_nofollow = winhttp_request("GET", &url, &[], None, 5, false)
+            .expect("winhttp follow_redirects=false should succeed");
+        assert_eq!(r_nofollow.status, 302);
+        let _ = handle.join();
     }
 }

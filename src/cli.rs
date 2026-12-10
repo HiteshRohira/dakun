@@ -424,19 +424,24 @@ pub fn env_var(key: &str) -> Option<String> {
     std::env::var(key).ok()
 }
 
+pub fn env_var_nonempty(key: &str) -> Option<String> {
+    env_var(key).filter(|v| !v.is_empty())
+}
+
 #[allow(dead_code)]
 pub fn temp_dir() -> std::path::PathBuf {
     #[cfg(unix)]
     {
-        std::path::PathBuf::from(env_var("TMPDIR").unwrap_or_else(|| "/tmp".to_string()))
+        std::path::PathBuf::from(env_var_nonempty("TMPDIR").unwrap_or_else(|| "/tmp".to_string()))
     }
     #[cfg(target_os = "windows")]
     {
-        std::path::PathBuf::from(
-            env_var("TEMP")
-                .or_else(|| env_var("TMP"))
-                .unwrap_or_else(|| ".".to_string()),
-        )
+        env_var_nonempty("TEMP")
+            .or_else(|| env_var_nonempty("TMP"))
+            .or_else(|| env_var_nonempty("USERPROFILE"))
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
     }
     #[cfg(not(any(unix, target_os = "windows")))]
     {
