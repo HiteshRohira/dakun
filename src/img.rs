@@ -371,6 +371,11 @@ fn decode_webp_vp8l_simple(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> 
         if max_len == 0 {
             return Ok(vec![(0, 0)]);
         }
+        // VP8L: a code with exactly one used symbol consumes zero bits.
+        if lens.iter().filter(|&&l| l > 0).count() == 1 {
+            let sym = lens.iter().position(|&l| l > 0).unwrap_or(0);
+            return Ok(vec![(sym as u16, 0)]);
+        }
         let mut next_code = [0u32; 16];
         let mut code = 0u32;
         for bits in 1..=max_len as usize {

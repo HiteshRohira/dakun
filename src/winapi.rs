@@ -2487,11 +2487,13 @@ pub fn kill_pid(pid: u32, force: bool) -> bool {
             type EnumWindowsFn = unsafe extern "system" fn(unsafe extern "system" fn(isize, isize) -> i32, isize) -> i32;
             type GetWinPidFn = unsafe extern "system" fn(isize, *mut u32) -> u32;
             type PostMsgFn = unsafe extern "system" fn(isize, u32, usize, isize) -> i32;
-            if let (Ok(enum_w), Ok(get_pid_fn), Ok(post_msg)) = unsafe {
+            type IsVisibleFn = unsafe extern "system" fn(isize) -> i32;
+            if let (Ok(enum_w), Ok(get_pid_fn), Ok(post_msg), Ok(is_visible)) = unsafe {
                 (
                     u32_lib.sym::<EnumWindowsFn>(b"EnumWindows\0"),
                     u32_lib.sym::<GetWinPidFn>(b"GetWindowThreadProcessId\0"),
                     u32_lib.sym::<PostMsgFn>(b"PostMessageW\0"),
+                    u32_lib.sym::<IsVisibleFn>(b"IsWindowVisible\0"),
                 )
             } {
                 struct CloseCtx {
@@ -2499,12 +2501,13 @@ pub fn kill_pid(pid: u32, force: bool) -> bool {
                     sent: bool,
                     get_pid: GetWinPidFn,
                     post_msg: PostMsgFn,
+                    is_visible: IsVisibleFn,
                 }
                 unsafe extern "system" fn close_cb(hwnd: isize, lparam: isize) -> i32 {
                     let ctx = unsafe { &mut *(lparam as *mut CloseCtx) };
                     let mut wpid = 0u32;
                     unsafe { (ctx.get_pid)(hwnd, &mut wpid) };
-                    if wpid == ctx.pid {
+                    if wpid == ctx.pid && unsafe { (ctx.is_visible)(hwnd) } != 0 {
                         // WM_CLOSE = 0x0010
                         unsafe { (ctx.post_msg)(hwnd, 0x0010, 0, 0) };
                         ctx.sent = true;
@@ -2516,9 +2519,14 @@ pub fn kill_pid(pid: u32, force: bool) -> bool {
                     sent: false,
                     get_pid: get_pid_fn,
                     post_msg,
+                    is_visible,
                 };
                 unsafe { enum_w(close_cb, &mut ctx as *mut CloseCtx as isize) };
-                if ctx.sent && unsafe { WaitForSingleObject(h, 250) } == 0 {
+                if ctx.sent {
+                    // Like `taskkill /PID` without /F: a GUI app that received WM_CLOSE decides
+                    // for itself (it may show a "save changes?" prompt). Never terminate it
+                    // unless --force was given.
+                    unsafe { WaitForSingleObject(h, 250) };
                     unsafe { CloseHandle(h) };
                     return true;
                 }

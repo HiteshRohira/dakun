@@ -160,7 +160,7 @@ Needs ffmpeg on PATH or in `~/.dakun/tools`. `dakun env ensure ffmpeg` downloads
 | `kill` | `sys kill <pid\|:port\|name> [--force]` | Terminate by pid, listening port, or name. On Windows, a process that ignores the graceful close (console apps such as dev servers) is then terminated | 3.32 ms (by pid) |
 | `du` | `sys du [dir] [--top 20]` | Size breakdown of a directory's children (bytes plus a readable size) | 3.40 ms |
 | `info` | `sys info` | OS, version, arch, CPU, cores, RAM, hostname | 3.38 ms |
-| `settings` | `sys settings <domain> [key]` | macOS defaults, or Windows registry | ext: 10.2 ms |
+| `settings` | `sys settings <domain> [key]` | macOS defaults, or Windows registry (domain = key path, key = value name); both return `{domain, key, value}` | ext: 10.2 ms |
 | `doctor` | `sys doctor` | Alias of `env doctor` | 3.68 ms |
 
 ### `net`: HTTP, servers, readiness, CDP

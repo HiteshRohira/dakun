@@ -100,6 +100,7 @@ case "$(uname -s)" in
     t psfind   sh -c "\"$D\" sys ps --match sleep --args --minify | grep -q '\"pid\":$S,'"
     t killname env D="$D" K="sleep 3017" sh -c '"$D" sys kill "$K" --minify | grep -q "killed_pids\":\[[0-9]"'
     sleep 3018 &
+    sleep 0.2
     t killshell sh -c "\"$D\" sys kill \"sleep 3018\" --minify | grep -q 'killed_pids\":\\[[0-9]'"
     ;;
 esac

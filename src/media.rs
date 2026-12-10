@@ -141,7 +141,12 @@ fn cmd_frames(args: &Args) -> Result<(), String> {
     let out_dir = args
         .opt("out")
         .map(PathBuf::from)
-        .unwrap_or_else(|| crate::cli::temp_dir().join("dakun_frames"));
+        .unwrap_or_else(|| {
+            #[cfg(windows)]
+            return crate::cli::temp_dir().join("dakun_frames");
+            #[cfg(not(windows))]
+            return std::path::PathBuf::from("/tmp/dakun_frames");
+        });
     std::fs::create_dir_all(&out_dir).map_err(|e| format!("cannot create frame dir: {e}"))?;
 
     let mut extracted: Vec<String> = Vec::new();
