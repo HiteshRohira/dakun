@@ -25,7 +25,7 @@ jobs:
           - { target: x86_64-unknown-linux-musl, os: ubuntu-latest,    kind: linux,   test: true }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, kind: linux,  test: true }
           - { target: x86_64-pc-windows-msvc,    os: windows-latest,   kind: windows, test: true }
-          - { target: aarch64-pc-windows-msvc,   os: windows-latest,   kind: windows, test: false }
+          - { target: aarch64-pc-windows-msvc,   os: windows-11-arm,   kind: windows, test: true }
     steps:
       - uses: actions/checkout@v4
 
@@ -49,15 +49,14 @@ jobs:
             mkdir -p out && cp target/${{ matrix.target }}/release/dakun out/dakun'
           sudo chown -R "$(id -u)" out target
 
-      # Windows: static CRT so there is no VC++ redistributable dependency.
+      # Windows: ultra-compact build (build-std + optimize_for_size, zero VC++ redist dependency, links OS UCRT math only).
       - name: Build (Windows)
         if: matrix.kind == 'windows'
         shell: bash
-        env:
-          RUSTFLAGS: -C target-feature=+crt-static
         run: |
           rustup target add ${{ matrix.target }}
-          cargo build --release --target ${{ matrix.target }}
+          rustup component add rust-src
+          TARGET=${{ matrix.target }} ./scripts/build-tiny.sh
           mkdir -p out && cp target/${{ matrix.target }}/release/dakun.exe out/dakun.exe
 
       - name: Smoke test

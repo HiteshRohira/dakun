@@ -7,7 +7,7 @@ use crate::cli::{Args, print_json, read_input_string};
 use crate::json::Value;
 use crate::net;
 use crate::sys;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, target_os = "windows")))]
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -114,7 +114,17 @@ fn run_one_cmd(cmd_slice: &[String]) -> Result<i32, String> {
         };
         Ok(child.wait())
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    {
+        let mut child = if cmd_slice.len() == 1 && cmd_slice[0].contains(' ') {
+            crate::winapi::WinChild::spawn_shell(&cmd_slice[0], false)?
+        } else {
+            let refs: Vec<&str> = cmd_slice[1..].iter().map(|s| s.as_str()).collect();
+            crate::winapi::WinChild::spawn(&cmd_slice[0], &refs, false)?
+        };
+        Ok(child.wait())
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
     {
         let status = if cmd_slice.len() == 1 && cmd_slice[0].contains(' ') {
             spawn_shell(&cmd_slice[0])
@@ -133,7 +143,7 @@ fn run_one_cmd(cmd_slice: &[String]) -> Result<i32, String> {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, target_os = "windows")))]
 fn spawn_shell(cmdline: &str) -> Command {
     let mut c = Command::new("cmd.exe");
     c.args(["/C", cmdline]);
@@ -180,7 +190,9 @@ pub fn cmd_run(raw: &[String]) -> Result<(), String> {
         let mut server = start_child(cmd_slice, true)?;
         #[cfg(unix)]
         let srv_pid = server.pid as u32;
-        #[cfg(not(unix))]
+        #[cfg(target_os = "windows")]
+        let srv_pid = server.pid;
+        #[cfg(not(any(unix, target_os = "windows")))]
         let srv_pid = server.id();
         let ready_res = wait_until_ready_or_exit(wait_target, wait_timeout_sec, &mut server);
         if let Err(e) = ready_res {
@@ -192,7 +204,9 @@ pub fn cmd_run(raw: &[String]) -> Result<(), String> {
         let then_result = if let Some(then_cmd) = args.opt("then") {
             #[cfg(unix)]
             let child = crate::cli::UnixChild::spawn("/bin/sh", &["-c", then_cmd], true)?;
-            #[cfg(not(unix))]
+            #[cfg(target_os = "windows")]
+            let child = crate::winapi::WinChild::spawn_shell(then_cmd, true)?;
+            #[cfg(not(any(unix, target_os = "windows")))]
             let child = {
                 let mut tc = spawn_shell(then_cmd);
                 tc.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -284,7 +298,17 @@ fn start_child(cmd_slice: &[String], silence_stdio: bool) -> Result<crate::cli::
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(target_os = "windows")]
+fn start_child(cmd_slice: &[String], silence_stdio: bool) -> Result<crate::winapi::WinChild, String> {
+    if cmd_slice.len() == 1 && cmd_slice[0].contains(' ') {
+        crate::winapi::WinChild::spawn_shell(&cmd_slice[0], !silence_stdio)
+    } else {
+        let refs: Vec<&str> = cmd_slice[1..].iter().map(|s| s.as_str()).collect();
+        crate::winapi::WinChild::spawn(&cmd_slice[0], &refs, !silence_stdio)
+    }
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
 fn start_child(cmd_slice: &[String], silence_stdio: bool) -> Result<Child, String> {
     let mut cmd = if cmd_slice.len() == 1 && cmd_slice[0].contains(' ') {
         spawn_shell(&cmd_slice[0])
@@ -323,7 +347,28 @@ fn wait_until_ready_or_exit(target: &str, timeout_sec: u64, server: &mut crate::
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(target_os = "windows")]
+fn wait_until_ready_or_exit(target: &str, timeout_sec: u64, server: &mut crate::winapi::WinChild) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(timeout_sec.max(1));
+    let mut sleep_ms = 20u64;
+    loop {
+        if let Some(code) = server.try_wait() {
+            return Err(format!(
+                "server exited prematurely (code {code}) before '{target}' became ready"
+            ));
+        }
+        if net::probe_ready_once(target) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("timed out after {timeout_sec}s waiting for '{target}'"));
+        }
+        crate::cli::sleep_ms(sleep_ms);
+        sleep_ms = (sleep_ms * 2).min(150);
+    }
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
 fn wait_until_ready_or_exit(target: &str, timeout_sec: u64, server: &mut Child) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(timeout_sec.max(1));
     let mut sleep_ms = 20u64;
@@ -387,7 +432,25 @@ fn wait_with_timeout(mut child: crate::cli::UnixChild, timeout_sec: u64) -> Resu
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(any(target_os = "windows", test))]
+fn clamp_timeout_ms(timeout_sec: u64) -> u32 {
+    // WaitForSingleObject treats u32::MAX (0xFFFF_FFFF) as INFINITE; clamp to u32::MAX - 1.
+    (timeout_sec.max(1).saturating_mul(1000)).min((u32::MAX - 1) as u64) as u32
+}
+
+#[cfg(target_os = "windows")]
+fn wait_with_timeout(child: crate::winapi::WinChild, timeout_sec: u64) -> Result<(i32, bool, String, String), String> {
+    let ms = clamp_timeout_ms(timeout_sec);
+    let (code, timed_out, out_bytes, err_bytes) = child.capture_output(Some(ms));
+    Ok((
+        code,
+        timed_out,
+        String::from_utf8_lossy(&out_bytes).into_owned(),
+        String::from_utf8_lossy(&err_bytes).into_owned(),
+    ))
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
 fn wait_with_timeout(mut child: Child, timeout_sec: u64) -> Result<(i32, bool, String, String), String> {
     let deadline = Instant::now() + Duration::from_secs(timeout_sec.max(1));
     let mut out_pipe = child.stdout.take();
@@ -445,7 +508,15 @@ fn kill_child(child: &mut crate::cli::UnixChild) {
     let _ = child.wait();
 }
 
-#[cfg(not(unix))]
+#[cfg(target_os = "windows")]
+fn kill_child(child: &mut crate::winapi::WinChild) {
+    crate::winapi::kill_process_tree(child.pid);
+    child.terminate();
+    child.close_pipes();
+    let _ = child.wait();
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
 fn kill_child(child: &mut Child) {
     let pid = child.id();
     let _ = Command::new("taskkill")
@@ -580,4 +651,18 @@ fn normalize_log_signature(line: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeout_clamp_never_returns_infinite() {
+        assert_eq!(clamp_timeout_ms(0), 1000);
+        assert_eq!(clamp_timeout_ms(5), 5000);
+        assert_eq!(clamp_timeout_ms(u32::MAX as u64), u32::MAX - 1);
+        assert_eq!(clamp_timeout_ms(u64::MAX), u32::MAX - 1);
+        assert_ne!(clamp_timeout_ms(u64::MAX), 0xFFFF_FFFF);
+    }
 }

@@ -1,6 +1,7 @@
 //! dakun: Ultra-small, ultra-fast cross-platform utility CLI built for AI agents.
 
-#![cfg_attr(unix, no_main)]
+#![cfg_attr(all(any(unix, windows), not(test)), no_main)]
+#![cfg_attr(test, allow(dead_code, unused_imports))]
 
 mod binutil;
 mod cli;
@@ -8,6 +9,8 @@ mod crypto;
 mod data;
 #[cfg(target_os = "macos")]
 mod dylib;
+#[cfg(target_os = "windows")]
+mod winapi;
 mod envmgr;
 mod img;
 mod json;
@@ -56,7 +59,7 @@ const LIST_COMPACT: &[u8] = concat!(
 )
 .as_bytes();
 
-#[cfg(unix)]
+#[cfg(all(unix, not(test)))]
 #[unsafe(no_mangle)]
 pub extern "C" fn main(argc: i32, argv: *const *const std::ffi::c_char) -> i32 {
     if argc <= 1 {
@@ -91,7 +94,42 @@ pub extern "C" fn main(argc: i32, argv: *const *const std::ffi::c_char) -> i32 {
     run_app(&raw)
 }
 
-#[cfg(not(unix))]
+#[cfg(all(windows, dakun_no_crt))]
+#[used]
+#[unsafe(no_mangle)]
+static _fltused: i32 = 0;
+
+#[cfg(all(windows, dakun_no_crt))]
+#[unsafe(no_mangle)]
+pub extern "system" fn dakun_entry() -> ! {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ExitProcess(code: u32) -> !;
+    }
+    let code = main();
+    unsafe { ExitProcess(code as u32) }
+}
+
+#[cfg(all(windows, not(test)))]
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    let raw = winapi::cmdline_args();
+    if raw.is_empty() || matches!(raw[0].as_str(), "-h" | "--help" | "help") {
+        write_stdout_bytes(HELP_TEXT);
+        return 0;
+    }
+    if matches!(raw[0].as_str(), "-V" | "--version" | "version") {
+        write_stdout_bytes(VERSION_LINE);
+        return 0;
+    }
+    if matches!(raw[0].as_str(), "list" | "schema") && raw.len() == 2 && raw[1] == "--minify" {
+        write_stdout_bytes(LIST_COMPACT);
+        return 0;
+    }
+    run_app(&raw)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     if raw.is_empty() || matches!(raw[0].as_str(), "-h" | "--help" | "help") {

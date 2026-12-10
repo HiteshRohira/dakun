@@ -6,7 +6,7 @@ description = "Ultra-small, ultra-fast cross-platform utility CLI built for AI a
 
 [dependencies]
 
-[target.'cfg(not(target_os = "macos"))'.dependencies]
+[target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 miniz_oxide = "0.9"
 native-tls = "0.2"
@@ -21,3 +21,6 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(dakun_no_crt)'] }

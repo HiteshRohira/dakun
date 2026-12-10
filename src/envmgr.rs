@@ -48,10 +48,12 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
 }
 
 pub fn dakun_tools_dir() -> PathBuf {
-    let home = crate::cli::env_var("HOME")
-        .or_else(|| crate::cli::env_var("USERPROFILE"))
-        .unwrap_or_else(|| ".".to_string());
-    PathBuf::from(home).join(".dakun").join("tools")
+    let home = crate::cli::env_var_nonempty("HOME")
+        .or_else(|| crate::cli::env_var_nonempty("USERPROFILE"))
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".dakun").join("tools")
 }
 
 pub fn dakun_bin_dir() -> PathBuf {
@@ -67,7 +69,12 @@ pub fn resolve_tool(name: &str) -> Option<String> {
 
 fn resolve_tool_with_path(name: &str, path_var: Option<&str>) -> Option<String> {
     let exe_names: Vec<String> = if cfg!(target_os = "windows") {
-        vec![format!("{name}.exe"), format!("{name}.cmd"), name.to_string()]
+        vec![
+            format!("{name}.exe"),
+            format!("{name}.cmd"),
+            format!("{name}.bat"),
+            name.to_string(),
+        ]
     } else {
         vec![name.to_string()]
     };
@@ -90,7 +97,8 @@ fn resolve_tool_with_path(name: &str, path_var: Option<&str>) -> Option<String> 
     // 2. Check PATH
     if let Some(path_var) = path_var {
         let sep = if cfg!(target_os = "windows") { ';' } else { ':' };
-        for dir in path_var.split(sep) {
+        for raw_dir in path_var.split(sep) {
+            let dir = raw_dir.trim().trim_matches('"');
             if dir.is_empty() {
                 continue;
             }
@@ -120,7 +128,7 @@ fn resolve_tool_with_path(name: &str, path_var: Option<&str>) -> Option<String> 
     }
     #[cfg(target_os = "windows")]
     {
-        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        if let Some(local_app) = crate::cli::env_var_nonempty("LOCALAPPDATA") {
             let winget_links = PathBuf::from(&local_app).join("Microsoft\\WinGet\\Links");
             for en in &exe_names {
                 let p = winget_links.join(en);
@@ -139,28 +147,170 @@ fn find_exe_recursive(dir: &Path, names: &[String], depth: usize) -> Option<Path
         return None;
     }
     let rd = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<(usize, PathBuf)> = None;
+    let mut subdirs: Vec<PathBuf> = Vec::new();
     for entry in rd.flatten() {
         let p = entry.path();
         if p.is_file() {
             if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-                if names.iter().any(|n| n.eq_ignore_ascii_case(fname)) {
-                    return Some(p);
+                if let Some(rank) = names.iter().position(|n| n.eq_ignore_ascii_case(fname)) {
+                    if best.as_ref().is_none_or(|(r, _)| rank < *r) {
+                        best = Some((rank, p));
+                    }
                 }
             }
         } else if p.is_dir() {
-            if let Some(found) = find_exe_recursive(&p, names, depth - 1) {
-                return Some(found);
-            }
+            subdirs.push(p);
+        }
+    }
+    if let Some((_, p)) = best {
+        return Some(p);
+    }
+    for sub in subdirs {
+        if let Some(found) = find_exe_recursive(&sub, names, depth - 1) {
+            return Some(found);
         }
     }
     None
 }
 
+/// Batch-resolve a list of tools scanning each PATH/cache directory once (avoids ~1,000+ stat calls on Windows).
+/// Within each directory, ranks `.exe`, then `.cmd`, then `.bat`, then the bare name — matching `resolve_tool_with_path`.
+fn resolve_many_tools(tools: &[&str], path_var: Option<&str>) -> Vec<Option<String>> {
+    let mut results: Vec<Option<String>> = vec![None; tools.len()];
+    let mut remaining = tools.len();
+
+    let scan_dir = |dir: &Path, skip_py_stub: bool, results: &mut [Option<String>], remaining: &mut usize| {
+        if *remaining == 0 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut best: Vec<Option<(u8, String)>> = vec![None; tools.len()];
+        for ent in rd.flatten() {
+            let fname_os = ent.file_name();
+            let Some(fname) = fname_os.to_str() else {
+                continue;
+            };
+            #[cfg(target_os = "windows")]
+            let (stem, rank): (&str, u8) = {
+                let b = fname.as_bytes();
+                if b.len() > 4 && b[b.len() - 4..].eq_ignore_ascii_case(b".exe") {
+                    (&fname[..b.len() - 4], 0)
+                } else if b.len() > 4 && b[b.len() - 4..].eq_ignore_ascii_case(b".cmd") {
+                    (&fname[..b.len() - 4], 1)
+                } else if b.len() > 4 && b[b.len() - 4..].eq_ignore_ascii_case(b".bat") {
+                    (&fname[..b.len() - 4], 2)
+                } else {
+                    (fname, 3)
+                }
+            };
+            #[cfg(not(target_os = "windows"))]
+            let rank: u8 = 0;
+
+            for (idx, &tool) in tools.iter().enumerate() {
+                if results[idx].is_some() {
+                    continue;
+                }
+                if skip_py_stub && matches!(tool, "python" | "python3") {
+                    continue;
+                }
+                if best[idx].as_ref().is_some_and(|(r, _)| *r <= rank) {
+                    continue;
+                }
+                #[cfg(target_os = "windows")]
+                let matched = stem.eq_ignore_ascii_case(tool);
+                #[cfg(not(target_os = "windows"))]
+                let matched = fname == tool;
+                if matched && ent.path().is_file() {
+                    best[idx] = Some((rank, ent.path().to_string_lossy().into_owned()));
+                }
+            }
+        }
+        for (idx, slot) in best.into_iter().enumerate() {
+            if let Some((_, path)) = slot {
+                results[idx] = Some(path);
+                *remaining -= 1;
+            }
+        }
+    };
+
+    // 1. Check ~/.dakun/tools/bin and ~/.dakun/tools/<name>
+    scan_dir(&dakun_bin_dir(), false, &mut results, &mut remaining);
+    let tools_dir = dakun_tools_dir();
+    if tools_dir.is_dir() && remaining > 0 {
+        for (idx, &tool) in tools.iter().enumerate() {
+            if results[idx].is_some() {
+                continue;
+            }
+            let sub = tools_dir.join(tool);
+            if sub.is_dir() {
+                let exe_names: Vec<String> = if cfg!(target_os = "windows") {
+                    vec![
+                        format!("{tool}.exe"),
+                        format!("{tool}.cmd"),
+                        format!("{tool}.bat"),
+                        tool.to_string(),
+                    ]
+                } else {
+                    vec![tool.to_string()]
+                };
+                if let Some(found) = find_exe_recursive(&sub, &exe_names, 4) {
+                    results[idx] = Some(found.to_string_lossy().into_owned());
+                    remaining -= 1;
+                }
+            }
+        }
+    }
+
+    // 2. Scan each unique PATH directory once
+    if let Some(pv) = path_var {
+        let sep = if cfg!(target_os = "windows") { ';' } else { ':' };
+        let mut seen: Vec<String> = Vec::new();
+        for raw_dir in pv.split(sep) {
+            if remaining == 0 {
+                break;
+            }
+            let dir = raw_dir.trim().trim_matches('"');
+            if dir.is_empty() {
+                continue;
+            }
+            let key = if cfg!(target_os = "windows") {
+                dir.to_ascii_lowercase()
+            } else {
+                dir.to_string()
+            };
+            if seen.contains(&key) {
+                continue;
+            }
+            let skip_py = cfg!(target_os = "windows") && key.contains("windowsapps");
+            seen.push(key);
+            scan_dir(Path::new(dir), skip_py, &mut results, &mut remaining);
+        }
+    }
+
+    // 3. Common fallback locations
+    #[cfg(target_os = "macos")]
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+        scan_dir(Path::new(dir), false, &mut results, &mut remaining);
+    }
+    #[cfg(target_os = "windows")]
+    if remaining > 0 {
+        if let Some(local_app) = crate::cli::env_var_nonempty("LOCALAPPDATA") {
+            let winget_links = PathBuf::from(&local_app).join("Microsoft\\WinGet\\Links");
+            scan_dir(&winget_links, false, &mut results, &mut remaining);
+        }
+    }
+
+    results
+}
+
 fn cmd_list(args: &Args) -> Result<(), String> {
     let path_var = crate::cli::env_var("PATH");
+    let resolved_all = resolve_many_tools(MANAGED_TOOLS, path_var.as_deref());
     let mut rows = Vec::new();
-    for &t in MANAGED_TOOLS {
-        let resolved = resolve_tool_with_path(t, path_var.as_deref());
+    for (&t, resolved) in MANAGED_TOOLS.iter().zip(resolved_all.into_iter()) {
         let source = match &resolved {
             Some(p) if p.contains(".dakun") => "dakun-cache",
             Some(_) => "system",
@@ -244,6 +394,8 @@ fn cmd_ensure(args: &Args) -> Result<(), String> {
         ("rg", "macos", "aarch64") => Some("https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-aarch64-apple-darwin.tar.gz"),
         ("rg", "macos", "x86_64") => Some("https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-x86_64-apple-darwin.tar.gz"),
         ("rg", "windows", "x86_64") => Some("https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-x86_64-pc-windows-msvc.zip"),
+        ("sqlite3", "windows", "x86_64") => Some("https://www.sqlite.org/2026/sqlite-tools-win-x64-3550000.zip"),
+        ("sqlite3", "windows", "aarch64") => Some("https://www.sqlite.org/2026/sqlite-tools-win-arm64-3550000.zip"),
         _ => None,
     };
 
@@ -335,10 +487,11 @@ fn cmd_ensure(args: &Args) -> Result<(), String> {
 
 pub fn cmd_doctor(args: &Args) -> Result<(), String> {
     let path_var = crate::cli::env_var("PATH");
+    let resolved_all = resolve_many_tools(MANAGED_TOOLS, path_var.as_deref());
     let mut available = Vec::new();
     let mut missing = Vec::new();
-    for &t in MANAGED_TOOLS {
-        if let Some(p) = resolve_tool_with_path(t, path_var.as_deref()) {
+    for (&t, resolved) in MANAGED_TOOLS.iter().zip(resolved_all.into_iter()) {
+        if let Some(p) = resolved {
             available.push(Value::obj(vec![
                 ("tool", Value::str_val(t)),
                 ("path", Value::str_val(p)),
@@ -352,7 +505,7 @@ pub fn cmd_doctor(args: &Args) -> Result<(), String> {
     let mut warnings = Vec::new();
     #[cfg(target_os = "windows")]
     {
-        if let Ok(path_var) = std::env::var("PATH") {
+        if let Some(path_var) = crate::cli::env_var("PATH") {
             if path_var.to_ascii_lowercase().contains("windowsapps") {
                 warnings.push(Value::str_val("WindowsApps alias folder is in PATH (watch out for Store python stub)"));
             }
@@ -451,4 +604,57 @@ fn parse_dotenv_file(path: &str) -> Result<Vec<(String, String, usize)>, String>
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_many_tools_matches_resolve_tool_ranking() {
+        let dir = std::env::temp_dir().join(format!("dakun_tool_rank_{}", crate::cli::get_pid()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Case 1: bare `x`, `x.cmd`, and `x.ps1`
+        std::fs::write(dir.join("x"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(dir.join("x.cmd"), b"@echo off\r\n").unwrap();
+        std::fs::write(dir.join("x.ps1"), b"Write-Host ok\r\n").unwrap();
+
+        // Case 2: bare `y`, `y.bat`, `y.ps1`
+        std::fs::write(dir.join("y"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(dir.join("y.bat"), b"@echo off\r\n").unwrap();
+        std::fs::write(dir.join("y.ps1"), b"Write-Host ok\r\n").unwrap();
+
+        // Case 3: bare `z`, `z.bat`, `z.cmd`, `z.exe`
+        std::fs::write(dir.join("z"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(dir.join("z.bat"), b"@echo off\r\n").unwrap();
+        std::fs::write(dir.join("z.cmd"), b"@echo off\r\n").unwrap();
+        std::fs::write(dir.join("z.exe"), b"MZ").unwrap();
+
+        let pv = dir.to_string_lossy().into_owned();
+        let many = resolve_many_tools(&["x", "y", "z"], Some(&pv));
+        let wx = resolve_tool_with_path("x", Some(&pv));
+        let wy = resolve_tool_with_path("y", Some(&pv));
+        let wz = resolve_tool_with_path("z", Some(&pv));
+
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(many[0], wx, "resolve_many_tools and resolve_tool_with_path disagree for x");
+        assert_eq!(many[1], wy, "resolve_many_tools and resolve_tool_with_path disagree for y");
+        assert_eq!(many[2], wz, "resolve_many_tools and resolve_tool_with_path disagree for z");
+
+        #[cfg(target_os = "windows")]
+        {
+            assert!(wx.as_deref().unwrap().ends_with("x.cmd"), "got {wx:?}");
+            assert!(wy.as_deref().unwrap().ends_with("y.bat"), "got {wy:?}");
+            assert!(wz.as_deref().unwrap().ends_with("z.exe"), "got {wz:?}");
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert!(wx.as_deref().unwrap().ends_with("/x"), "got {wx:?}");
+            assert!(wy.as_deref().unwrap().ends_with("/y"), "got {wy:?}");
+            assert!(wz.as_deref().unwrap().ends_with("/z"), "got {wz:?}");
+        }
+    }
 }

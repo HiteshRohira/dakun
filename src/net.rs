@@ -5,7 +5,7 @@
 use crate::cli::{Args, print_json, write_stdout_bytes};
 use crate::crypto::base64_encode;
 use crate::json::{self, Value};
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 use native_tls::TlsConnector;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
@@ -106,6 +106,17 @@ pub fn http_request(
                 follow_redirects,
             );
         }
+        #[cfg(target_os = "windows")]
+        if current_url.starts_with("https://") {
+            return crate::winapi::winhttp_request(
+                method,
+                &current_url,
+                extra_headers,
+                body,
+                timeout_sec,
+                follow_redirects,
+            );
+        }
         let resp = http_request_once(method, &current_url, extra_headers, body, timeout_sec)?;
         if follow_redirects && matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
             if let Some(loc) = resp.header("location") {
@@ -172,7 +183,7 @@ fn http_request_once(
     let ttfb_ms;
 
     if https {
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             let t_tls = Instant::now();
             let connector = TlsConnector::new().map_err(|e| format!("TLS init error: {e}"))?;
@@ -198,6 +209,11 @@ fn http_request_once(
         {
             let _ = stream;
             return crate::dylib::curl_https_request(method, url, extra_headers, body, timeout_sec, false);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = stream;
+            return crate::winapi::winhttp_request(method, url, extra_headers, body, timeout_sec, false);
         }
     } else {
         tls_ms = 0.0;
@@ -550,7 +566,9 @@ fn cmd_serve(args: &Args) -> Result<(), String> {
         let root_c = Arc::clone(&root);
         #[cfg(unix)]
         spawn_http_handler(stream, root_c);
-        #[cfg(not(unix))]
+        #[cfg(target_os = "windows")]
+        crate::winapi::spawn_detached(move || handle_http_static(stream, &root_c));
+        #[cfg(not(any(unix, target_os = "windows")))]
         std::thread::spawn(move || handle_http_static(stream, &root_c));
     }
     Ok(())

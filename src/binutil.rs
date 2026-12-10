@@ -39,7 +39,11 @@ fn raw_inflate(raw: &[u8]) -> Result<Vec<u8>, String> {
     {
         crate::dylib::zlib_inflate(raw, -15)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        crate::winapi::raw_inflate(raw)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         miniz_oxide::inflate::decompress_to_vec(raw).map_err(|e| format!("inflate failed: {e:?}"))
     }
@@ -50,7 +54,11 @@ fn raw_deflate(content: &[u8]) -> Vec<u8> {
     {
         crate::dylib::zlib_deflate(content, 6, -15).unwrap_or_else(|_| content.to_vec())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        crate::winapi::raw_deflate(content)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         miniz_oxide::deflate::compress_to_vec(content, 6)
     }
@@ -603,6 +611,10 @@ fn cmd_binary_info(args: &Args) -> Result<(), String> {
             pairs.push(("format", Value::str_val("PE")));
             pairs.push(("arch", Value::str_val(arch)));
             pairs.push(("sections", Value::Array(sections)));
+            let libs = parse_pe_imports(&data, pe_off, opt_size, num_sections);
+            if !libs.is_empty() {
+                pairs.push(("linked_libs", Value::Array(libs.into_iter().map(Value::String).collect())));
+            }
         } else {
             pairs.push(("format", Value::str_val("MZ/DOS")));
         }
@@ -769,6 +781,78 @@ fn push_if_match(out: &mut Vec<String>, s: &str, filter: Option<&str>, limit: us
     out.push(s.to_string());
 }
 
+/// Zero-subprocess in-memory PE Import Directory parser (extracts linked DLL names for PE32 and PE32+).
+fn parse_pe_imports(data: &[u8], pe_off: usize, opt_size: usize, num_sections: usize) -> Vec<String> {
+    let opt_off = pe_off + 24;
+    if opt_off + 2 > data.len() {
+        return Vec::new();
+    }
+    let magic = u16::from_le_bytes([data[opt_off], data[opt_off + 1]]);
+    let import_dd_rel = match magic {
+        0x10b => 96 + 8,  // PE32
+        0x20b => 112 + 8, // PE32+
+        _ => return Vec::new(),
+    };
+    if opt_size < import_dd_rel + 8 || opt_off + import_dd_rel + 8 > data.len() {
+        return Vec::new();
+    }
+    let imp_rva = u32::from_le_bytes([
+        data[opt_off + import_dd_rel],
+        data[opt_off + import_dd_rel + 1],
+        data[opt_off + import_dd_rel + 2],
+        data[opt_off + import_dd_rel + 3],
+    ]) as usize;
+    if imp_rva == 0 {
+        return Vec::new();
+    }
+    let sec_start = opt_off + opt_size;
+    let rva_to_off = |rva: usize| -> Option<usize> {
+        for s in 0..num_sections {
+            let off = sec_start + s * 40;
+            if off + 40 > data.len() {
+                break;
+            }
+            let vaddr = u32::from_le_bytes([data[off + 12], data[off + 13], data[off + 14], data[off + 15]]) as usize;
+            let rsize = u32::from_le_bytes([data[off + 16], data[off + 17], data[off + 18], data[off + 19]]) as usize;
+            let rptr = u32::from_le_bytes([data[off + 20], data[off + 21], data[off + 22], data[off + 23]]) as usize;
+            if rva >= vaddr && rva - vaddr < rsize {
+                let file_off = rptr.saturating_add(rva - vaddr);
+                if file_off < data.len() {
+                    return Some(file_off);
+                }
+            }
+        }
+        None
+    };
+
+    let Some(mut desc) = rva_to_off(imp_rva) else {
+        return Vec::new();
+    };
+    let mut libs = Vec::new();
+    for _ in 0..256 {
+        if desc + 20 > data.len() {
+            break;
+        }
+        let name_rva = u32::from_le_bytes([data[desc + 12], data[desc + 13], data[desc + 14], data[desc + 15]]) as usize;
+        let first_thunk = u32::from_le_bytes([data[desc + 16], data[desc + 17], data[desc + 18], data[desc + 19]]);
+        if name_rva == 0 && first_thunk == 0 {
+            break;
+        }
+        if let Some(noff) = rva_to_off(name_rva) {
+            let tail = &data[noff..data.len().min(noff + 256)];
+            let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+            if end > 0 {
+                let name = String::from_utf8_lossy(&tail[..end]).into_owned();
+                if !libs.contains(&name) {
+                    libs.push(name);
+                }
+            }
+        }
+        desc += 20;
+    }
+    libs
+}
+
 /// Zero-subprocess in-memory Mach-O LC_LOAD_DYLIB parser (handles 64-bit, 32-bit, and fat slices).
 fn parse_macho_dylibs(data: &[u8]) -> Vec<String> {
     if data.len() < 32 {
@@ -882,20 +966,21 @@ fn cmd_sign(args: &Args) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let ps_cmd = format!(
-            "$s = Get-AuthenticodeSignature -LiteralPath '{}'; @{{ status=$s.Status.ToString(); subject=$s.SignerCertificate.Subject; issuer=$s.SignerCertificate.Issuer }} | ConvertTo-Json -Compress",
-            path.replace('\'', "''")
-        );
-        let (_, stdout, stderr) = run_cmd_capture(
-            "powershell.exe",
-            &["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_cmd],
-        )?;
+        if !std::path::Path::new(path).exists() {
+            return Err(format!("file not found: '{path}'"));
+        }
+        let (signed, status, subject, issuer) = crate::winapi::verify_authenticode(path)?;
         let motw = std::fs::read_to_string(format!("{path}:Zone.Identifier")).ok();
-        let sig = json::parse(stdout.trim()).unwrap_or_else(|_| Value::str_val(stderr.trim()));
+        let sig = Value::obj(vec![
+            ("status", Value::str_val(status)),
+            ("subject", subject.map(Value::String).unwrap_or(Value::Null)),
+            ("issuer", issuer.map(Value::String).unwrap_or(Value::Null)),
+        ]);
         print_json(
             &Value::obj(vec![
                 ("path", Value::str_val(path)),
                 ("os", Value::str_val("windows")),
+                ("signed", Value::Bool(signed)),
                 ("signature", sig),
                 ("zone_identifier", motw.map(Value::String).unwrap_or(Value::Null)),
             ]),
@@ -914,5 +999,58 @@ fn cmd_sign(args: &Args) -> Result<(), String> {
             !args.has("minify"),
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_pe_imports_ignores_virtual_tail_rvas() {
+        // Minimal synthetic PE32+ image:
+        // pe_off = 0x80, opt_off = 0x98, opt_size = 0xF0, sec_start = 0x188 (2 sections = 80 bytes -> 0x1D8)
+        // Section 0: vaddr=0x1000, vsize=0x2000, rsize=0x200, rptr=0x200 (raw file range 0x200..0x400)
+        // Section 1: vaddr=0x3000, vsize=0x200,  rsize=0x200, rptr=0x400 (raw file range 0x400..0x600)
+        // At file 0x400 (section 1) we place "BOGUS.DLL\0".
+        // Import descriptor 0 at RVA 0x1000 -> name_rva 0x1080 (in raw range -> "REAL.DLL\0").
+        // Import descriptor 1 at RVA 0x1014 -> name_rva 0x1200 (in section 0's virtual tail:
+        //   0x1200 - 0x1000 == 0x200 == rsize; buggy rsize.max(vsize) would map to 0x400 = "BOGUS.DLL").
+        let mut data = vec![0u8; 0x600];
+        let pe_off = 0x80usize;
+        let opt_off = pe_off + 24;
+        let opt_size = 0xF0usize;
+        data[opt_off..opt_off + 2].copy_from_slice(&0x20bu16.to_le_bytes()); // PE32+
+        // Import data directory at opt_off + 112 + 8 = opt_off + 120
+        data[opt_off + 120..opt_off + 124].copy_from_slice(&0x1000u32.to_le_bytes());
+
+        let sec_start = opt_off + opt_size;
+        // Section 0
+        data[sec_start + 8..sec_start + 12].copy_from_slice(&0x2000u32.to_le_bytes()); // vsize
+        data[sec_start + 12..sec_start + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // vaddr
+        data[sec_start + 16..sec_start + 20].copy_from_slice(&0x200u32.to_le_bytes()); // rsize
+        data[sec_start + 20..sec_start + 24].copy_from_slice(&0x200u32.to_le_bytes()); // rptr
+        // Section 1
+        let sec1 = sec_start + 40;
+        data[sec1 + 8..sec1 + 12].copy_from_slice(&0x200u32.to_le_bytes());
+        data[sec1 + 12..sec1 + 16].copy_from_slice(&0x3000u32.to_le_bytes());
+        data[sec1 + 16..sec1 + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        data[sec1 + 20..sec1 + 24].copy_from_slice(&0x400u32.to_le_bytes());
+
+        // Import descriptor 0 at file 0x200 (RVA 0x1000)
+        data[0x200 + 12..0x200 + 16].copy_from_slice(&0x1080u32.to_le_bytes());
+        data[0x200 + 16..0x200 + 20].copy_from_slice(&0x1050u32.to_le_bytes());
+        // Import descriptor 1 at file 0x214 (RVA 0x1014): name_rva in virtual tail (0x1200)
+        data[0x214 + 12..0x214 + 16].copy_from_slice(&0x1200u32.to_le_bytes());
+        data[0x214 + 16..0x214 + 20].copy_from_slice(&0x1060u32.to_le_bytes());
+        // Descriptor 2 at 0x228 is all zeros (terminator)
+
+        // Real DLL name at file 0x280 (RVA 0x1080)
+        data[0x280..0x289].copy_from_slice(b"REAL.DLL\0");
+        // Bogus DLL name at file 0x400 (start of section 1)
+        data[0x400..0x40A].copy_from_slice(b"BOGUS.DLL\0");
+
+        let libs = parse_pe_imports(&data, pe_off, opt_size, 2);
+        assert_eq!(libs, vec!["REAL.DLL".to_string()]);
     }
 }
