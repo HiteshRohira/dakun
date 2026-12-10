@@ -136,7 +136,7 @@ sh scripts/smoke.sh ./target/release/dakun   # cross-platform smoke test
 | `ports` | `sys ports [--port N]` | Listening TCP ports with pid and process | ext: 35.3 ms |
 | `free-port` | `sys free-port [--raw]` | A free localhost TCP port | 3.33 ms |
 | `ps` | `sys ps [--match name] [--args] [--full] [--limit 100]` | Processes with pid, ppid, RSS, CPU, command line. `--match` compares the process name; `--args` also searches command lines; commands are cut at 160 chars unless `--full` | ext: 44.7 ms |
-| `kill` | `sys kill <pid\|:port\|name> [--force]` | Terminate by pid, listening port, or name | 3.32 ms (by pid) |
+| `kill` | `sys kill <pid\|:port\|name> [--force]` | Terminate by pid, listening port, or name. On Windows, a process that ignores the graceful close (console apps such as dev servers) is then terminated | 3.32 ms (by pid) |
 | `du` | `sys du [dir] [--top 20]` | Size breakdown of a directory's children (bytes plus a readable size) | 3.40 ms |
 | `info` | `sys info` | OS, version, arch, CPU, cores, RAM, hostname | 3.38 ms |
 | `settings` | `sys settings <domain> [key]` | macOS defaults, or Windows registry | ext: 10.2 ms |

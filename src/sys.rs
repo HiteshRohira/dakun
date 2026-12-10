@@ -307,6 +307,18 @@ fn cmd_ps(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+/// Windows: `taskkill` without /F only posts WM_CLOSE, which console processes (dev servers,
+/// node, python) ignore. Try the graceful close first, then terminate if the process survived.
+#[cfg(target_os = "windows")]
+fn windows_kill(pid: u64, force: bool) -> bool {
+    let p_str = pid.to_string();
+    let run = |args: &[&str]| run_cmd_capture("taskkill", args).map(|(c, _, _)| c == 0).unwrap_or(false);
+    if force {
+        return run(&["/PID", &p_str, "/F"]);
+    }
+    run(&["/PID", &p_str]) || run(&["/PID", &p_str, "/F"])
+}
+
 #[cfg(unix)]
 fn unix_kill(pid: u64, force: bool) -> bool {
     unsafe extern "C" {
@@ -331,13 +343,7 @@ pub fn kill_by_port(port: u16, force: bool) -> Result<Vec<u64>, String> {
         #[cfg(unix)]
         let ok = unix_kill(*pid, force);
         #[cfg(target_os = "windows")]
-        let ok = {
-            let p_str = pid.to_string();
-            let args: &[&str] = if force { &["/PID", &p_str, "/F"] } else { &["/PID", &p_str] };
-            run_cmd_capture("taskkill", args)
-                .map(|(c, _, _)| c == 0)
-                .unwrap_or(false)
-        };
+        let ok = windows_kill(*pid, force);
         if ok {
             killed.push(*pid);
         }
@@ -488,13 +494,7 @@ fn cmd_kill(args: &Args) -> Result<(), String> {
         #[cfg(unix)]
         let ok = unix_kill(*pid, force);
         #[cfg(target_os = "windows")]
-        let ok = {
-            let p_str = pid.to_string();
-            let args: &[&str] = if force { &["/PID", &p_str, "/F"] } else { &["/PID", &p_str] };
-            run_cmd_capture("taskkill", args)
-                .map(|(c, _, _)| c == 0)
-                .unwrap_or(false)
-        };
+        let ok = windows_kill(*pid, force);
         if ok {
             killed.push(Value::uint(*pid));
         }
