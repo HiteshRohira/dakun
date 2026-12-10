@@ -276,8 +276,59 @@ mod win_api {
         bottom: i32,
     }
 
+    #[repr(C)]
+    struct MONITORINFO {
+        cb_size: u32,
+        rc_monitor: RECT,
+        rc_work: RECT,
+        dw_flags: u32,
+    }
+
+    #[repr(C)]
+    struct BITMAPINFOHEADER {
+        bi_size: u32,
+        bi_width: i32,
+        bi_height: i32,
+        bi_planes: u16,
+        bi_bit_count: u16,
+        bi_compression: u32,
+        bi_size_image: u32,
+        bi_x_pels_per_meter: i32,
+        bi_y_pels_per_meter: i32,
+        bi_clr_used: u32,
+        bi_clr_important: u32,
+    }
+
+    #[repr(C)]
+    struct BITMAPINFO {
+        header: BITMAPINFOHEADER,
+        colors: [u32; 1],
+    }
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn CreateCompatibleDC(hdc: isize) -> isize;
+        fn CreateCompatibleBitmap(hdc: isize, w: i32, h: i32) -> isize;
+        fn SelectObject(hdc: isize, obj: isize) -> isize;
+        fn BitBlt(dst: isize, x: i32, y: i32, w: i32, h: i32, src: isize, sx: i32, sy: i32, rop: u32) -> i32;
+        fn GetDIBits(hdc: isize, hbm: isize, start: u32, lines: u32, bits: *mut u8, bmi: *mut BITMAPINFO, usage: u32) -> i32;
+        fn DeleteObject(obj: isize) -> i32;
+        fn DeleteDC(hdc: isize) -> i32;
+    }
+
     #[link(name = "user32")]
     unsafe extern "system" {
+        fn SetProcessDPIAware() -> i32;
+        fn GetSystemMetrics(index: i32) -> i32;
+        fn GetDC(hwnd: isize) -> isize;
+        fn ReleaseDC(hwnd: isize, hdc: isize) -> i32;
+        fn EnumDisplayMonitors(
+            hdc: isize,
+            clip: *const RECT,
+            cb: unsafe extern "system" fn(isize, isize, *mut RECT, isize) -> i32,
+            data: isize,
+        ) -> i32;
+        fn GetMonitorInfoW(hmonitor: isize, info: *mut MONITORINFO) -> i32;
         fn EnumWindows(lp_enum_func: unsafe extern "system" fn(isize, isize) -> i32, lparam: isize) -> i32;
         fn IsWindowVisible(hwnd: isize) -> i32;
         fn GetWindowTextW(hwnd: isize, lp_string: *mut u16, n_max_count: i32) -> i32;
@@ -318,7 +369,143 @@ mod win_api {
         }
     }
 
+    /// Report physical pixels instead of DPI-virtualized coordinates.
+    fn dpi_aware() {
+        unsafe { SetProcessDPIAware() };
+    }
+
+    unsafe extern "system" fn monitor_cb(hmon: isize, _hdc: isize, _rect: *mut RECT, data: isize) -> i32 {
+        unsafe {
+            let mut info = MONITORINFO {
+                cb_size: std::mem::size_of::<MONITORINFO>() as u32,
+                rc_monitor: RECT::default(),
+                rc_work: RECT::default(),
+                dw_flags: 0,
+            };
+            if GetMonitorInfoW(hmon, &mut info) != 0 {
+                let r = &info.rc_monitor;
+                let list = &mut *(data as *mut Vec<(bool, i32, i32, i32, i32)>);
+                list.push((info.dw_flags & 1 != 0, r.left, r.top, r.right - r.left, r.bottom - r.top));
+            }
+            1
+        }
+    }
+
+    /// Monitors as (is_primary, x, y, w, h) in physical pixels, primary first.
+    fn monitors() -> Vec<(bool, i32, i32, i32, i32)> {
+        dpi_aware();
+        let mut list: Vec<(bool, i32, i32, i32, i32)> = Vec::new();
+        unsafe {
+            EnumDisplayMonitors(0, std::ptr::null(), monitor_cb, &mut list as *mut _ as isize);
+        }
+        list.sort_by_key(|m| !m.0);
+        list
+    }
+
+    pub fn displays() -> Vec<Value> {
+        monitors()
+            .into_iter()
+            .enumerate()
+            .map(|(i, (primary, x, y, w, h))| {
+                Value::obj(vec![
+                    ("id", Value::uint(i as u64 + 1)),
+                    ("is_main", Value::Bool(primary)),
+                    ("x", Value::int(x as i64)),
+                    ("y", Value::int(y as i64)),
+                    ("width", Value::int(w as i64)),
+                    ("height", Value::int(h as i64)),
+                    ("pixel_width", Value::int(w as i64)),
+                    ("pixel_height", Value::int(h as i64)),
+                ])
+            })
+            .collect()
+    }
+
+    /// Screen rectangle to capture: a display (1-based, primary first), a window id, an x,y,w,h box, or the whole virtual screen.
+    pub fn capture_rect(display: Option<&str>, window: Option<&str>, bx: Option<&str>) -> Result<(i32, i32, i32, i32), String> {
+        dpi_aware();
+        if let Some(wid) = window {
+            let hwnd: isize = wid.trim().parse().map_err(|_| format!("invalid window id '{wid}'"))?;
+            let mut r = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut r) } == 0 {
+                return Err(format!("no window with id {wid}"));
+            }
+            return Ok((r.left, r.top, r.right - r.left, r.bottom - r.top));
+        }
+        if let Some(b) = bx {
+            let p: Vec<i32> = b
+                .split(',')
+                .map(|s| s.trim().parse::<i32>().map_err(|_| format!("invalid coord '{s}'")))
+                .collect::<Result<_, _>>()?;
+            if p.len() != 4 {
+                return Err("expected --box x,y,w,h".to_string());
+            }
+            return Ok((p[0], p[1], p[2], p[3]));
+        }
+        if let Some(d) = display {
+            let n: usize = d.trim().parse().map_err(|_| format!("invalid display '{d}'"))?;
+            let mons = monitors();
+            let &(_, x, y, w, h) = n
+                .checked_sub(1)
+                .and_then(|i| mons.get(i))
+                .ok_or_else(|| format!("no display {n} (found {})", mons.len()))?;
+            return Ok((x, y, w, h));
+        }
+        // SM_XVIRTUALSCREEN .. SM_CYVIRTUALSCREEN
+        let m = |i| unsafe { GetSystemMetrics(i) };
+        Ok((m(76), m(77), m(78), m(79)))
+    }
+
+    /// Copy a screen rectangle with GDI and return it as RGBA.
+    pub fn capture(x: i32, y: i32, w: i32, h: i32) -> Result<Vec<u8>, String> {
+        if w <= 0 || h <= 0 {
+            return Err(format!("empty capture area {w}x{h}"));
+        }
+        unsafe {
+            let screen = GetDC(0);
+            if screen == 0 {
+                return Err("no desktop to capture (GetDC failed)".to_string());
+            }
+            let mem = CreateCompatibleDC(screen);
+            let bmp = CreateCompatibleBitmap(screen, w, h);
+            let old = SelectObject(mem, bmp);
+            // SRCCOPY | CAPTUREBLT (include layered windows)
+            let ok = BitBlt(mem, 0, 0, w, h, screen, x, y, 0x00CC_0020 | 0x4000_0000) != 0;
+            SelectObject(mem, old);
+            let mut buf = vec![0u8; w as usize * h as usize * 4];
+            let mut bmi = BITMAPINFO {
+                header: BITMAPINFOHEADER {
+                    bi_size: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    bi_width: w,
+                    bi_height: -h, // top-down rows
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: 0, // BI_RGB
+                    bi_size_image: 0,
+                    bi_x_pels_per_meter: 0,
+                    bi_y_pels_per_meter: 0,
+                    bi_clr_used: 0,
+                    bi_clr_important: 0,
+                },
+                colors: [0],
+            };
+            let lines = if ok { GetDIBits(mem, bmp, 0, h as u32, buf.as_mut_ptr(), &mut bmi, 0) } else { 0 };
+            DeleteObject(bmp);
+            DeleteDC(mem);
+            ReleaseDC(0, screen);
+            if lines != h {
+                return Err("screen capture failed (BitBlt/GetDIBits)".to_string());
+            }
+            for px in buf.chunks_exact_mut(4) {
+                px.swap(0, 2); // BGRA -> RGBA
+                px[3] = 255;
+            }
+            Ok(buf)
+        }
+    }
+
     pub fn windows(filter: Option<&str>) -> Vec<Value> {
+        dpi_aware();
         let mut state = EnumState {
             filter: filter.map(|s| s.to_ascii_lowercase()),
             items: Vec::new(),
@@ -344,6 +531,7 @@ mod win_api {
     }
 
     pub fn focus_or_move(filter: &str, mov: Option<(i32, i32, i32, i32)>) -> Result<isize, String> {
+        dpi_aware();
         let mut state = EnumState {
             filter: Some(filter.to_ascii_lowercase()),
             items: Vec::new(),
@@ -365,37 +553,44 @@ mod win_api {
 }
 
 fn cmd_displays(args: &Args) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    let list = mac_cg::displays();
-    #[cfg(not(target_os = "macos"))]
-    let list: Vec<Value> = Vec::new();
-    print_json(
-        &Value::obj(vec![
-            ("count", Value::uint(list.len() as u64)),
-            ("displays", Value::Array(list)),
-        ]),
-        !args.has("minify"),
-    );
-    Ok(())
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    return Err("display listing is supported on macOS and Windows".to_string());
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        #[cfg(target_os = "macos")]
+        let list = mac_cg::displays();
+        #[cfg(target_os = "windows")]
+        let list = win_api::displays();
+        print_json(
+            &Value::obj(vec![
+                ("count", Value::uint(list.len() as u64)),
+                ("displays", Value::Array(list)),
+            ]),
+            !args.has("minify"),
+        );
+        Ok(())
+    }
 }
 
 fn cmd_windows(args: &Args) -> Result<(), String> {
-    let filter = args.opt("app").or_else(|| args.pos(0));
-    #[cfg(target_os = "macos")]
-    let list = mac_cg::windows(filter);
-    #[cfg(target_os = "windows")]
-    let list = win_api::windows(filter);
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let list: Vec<Value> = Vec::new();
-
-    print_json(
-        &Value::obj(vec![
-            ("count", Value::uint(list.len() as u64)),
-            ("windows", Value::Array(list)),
-        ]),
-        !args.has("minify"),
-    );
-    Ok(())
+    return Err("window listing is supported on macOS and Windows".to_string());
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let filter = args.opt("app").or_else(|| args.pos(0));
+        #[cfg(target_os = "macos")]
+        let list = mac_cg::windows(filter);
+        #[cfg(target_os = "windows")]
+        let list = win_api::windows(filter);
+        print_json(
+            &Value::obj(vec![
+                ("count", Value::uint(list.len() as u64)),
+                ("windows", Value::Array(list)),
+            ]),
+            !args.has("minify"),
+        );
+        Ok(())
+    }
 }
 
 fn cmd_focus(args: &Args) -> Result<(), String> {
@@ -482,17 +677,12 @@ fn cmd_capture(args: &Args) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let ps_cmd = format!(
-            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=[System.Windows.Forms.SystemInformation]::VirtualScreen; $bmp=New-Object System.Drawing.Bitmap $b.Width,$b.Height; $g=[System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size); $bmp.Save('{}',[System.Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $bmp.Dispose()",
-            out_path.replace('\'', "''")
-        );
-        let (code, _, stderr) = run_cmd_capture(
-            "powershell.exe",
-            &["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_cmd],
-        )?;
-        if code != 0 {
-            return Err(format!("screen capture failed: {}", stderr.trim()));
-        }
+        let (x, y, w, h) = win_api::capture_rect(args.opt("display"), args.opt("window"), args.opt("box"))?;
+        let rgba = win_api::capture(x, y, w, h)?;
+        image::RgbaImage::from_raw(w as u32, h as u32, rgba)
+            .ok_or_else(|| "invalid capture buffer".to_string())?
+            .save_with_format(out_path, image::ImageFormat::Png)
+            .map_err(|e| format!("failed saving '{out_path}': {e}"))?;
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     return Err("screen capture is supported on macOS and Windows".to_string());

@@ -1,10 +1,23 @@
 # Performance baseline
 
+## v0.2.0 launch time
+
+Measured 2026-12-10 on the same Apple M1 Pro (16 GB, macOS 27.2) with `dakun bench --runs 100 --warmup 5`, which spawns each command directly (no Python harness). Binary: `scripts/build-tiny.sh` for aarch64-apple-darwin, 320,288 bytes (313 KiB).
+
+| Command | Mean | p50 | p95 | Max |
+| :--- | ---: | ---: | ---: | ---: |
+| `dakun --version` | 2.12 | 2.07 | 2.42 | 3.81 |
+| `dakun --help` | 2.10 | 2.03 | 2.56 | 3.19 |
+| `dakun list --minify` | 2.17 | 2.10 | 2.81 | 3.39 |
+| `python3 -c pass` (Python 3.12.10, for comparison) | 21.14 | 21.16 | 21.69 | 22.27 |
+
+## v0.1.0 per-command results
+
 Measured 2026-12-05 on an Apple M1 Pro (16 GB, macOS 27.2) with `scripts/bench_all.py`: 50 measured runs plus 3 warmup per command, local fixtures, local HTTP and mock CDP servers. All times are wall-clock per invocation and include about 1 ms of Python process-spawn overhead. "Before" is the v0 build (1,124,944 bytes). "After" is v0.1.0 (303,616 bytes).
 
 Screen commands were re-measured with the display awake. During the first overnight run the display was asleep, which made `screen capture` fail 50 of 50 times and made `screen displays` return an empty list (see Failures).
 
-## Full results (after)
+### Full results (after)
 
 Spread columns: **CV** is stddev / mean. **max/p50** shows the worst single run against the typical run. Anything with CV above 10% or max/p50 above 1.5 is flagged.
 
@@ -72,7 +85,7 @@ Spread columns: **CV** is stddev / mean. **max/p50** shows the worst single run 
 
 Native launch (100 runs, `dakun bench`, no Python overhead): `--version` 3.96 to 2.07 ms, `--help` 3.92 to 1.89 ms, `list --minify` 3.91 to 1.92 ms.
 
-## Spiky and uneven runs
+### Spiky and uneven runs
 
 | Command | What happened | Likely cause |
 | :--- | :--- | :--- |
@@ -85,7 +98,7 @@ Native launch (100 runs, `dakun bench`, no Python overhead): `--version` 3.96 to
 | `screen focus` | Max 65 ms vs p50 49 ms (1.33x). | `open -a` goes through LaunchServices. |
 | `bin sign` | Max 32.6 ms vs p50 25.5 ms (1.28x). | Two subprocesses (`codesign` and `xattr`). |
 
-## Failures
+### Failures
 
 | Command | Runs failed | Cause | Status |
 | :--- | :--- | :--- | :--- |
@@ -94,6 +107,6 @@ Native launch (100 runs, `dakun bench`, no Python overhead): `--version` 3.96 to
 | `screen record` | 50/50 on the before build | Old build had no `help` path, so the benchmark call tried to record and failed. | Fixed |
 | `media frames` | 50/50 on both builds in the first attempt | A requested timestamp at or past the end of a short clip made ffmpeg fail, and the whole command failed. | Open |
 
-## Not yet covered by the benchmark
+### Not yet covered by the benchmark
 
 Live `screen record`, the success path of `screen move`, `env ensure` downloads, real internet fetches, `sys kill` by port or name, `run --wait/--then`, and Windows builds.

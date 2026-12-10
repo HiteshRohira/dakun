@@ -224,21 +224,34 @@ fn cmd_ps(args: &Args) -> Result<(), String> {
 
     #[cfg(not(target_os = "windows"))]
     {
-        let (_, stdout, _) = run_cmd_capture("ps", &["-axo", "pid=,ppid=,rss=,%cpu=,comm=,args="])?;
-        for line in stdout.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() < 5 {
-                continue;
-            }
-            let pid = parts[0].parse::<u64>().unwrap_or(0);
-            let ppid = parts[1].parse::<u64>().unwrap_or(0);
-            let rss_kb = parts[2].parse::<u64>().unwrap_or(0);
-            let cpu = parts[3].parse::<f64>().unwrap_or(0.0);
+        #[cfg(target_os = "linux")]
+        let rows = linux_procs();
+        #[cfg(not(target_os = "linux"))]
+        let rows: Vec<ProcRow> = {
+            let (_, stdout, _) = run_cmd_capture("ps", &["-axo", "pid=,ppid=,rss=,%cpu=,comm=,args="])?;
+            stdout
+                .lines()
+                .filter_map(|line| {
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    if parts.len() < 5 {
+                        return None;
+                    }
+                    Some(ProcRow {
+                        pid: parts[0].parse().unwrap_or(0),
+                        ppid: parts[1].parse().unwrap_or(0),
+                        rss_kb: parts[2].parse().unwrap_or(0),
+                        cpu: parts[3].parse().unwrap_or(0.0),
+                        name: parts[4].rsplit('/').next().unwrap_or(parts[4]).to_string(),
+                        cmd: parts[5..].join(" "),
+                    })
+                })
+                .collect()
+        };
+        for row in rows {
+            let ProcRow { pid, ppid, rss_kb, cpu, name, mut cmd } = row;
             if pid == me || ppid == me {
                 continue; // dakun itself and its own `ps` child
             }
-            let name = parts[4].rsplit('/').next().unwrap_or(parts[4]);
-            let mut cmd = parts[5..].join(" ");
             if let Some(ref f) = filter {
                 let hit = name.to_ascii_lowercase().contains(f)
                     || (in_args && cmd.to_ascii_lowercase().contains(f));
@@ -466,7 +479,17 @@ fn cmd_kill(args: &Args) -> Result<(), String> {
     } else if let Ok(pid) = target.parse::<u64>() {
         pids.push(pid);
     } else {
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        {
+            // Same semantics as `pgrep -f`: match anywhere in the full command line.
+            let me = crate::cli::get_pid() as u64;
+            for p in linux_procs() {
+                if p.pid != me && (p.cmd.contains(target) || p.name.contains(target)) {
+                    pids.push(p.pid);
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
             let (_, stdout, _) = run_cmd_capture("pgrep", &["-f", target])?;
             let me = crate::cli::get_pid() as u64;
@@ -539,10 +562,49 @@ fn cmd_info(args: &Args) -> Result<(), String> {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    {
+        let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
+        let os_release = read("/etc/os-release");
+        if let Some(v) = os_release.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=")) {
+            pairs.push(("os_version", Value::str_val(v.trim_matches('"'))));
+        }
+        let cpuinfo = read("/proc/cpuinfo");
+        let cpu = cpuinfo
+            .lines()
+            .find(|l| l.starts_with("model name") || l.starts_with("Model") || l.starts_with("Hardware"))
+            .and_then(|l| l.split_once(':'))
+            .map(|(_, v)| v.trim().to_string());
+        if let Some(cpu) = cpu {
+            pairs.push(("cpu", Value::str_val(cpu)));
+        }
+        let kb = read("/proc/meminfo")
+            .lines()
+            .find_map(|l| l.strip_prefix("MemTotal:"))
+            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok());
+        if let Some(kb) = kb {
+            pairs.push(("ram_gb", Value::num((kb as f64 / 1048576.0 * 10.0).round() / 10.0)));
+        }
+        let host = read("/proc/sys/kernel/hostname");
+        if !host.trim().is_empty() {
+            pairs.push(("hostname", Value::str_val(host.trim())));
+        }
+    }
+
     #[cfg(target_os = "windows")]
     {
-        if let Ok((0, out, _)) = run_cmd_capture("hostname", &[]) {
-            pairs.push(("hostname", Value::str_val(out.trim())));
+        let (ver, cpu, ram) = win_info::query();
+        if let Some(v) = ver {
+            pairs.push(("os_version", Value::str_val(v)));
+        }
+        if let Some(c) = cpu {
+            pairs.push(("cpu", Value::str_val(c)));
+        }
+        if let Some(bytes) = ram {
+            pairs.push(("ram_gb", Value::num((bytes as f64 / 1073741824.0 * 10.0).round() / 10.0)));
+        }
+        if let Ok(host) = std::env::var("COMPUTERNAME") {
+            pairs.push(("hostname", Value::str_val(host)));
         }
     }
 
@@ -652,6 +714,132 @@ fn mac_sysctl_u64(name: &[u8]) -> Option<u64> {
         )
     };
     if rc == 0 { Some(val) } else { None }
+}
+
+#[cfg(not(target_os = "windows"))]
+struct ProcRow {
+    pid: u64,
+    ppid: u64,
+    rss_kb: u64,
+    cpu: f64,
+    name: String,
+    cmd: String,
+}
+
+/// Linux: process table from /proc (no procps needed). CPU% is lifetime average, like `ps`.
+#[cfg(target_os = "linux")]
+fn linux_procs() -> Vec<ProcRow> {
+    unsafe extern "C" {
+        fn sysconf(name: i32) -> i64;
+    }
+    // _SC_CLK_TCK = 2, _SC_PAGESIZE = 30 on Linux (glibc and musl).
+    let hz = unsafe { sysconf(2) }.max(1) as f64;
+    let page_kb = (unsafe { sysconf(30) }.max(4096) / 1024) as u64;
+    let uptime = std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
+        .unwrap_or(0.0);
+    let mut out = Vec::new();
+    let Ok(dir) = std::fs::read_dir("/proc") else { return out };
+    for entry in dir.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u64>().ok()) else { continue };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+        let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else { continue };
+        let name = stat[open + 1..close].to_string();
+        let f: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+        if f.len() < 22 {
+            continue;
+        }
+        let num = |i: usize| f[i].parse::<u64>().unwrap_or(0);
+        let cpu_secs = (num(11) + num(12)) as f64 / hz;
+        let elapsed = uptime - num(19) as f64 / hz;
+        let cpu = if elapsed > 0.0 { (cpu_secs / elapsed * 1000.0).round() / 10.0 } else { 0.0 };
+        let raw = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let cmd = raw
+            .split(|&b| b == 0)
+            .filter(|a| !a.is_empty())
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let cmd = if cmd.is_empty() { format!("[{name}]") } else { cmd };
+        out.push(ProcRow { pid, ppid: num(1), rss_kb: num(21) * page_kb, cpu, name, cmd });
+    }
+    out.sort_by_key(|p| p.pid);
+    out
+}
+
+#[cfg(target_os = "windows")]
+mod win_info {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        length: u32,
+        memory_load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page_file: u64,
+        avail_page_file: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended_virtual: u64,
+    }
+
+    #[repr(C)]
+    struct OsVersionInfoW {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform: u32,
+        csd: [u16; 128],
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(buf: *mut MemoryStatusEx) -> i32;
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlGetVersion(info: *mut OsVersionInfoW) -> i32;
+    }
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            sub_key: *const u16,
+            value: *const u16,
+            flags: u32,
+            kind: *mut u32,
+            data: *mut u16,
+            len: *mut u32,
+        ) -> i32;
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// (os_version, cpu, total_ram_bytes)
+    pub fn query() -> (Option<String>, Option<String>, Option<u64>) {
+        let mut v = OsVersionInfoW { size: std::mem::size_of::<OsVersionInfoW>() as u32, major: 0, minor: 0, build: 0, platform: 0, csd: [0; 128] };
+        let ver = (unsafe { RtlGetVersion(&mut v) } == 0).then(|| format!("{}.{}.{}", v.major, v.minor, v.build));
+
+        // HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ
+        let key = wide("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0");
+        let name = wide("ProcessorNameString");
+        let mut buf = [0u16; 256];
+        let mut len = (buf.len() * 2) as u32;
+        let rc = unsafe {
+            RegGetValueW(0x8000_0002u32 as i32 as isize, key.as_ptr(), name.as_ptr(), 0x2, std::ptr::null_mut(), buf.as_mut_ptr(), &mut len)
+        };
+        let cpu = (rc == 0).then(|| {
+            let n = (len as usize / 2).min(buf.len());
+            String::from_utf16_lossy(&buf[..n]).trim_end_matches('\0').trim().to_string()
+        });
+
+        let mut m = MemoryStatusEx { length: std::mem::size_of::<MemoryStatusEx>() as u32, memory_load: 0, total_phys: 0, avail_phys: 0, total_page_file: 0, avail_page_file: 0, total_virtual: 0, avail_virtual: 0, avail_extended_virtual: 0 };
+        let ram = (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.total_phys);
+        (ver, cpu, ram)
+    }
 }
 
 #[cfg(target_os = "macos")]

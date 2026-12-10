@@ -215,6 +215,12 @@ fn save_img(img: &RgbaImg, out_path: &str) -> Result<(), String> {
     let fmt = match ext.as_str() {
         "jpg" | "jpeg" => ImageFormat::Jpeg,
         "webp" => ImageFormat::WebP,
+        // These encoders are only bundled on macOS (ImageIO). Refuse rather than write PNG bytes under the wrong name.
+        "gif" | "bmp" | "tif" | "tiff" => {
+            return Err(format!(
+                "cannot write .{ext} on this platform; use .png, .jpg or .webp"
+            ));
+        }
         _ => ImageFormat::Png,
     };
     match fmt {
