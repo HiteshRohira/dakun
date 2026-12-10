@@ -4,9 +4,9 @@ An ultra-small, ultra-fast cross-platform utility CLI built in Rust specifically
 
 Every command in `dakun` is backed by empirical recurrence across real macOS and Windows agent transcripts, replacing recurring multi-line Python, PowerShell, AppleScript, and Win32 scripts with one native, JSON-first binary plus a self-managed portable tool cache (`~/.dakun/tools`).
 
-- **313 KiB** single binary on Apple Silicon, linked only against `libSystem` (system frameworks load on demand)
+- **330 KiB** single binary on Apple Silicon, linked only against `libSystem` (system frameworks load on demand)
 - **2.1 ms** cold launch (`dakun --version`, mean of 100 runs); `python3 -c pass` takes 21.1 ms on the same machine
-- **56 commands** (`dakun list`), each benchmarked over 50 runs; averages are listed below
+- **61 commands** (`dakun list`); measured 50-run averages are listed below
 
 ## Install
 
@@ -50,6 +50,7 @@ The Linux binaries are statically linked (musl, OpenSSL built in), so they run o
 | `sys` | Full | Partial: no `settings`; `ports`, `ps` and `kill` read `/proc` | Full (native Win32/NT APIs for `ps`, `ports`, `kill`, `settings`, `info`) |
 | `screen` | Full | Not supported (commands exit 1 with an error) | Full (Win32 and GDI; `record` needs ffmpeg) |
 | `env` | Full: portable rg, adb, jadx; Homebrew fallback | Partial: portable adb and jadx; no package-manager fallback | Full: portable rg, adb, jadx, ffmpeg, sqlite3; WinGet fallback |
+| `script` | Full (`cmd` is Windows-only) | Full (`cmd` is Windows-only) | Full (`sh`/`bash` use Git Bash) |
 
 CI smoke-tests every build on macOS, Windows and Ubuntu, and runs the static Linux binary on Debian, Fedora and Alpine as well.
 
@@ -57,7 +58,7 @@ Build from source:
 
 ```bash
 cargo build --release          # standard build
-./scripts/build-tiny.sh        # ultra-compact build (313 KiB macOS arm64, 391 KiB Windows x86_64; needs rust-src for build-std)
+./scripts/build-tiny.sh        # ultra-compact build (330 KiB macOS arm64, ~400 KiB Windows x86_64; needs rust-src for build-std)
 sh scripts/smoke.sh ./target/release/dakun   # cross-platform smoke test
 ```
 
@@ -73,12 +74,15 @@ Agents use dakun when their instructions mention it. Add this to `AGENTS.md`, `C
 - `dakun list` prints every command; `dakun <domain> help` prints flags.
 - Output is JSON. Exit code 1 means failure, with the reason in "error".
 - Prefer `dakun run --timeout N -- <cmd>` for anything that might hang.
+- If a task isn't built in and you expect to run it again, save it once with `dakun script save <name>` and reuse it with `dakun script run <name>`.
 ```
+
+When an agent keeps repeating a project- or machine-specific workflow that isn't a built-in command, it can save the script once with `dakun script save` (globally in `~/.dakun/scripts`, or per-repo in `./.dakun/scripts` with `--local`) and invoke it later with `dakun script run <name>`. Declared arguments are validated before execution and passed both as `DAKUN_ARG_<NAME>` environment variables and positional arguments, timeouts tear down the process tree, and valid JSON stdout is parsed directly into `result`.
 
 ## Conventions
 
 - Output is JSON. It is pretty-printed in a terminal and single-line when piped or captured (what agents see). `--pretty` and `--minify` force either form. A few commands print plain text where that is the point (`net fetch` prints the body, `bin strings` and `env path` print lines); pass `--json` to wrap them.
-- Errors go to stderr as `{"ok":false,"error":"..."}` with exit code 1. Commands that return a result object on failure (`run`, `bin hash --expect`, `net fetch -o/--json`) print one object with `"ok": false` and an `error` field instead, still exiting 1.
+- Errors go to stderr as `{"ok":false,"error":"..."}` with exit code 1. Commands that return a result object on failure (`run`, `script run`, `bin hash --expect`, `net fetch -o/--json`) print one object with `"ok": false` and an `error` field instead, still exiting 1.
 - Short flags: `-o` out, `-n` limit, `-m` match, `-t` timeout, `-X` method, `-H` header, `-d` data, `-w` width, `-c` cols, `-r` raw, `-f` force.
 - `dakun list [domain]` prints the machine-readable catalog; `dakun <domain> help` prints flags for a domain and `dakun <domain> <command> --help` for one command.
 
@@ -198,6 +202,18 @@ Network figures use a local server. A real HTTPS probe of example.com took about
 | `dotenv` | `env dotenv [file] [--example .env.example]` | `.env` audit: set and empty keys, duplicate keys with line numbers, keys missing from or not in the example. Never prints values, prefixes or lengths | 3.36 ms |
 | `path` | `env path [--json]` | Print `~/.dakun/tools/bin` for PATH export | 3.34 ms |
 | `doctor` | `env doctor` | OS, tool availability, PATH warnings | 3.70 ms |
+
+### `script`: saved scripts
+
+Stores reusable scripts in `~/.dakun/scripts` (override with `DAKUN_SCRIPTS_DIR`) or `./.dakun/scripts` with `--local` (resolved by walking up to `.git` or the filesystem root; local overrides global).
+
+| Command | Usage | What it does | Avg |
+| :--- | :--- | :--- | ---: |
+| `save` | `script save <name> [--file path \| --body "..." \| -] [--lang sh\|bash\|python\|node\|pwsh\|cmd] [--desc "text"] [--arg name[=default] ...] [--timeout N] [--local] [--force]` | Save a script with metadata and SHA-256; infers `--lang` from extension or shebang; refuses overwrite without `--force` | 3.41 ms |
+| `run` | `script run <name> [--timeout N] [--cwd dir] [--arg k=v ...] [key=value ...] [-- args...]` | Run a saved script with declared args as `DAKUN_ARG_<NAME>` and positionals, hard timeout, and JSON stdout parsed into `result` | 7.43 ms (`sh`) |
+| `list` | `script list [--local \| --global]` | List saved scripts with scope, metadata, run counts, and local shadowing | 2.97 ms |
+| `show` | `script show <name>` | Print metadata and full script body (local first, then global) | 2.92 ms |
+| `rm` | `script rm <name> [--local]` | Delete one saved script | 3.23 ms |
 
 ## Reproducing the benchmarks
 

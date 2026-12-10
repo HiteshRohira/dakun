@@ -11,6 +11,29 @@ Measured 2026-12-10 on the same Apple M1 Pro (16 GB, macOS 27.2) with `dakun ben
 | `dakun list --minify` | 2.17 | 2.10 | 2.81 | 3.39 |
 | `python3 -c pass` (Python 3.12.10, for comparison) | 21.14 | 21.16 | 21.69 | 22.27 |
 
+## Saved scripts (`script` domain)
+
+Measured 2026-12-11 on the same Apple M1 Pro (16 GB, macOS 27.2) with 50 measured runs (+3 warmup) against a trivial `sh` script (`echo ok`) in a temp `DAKUN_SCRIPTS_DIR`. Binary: `scripts/build-tiny.sh` for aarch64-apple-darwin, 337,600 bytes (330 KiB; +17,248 bytes / +16.8 KiB over main's 320,352 bytes).
+
+Direct spawn via `dakun bench --runs 50 --warmup 3`:
+
+| Command | Mean | p50 | p95 | Max | Stddev | Fail |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `script save` (`--force`) | 2.79 | 2.69 | 3.28 | 3.35 | 0.21 | 0 |
+| `script list` | 1.93 | 1.93 | 1.97 | 1.98 | 0.02 | 0 |
+| `script show` | 1.89 | 1.88 | 1.98 | 2.01 | 0.04 | 0 |
+| `script run` (`sh`, `echo ok`) | 6.32 | 6.52 | 6.96 | 7.58 | 0.61 | 0 |
+
+Python harness (`scripts/bench_all.py`-style 50 runs + 3 warmup, includes ~1 ms Python spawn overhead; `script save` cleans up outside the timer and `script rm` seeds a fresh script outside the timer):
+
+| Command | Mean | p50 | p95 | Max | CV | max/p50 | Fail |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `script save` | 3.41 | 3.38 | 3.59 | 4.15 | 4.1% | 1.23 | 0 |
+| `script run` (`sh`, `echo ok`) | 7.43 | 7.68 | 7.96 | 8.21 | 8.0% | 1.07 | 0 |
+| `script list` | 2.97 | 2.93 | 3.17 | 3.62 | 4.2% | 1.23 | 0 |
+| `script show` | 2.92 | 2.90 | 3.06 | 3.44 | 3.5% | 1.19 | 0 |
+| `script rm` | 3.23 | 3.21 | 3.46 | 3.56 | 2.7% | 1.11 | 0 |
+
 ## Windows x86_64 binary size, launch time, and per-command results
 
 Measured 2026-12-11 on Windows 10.0.26300 (AMD Ryzen 5 5600 6-Core / 12 logical cores, 16 GB RAM, Rust 1.100.1, MSVC 14.44).

@@ -187,7 +187,7 @@ pub fn cmd_run(raw: &[String]) -> Result<(), String> {
 
     // Mode A: Managed background server + readiness poll + --then test command + teardown
     if let Some(wait_target) = args.opt("wait") {
-        let mut server = start_child(cmd_slice, true)?;
+        let mut server = start_child(cmd_slice, true, None)?;
         #[cfg(unix)]
         let srv_pid = server.pid as u32;
         #[cfg(target_os = "windows")]
@@ -203,7 +203,7 @@ pub fn cmd_run(raw: &[String]) -> Result<(), String> {
 
         let then_result = if let Some(then_cmd) = args.opt("then") {
             #[cfg(unix)]
-            let child = crate::cli::UnixChild::spawn("/bin/sh", &["-c", then_cmd], true)?;
+            let child = crate::cli::UnixChild::spawn_pgrp("/bin/sh", &["-c", then_cmd], true)?;
             #[cfg(target_os = "windows")]
             let child = crate::winapi::WinChild::spawn_shell(then_cmd, true)?;
             #[cfg(not(any(unix, target_os = "windows")))]
@@ -222,26 +222,19 @@ pub fn cmd_run(raw: &[String]) -> Result<(), String> {
         kill_child(&mut server);
 
         if let Some((code, timed_out, stdout, stderr)) = then_result {
-            let error = if timed_out {
-                Some(format!("--then command timed out after {timeout_sec}s"))
-            } else if code != 0 {
-                Some(format!("--then command exited with code {code}"))
-            } else {
-                None
-            };
+            let failed = timed_out || code != 0;
             let mut pairs = vec![
-                ("ok", Value::Bool(error.is_none())),
+                ("ok", Value::Bool(!failed)),
                 ("server_pid", Value::uint(srv_pid as u64)),
                 ("ready_ms", Value::num(ready_ms)),
                 ("exit_code", Value::int(code as i64)),
                 ("timed_out", Value::Bool(timed_out)),
                 ("total_ms", Value::num((t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0)),
-                ("stdout", Value::str_val(trim_output(&stdout, 6000))),
-                ("stderr", Value::str_val(trim_output(&stderr, 4000))),
+                ("stdout", Value::String(trim_output(&stdout, 6000))),
+                ("stderr", Value::String(trim_output(&stderr, 4000))),
             ];
-            let failed = error.is_some();
-            if let Some(e) = error {
-                pairs.push(("error", Value::str_val(e)));
+            if failed {
+                pairs.push(("error", Value::String(run_err_msg("--then command", timed_out, timeout_sec, code))));
             }
             print_json(&Value::obj(pairs), !args.has("minify"));
             if failed {
@@ -263,53 +256,170 @@ pub fn cmd_run(raw: &[String]) -> Result<(), String> {
     }
 
     // Mode B: Simple command with guaranteed hard timeout
-    let child = start_child(cmd_slice, false)?;
-    let (code, timed_out, stdout, stderr) = wait_with_timeout(child, timeout_sec)?;
-    let error = if timed_out {
-        Some(format!("command timed out after {timeout_sec}s"))
-    } else if code != 0 {
-        Some(format!("command exited with code {code}"))
+    let outcome = run_with_timeout(cmd_slice, timeout_sec, None, &[])?;
+    print_run_outcome(None, &outcome, timeout_sec, None, !args.has("minify"))
+}
+
+pub struct RunOutcome {
+    pub exit_code: i32,
+    pub timed_out: bool,
+    pub elapsed_ms: f64,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[inline(never)]
+fn run_err_msg(prefix: &str, timed_out: bool, timeout_sec: u64, code: i32) -> String {
+    if timed_out {
+        format!("{prefix} timed out after {timeout_sec}s")
     } else {
-        None
-    };
-    let mut pairs = vec![
-        ("ok", Value::Bool(error.is_none())),
-        ("exit_code", Value::int(code as i64)),
-        ("timed_out", Value::Bool(timed_out)),
-        ("elapsed_ms", Value::num((t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0)),
-        ("stdout", Value::str_val(trim_output(&stdout, 6000))),
-        ("stderr", Value::str_val(trim_output(&stderr, 4000))),
-    ];
-    let failed = error.is_some();
-    if let Some(e) = error {
-        pairs.push(("error", Value::str_val(e)));
+        format!("{prefix} exited with code {code}")
     }
-    print_json(&Value::obj(pairs), !args.has("minify"));
+}
+
+#[inline(never)]
+pub fn print_run_outcome(
+    script_name: Option<&str>,
+    outcome: &RunOutcome,
+    timeout_sec: u64,
+    result: Option<Value>,
+    pretty: bool,
+) -> Result<(), String> {
+    let failed = outcome.timed_out || outcome.exit_code != 0;
+    let mut pairs = vec![
+        ("ok", Value::Bool(!failed)),
+        ("exit_code", Value::int(outcome.exit_code as i64)),
+        ("timed_out", Value::Bool(outcome.timed_out)),
+        ("elapsed_ms", Value::num(outcome.elapsed_ms)),
+        ("stdout", Value::String(trim_output(&outcome.stdout, 6000))),
+        ("stderr", Value::String(trim_output(&outcome.stderr, 4000))),
+    ];
+    if let Some(name) = script_name {
+        pairs.insert(1, ("script", Value::str_val(name)));
+    }
+    if let Some(res) = result {
+        pairs.push(("result", res));
+    }
+    if failed {
+        let who = match script_name {
+            Some(n) => format!("script '{n}'"),
+            None => "command".to_string(),
+        };
+        pairs.push((
+            "error",
+            Value::String(run_err_msg(&who, outcome.timed_out, timeout_sec, outcome.exit_code)),
+        ));
+    }
+    print_json(&Value::obj(pairs), pretty);
     if failed { Err(crate::cli::REPORTED) } else { Ok(()) }
 }
 
+/// Shared execution helper for `dakun run` and `dakun script run`.
+/// Spawns via `start_child`, enforces hard timeout with process-tree teardown, and captures stdio.
+#[inline(never)]
+pub fn run_with_timeout(
+    cmd_slice: &[String],
+    timeout_sec: u64,
+    cwd: Option<&str>,
+    extra_env: &[(String, String)],
+) -> Result<RunOutcome, String> {
+    #[cfg(unix)]
+    let orig_cwd = if let Some(dir) = cwd {
+        let prev = std::env::current_dir().ok();
+        std::env::set_current_dir(dir).map_err(|_| "cannot set cwd".to_string())?;
+        prev
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    if let Some(dir) = cwd {
+        if !std::path::Path::new(dir).is_dir() {
+            return Err("cannot set cwd".to_string());
+        }
+    }
+
+    let mut prev_env: Vec<(&str, Option<String>)> = Vec::with_capacity(extra_env.len());
+    for (k, v) in extra_env {
+        prev_env.push((k.as_str(), crate::cli::env_var(k)));
+        set_env_var(k, Some(v));
+    }
+
+    let t0 = Instant::now();
+    let child_res = start_child(cmd_slice, false, cwd);
+
+    #[cfg(unix)]
+    if let Some(prev) = orig_cwd {
+        let _ = std::env::set_current_dir(&prev);
+    }
+    while let Some((k, prev)) = prev_env.pop() {
+        set_env_var(k, prev.as_deref());
+    }
+
+    let child = child_res?;
+    let (exit_code, timed_out, stdout, stderr) = wait_with_timeout(child, timeout_sec)?;
+    let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+    Ok(RunOutcome {
+        exit_code,
+        timed_out,
+        elapsed_ms,
+        stdout,
+        stderr,
+    })
+}
+
+fn set_env_var(k: &str, v: Option<&str>) {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn setenv(name: *const std::ffi::c_char, val: *const std::ffi::c_char, overwrite: i32) -> i32;
+            fn unsetenv(name: *const std::ffi::c_char) -> i32;
+        }
+        if let Ok(ck) = std::ffi::CString::new(k) {
+            match v {
+                Some(val) => {
+                    if let Ok(cv) = std::ffi::CString::new(val) {
+                        unsafe { setenv(ck.as_ptr(), cv.as_ptr(), 1) };
+                    }
+                }
+                None => {
+                    unsafe { unsetenv(ck.as_ptr()) };
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    crate::winapi::set_env_var(k, v);
+    #[cfg(not(any(unix, target_os = "windows")))]
+    unsafe {
+        match v {
+            Some(val) => std::env::set_var(k, val),
+            None => std::env::remove_var(k),
+        }
+    }
+}
+
 #[cfg(unix)]
-fn start_child(cmd_slice: &[String], silence_stdio: bool) -> Result<crate::cli::UnixChild, String> {
+fn start_child(cmd_slice: &[String], silence_stdio: bool, _cwd: Option<&str>) -> Result<crate::cli::UnixChild, String> {
     if cmd_slice.len() == 1 && cmd_slice[0].contains(' ') {
-        crate::cli::UnixChild::spawn("/bin/sh", &["-c", &cmd_slice[0]], !silence_stdio)
+        crate::cli::UnixChild::spawn_pgrp("/bin/sh", &["-c", &cmd_slice[0]], !silence_stdio)
     } else {
         let refs: Vec<&str> = cmd_slice[1..].iter().map(|s| s.as_str()).collect();
-        crate::cli::UnixChild::spawn(&cmd_slice[0], &refs, !silence_stdio)
+        crate::cli::UnixChild::spawn_pgrp(&cmd_slice[0], &refs, !silence_stdio)
     }
 }
 
 #[cfg(target_os = "windows")]
-fn start_child(cmd_slice: &[String], silence_stdio: bool) -> Result<crate::winapi::WinChild, String> {
+fn start_child(cmd_slice: &[String], silence_stdio: bool, cwd: Option<&str>) -> Result<crate::winapi::WinChild, String> {
     if cmd_slice.len() == 1 && cmd_slice[0].contains(' ') {
-        crate::winapi::WinChild::spawn_shell(&cmd_slice[0], !silence_stdio)
+        crate::winapi::WinChild::spawn_shell_in_dir(&cmd_slice[0], !silence_stdio, cwd)
     } else {
         let refs: Vec<&str> = cmd_slice[1..].iter().map(|s| s.as_str()).collect();
-        crate::winapi::WinChild::spawn(&cmd_slice[0], &refs, !silence_stdio)
+        crate::winapi::WinChild::spawn_in_dir(&cmd_slice[0], &refs, !silence_stdio, cwd)
     }
 }
 
 #[cfg(not(any(unix, target_os = "windows")))]
-fn start_child(cmd_slice: &[String], silence_stdio: bool) -> Result<Child, String> {
+fn start_child(cmd_slice: &[String], silence_stdio: bool, cwd: Option<&str>) -> Result<Child, String> {
     let mut cmd = if cmd_slice.len() == 1 && cmd_slice[0].contains(' ') {
         spawn_shell(&cmd_slice[0])
     } else {
@@ -317,6 +427,9 @@ fn start_child(cmd_slice: &[String], silence_stdio: bool) -> Result<Child, Strin
         c.args(&cmd_slice[1..]);
         c
     };
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
     if silence_stdio {
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
     } else {
@@ -499,9 +612,8 @@ fn kill_child(child: &mut crate::cli::UnixChild) {
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
-    let pid_s = child.pid.to_string();
-    if let Ok(pk) = crate::cli::UnixChild::spawn("pkill", &["-9", "-P", &pid_s], false) {
-        let _ = pk.wait();
+    if child.in_pgrp {
+        unsafe { kill(-child.pid, 9) };
     }
     unsafe { kill(child.pid, 9) };
     child.close_pipes();
@@ -528,11 +640,14 @@ fn kill_child(child: &mut Child) {
     let _ = child.wait();
 }
 
-fn trim_output(s: &str, max_chars: usize) -> String {
+pub fn trim_output(s: &str, max_chars: usize) -> String {
     if s.len() <= max_chars {
         s.to_string()
     } else {
-        let start = s.len().saturating_sub(max_chars);
+        let mut start = s.len().saturating_sub(max_chars);
+        while start < s.len() && !s.is_char_boundary(start) {
+            start += 1;
+        }
         format!("...[truncated]...\n{}", &s[start..])
     }
 }

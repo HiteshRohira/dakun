@@ -112,6 +112,69 @@ t probe    "$D" net probe https://example.com
 t extract  "$D" net extract https://example.com
 t bench    "$D" bench --runs 3 -- true
 
+# Saved scripts (isolated in temp dir via DAKUN_SCRIPTS_DIR).
+case "$D" in
+  /*|[A-Za-z]:/*|[A-Za-z]:\\*) D_ABS="$D" ;;
+  *) D_ABS="$(pwd)/$D" ;;
+esac
+export DAKUN_SCRIPTS_DIR="$T/scripts"
+t scsave   "$D" script save greet --lang sh --desc "greet test" --arg who --body 'printf "{\"env\":\"%s\",\"pos\":\"%s\",\"extra\":\"%s\"}\n" "$DAKUN_ARG_WHO" "$1" "$2"'
+t scdup    sh -c "\"$D\" script save greet --lang sh --body 'echo x' >/dev/null 2>&1; test \$? -ne 0"
+t scforce  "$D" script save greet --lang sh --desc "greet v2" --arg who --force --body 'printf "{\"env\":\"%s\",\"pos\":\"%s\",\"extra\":\"%s\"}\n" "$DAKUN_ARG_WHO" "$1" "$2"'
+t scrun    sh -c "out=\$(\"$D\" script run greet who=dakun --minify) && echo \"\$out\" | grep -q '\"script\":\"greet\"' && echo \"\$out\" | grep -q '\"result\":{\"env\":\"dakun\",\"pos\":\"dakun\",\"extra\":\"\"}'"
+t scrunarg sh -c "out=\$(\"$D\" script run greet --arg who=flagval --minify -- pos2) && echo \"\$out\" | grep -q '\"result\":{\"env\":\"flagval\",\"pos\":\"flagval\",\"extra\":\"pos2\"}'"
+t scstdin  env D="$D" sh -c 'printf "%s\n" "#!/bin/sh" "printf \"plain %s %s\n\" \"\$DAKUN_ARG_K\" \"\$1\"" | "$D" script save plain - --minify >/dev/null && out=$("$D" script run plain --arg k=val pos1 --minify) && echo "$out" | grep -q "\"ok\":true" && echo "$out" | grep -q "plain val pos1" && ! echo "$out" | grep -q "\"result\":" && "$D" script rm plain >/dev/null'
+t scnz     sh -c "\"$D\" script save failer --lang sh --body 'echo oops >&2; exit 7' >/dev/null && out=\$(\"$D\" script run failer --minify 2>&1); rc=\$?; test \$rc -eq 1 && echo \"\$out\" | grep -q '\"ok\":false' && echo \"\$out\" | grep -q '\"exit_code\":7' && \"$D\" script rm failer >/dev/null"
+t scbadnm  sh -c "for n in ../evil a/b con nul com1 lpt9; do \"$D\" script save \"\$n\" --lang sh --body 'echo x' >/dev/null 2>&1 && exit 1; done; exit 0"
+t scmiss   sh -c "\"$D\" script run greet >/dev/null 2>&1; test \$? -ne 0"
+t sclist   sh -c "\"$D\" script list --minify | grep -q '\"name\":\"greet\"'"
+t scshow   sh -c "\"$D\" script show greet --minify | grep -q '\"runs\":2'"
+t scfkeep  sh -c "\"$D\" script save greet --lang sh --desc 'greet v3' --arg who --force --body 'printf \"{\\\"env\\\":\\\"%s\\\",\\\"pos\\\":\\\"%s\\\"}\\n\" \"\$DAKUN_ARG_WHO\" \"\$1\"' >/dev/null && out=\$(\"$D\" script show greet --minify) && echo \"\$out\" | grep -q '\"runs\":2' && echo \"\$out\" | grep -q '\"desc\":\"greet v3\"'"
+t sccol1   sh -c "\"$D\" script save col --lang sh --arg foo-bar --arg foo_bar --body 'echo x' >/dev/null 2>&1; test \$? -ne 0"
+t sccol2   sh -c "\"$D\" script save col --lang sh --arg who --arg Who --body 'echo x' >/dev/null 2>&1; test \$? -ne 0"
+cat > "$T/utf8big.sh" << 'EOF'
+s=$(printf '\346\227\245')
+s="$s$s"; s="$s$s"; s="$s$s"; s="$s$s"; s="$s$s"
+s="$s$s"; s="$s$s"; s="$s$s"; s="$s$s"; s="$s$s"; s="$s$s"
+printf '%s\n' "$s"
+EOF
+t scutf8   sh -c "\"$D\" script save utf8big --file \"$T/utf8big.sh\" >/dev/null && out=\$(\"$D\" script run utf8big --minify) && echo \"\$out\" | grep -q '\"ok\":true' && echo \"\$out\" | grep -q 'truncated' && \"$D\" script rm utf8big >/dev/null"
+t sctime   sh -c "\"$D\" script save slow --lang sh --timeout 1 --body \"(sleep 2 && touch '$T/leaked') & wait\" >/dev/null && out=\$(\"$D\" script run slow --minify 2>&1); rc=\$?; test \$rc -eq 1 && echo \"\$out\" | grep -q '\"timed_out\":true' && sleep 2 && test ! -e \"$T/leaked\""
+mkdir -p "$T/proj/.git"
+t sclocal  sh -c "cd \"$T/proj\" && \"$D_ABS\" script save greet --local --lang sh --body 'echo local-greet' >/dev/null && \"$D_ABS\" script list --minify | grep -q '\"shadows_global\":true' && \"$D_ABS\" script run greet --minify | grep -q 'local-greet'"
+t scrmloc  sh -c "cd \"$T/proj\" && \"$D_ABS\" script rm greet --local"
+mkdir -p "$T/fakehome/.dakun/scripts" "$T/fakehome/sub"
+FH="$T/fakehome"
+if command -v cygpath >/dev/null 2>&1; then FH_ENV=$(cygpath -w "$FH"); else FH_ENV="$FH"; fi
+t schome   sh -c "(unset DAKUN_SCRIPTS_DIR; HOME=\"$FH_ENV\" USERPROFILE=\"$FH_ENV\" \"$D_ABS\" script save homeonly --lang sh --body 'echo home' >/dev/null) && cd \"$T/fakehome/sub\" && out=\$(HOME=\"$FH_ENV\" USERPROFILE=\"$FH_ENV\" \"$D_ABS\" script list --minify) && echo \"\$out\" | grep -q '\"local_dir\":null' && ! echo \"\$out\" | grep -q '\"homeonly\"'"
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    SP_DIR="$T/scripts with space"
+    mkdir -p "$SP_DIR"
+    printf '@echo off\r\nsetlocal enabledelayedexpansion\r\necho V=!DAKUN_ARG_V!\r\necho P1=%%1\r\n' > "$T/echo_v.cmd"
+    t sccmd    sh -c "cd \"$T\" && DAKUN_SCRIPTS_DIR=\"$SP_DIR\" \"$D_ABS\" script save cmdt --file \"$T/echo_v.cmd\" --arg v >/dev/null && out=\$(DAKUN_SCRIPTS_DIR=\"$SP_DIR\" \"$D_ABS\" script run cmdt 'v=ok&echo pwn>pwn.txt' --minify) && echo \"\$out\" | grep -q '\"ok\":true' && test ! -e \"$T/pwn.txt\" && out2=\$(DAKUN_SCRIPTS_DIR=\"$SP_DIR\" \"$D_ABS\" script run cmdt 'v=%OS%' --minify) && echo \"\$out2\" | grep -q '%OS%' && ! echo \"\$out2\" | grep -q 'Windows_NT' && DAKUN_SCRIPTS_DIR=\"$SP_DIR\" \"$D_ABS\" script rm cmdt >/dev/null"
+    t sccmdrej env D="$D" SP_DIR="$SP_DIR" T="$T" sh -c 'DAKUN_SCRIPTS_DIR="$SP_DIR" "$D" script save cmdr --file "$T/echo_v.cmd" --arg v >/dev/null && NL=$(printf "a\nb") && ! DAKUN_SCRIPTS_DIR="$SP_DIR" "$D" script run cmdr "v=$NL" --minify >/dev/null 2>&1 && DAKUN_SCRIPTS_DIR="$SP_DIR" "$D" script rm cmdr >/dev/null'
+    if command -v python >/dev/null 2>&1 || command -v python3 >/dev/null 2>&1 || command -v py >/dev/null 2>&1; then
+      STUB_DIR="$T/Microsoft/WindowsApps"
+      mkdir -p "$STUB_DIR"
+      : > "$STUB_DIR/python3.exe"
+      : > "$STUB_DIR/python.exe"
+      t scpystub sh -c "\"$D\" script save pyt --lang python --body 'print(\"py-ok\")' >/dev/null && out=\$(PATH=\"$STUB_DIR:\$PATH\" \"$D\" script run pyt --minify) && echo \"\$out\" | grep -q 'py-ok' && \"$D\" script rm pyt >/dev/null"
+    fi
+    ;;
+  *)
+    if [ "$(id -u)" -ne 0 ]; then
+      t scfro  sh -c "chmod 555 \"$T/scripts\"; \"$D\" script save greet --lang sh --force --body 'echo lost' >/dev/null 2>&1; rc=\$?; chmod 755 \"$T/scripts\"; test \$rc -ne 0 && out=\$(\"$D\" script show greet --minify) && echo \"\$out\" | grep -q '\"runs\":2' && echo \"\$out\" | grep -q '\"desc\":\"greet v3\"'"
+    fi
+    mkdir -p "$T/cwdbase/relbin" "$T/cwdother"
+    printf '#!/bin/sh\nexec /bin/sh "$@"\n' > "$T/cwdbase/relbin/bash"
+    chmod +x "$T/cwdbase/relbin/bash"
+    t sccwd    sh -c "\"$D\" script save cwdt --lang bash --body 'pwd' >/dev/null && cd \"$T/cwdbase\" && out=\$(PATH=\"relbin:\$PATH\" \"$D_ABS\" script run cwdt --cwd \"$T/cwdother\" --minify) && echo \"\$out\" | grep -q '\"ok\":true' && echo \"\$out\" | grep -q 'cwdother' && \"$D_ABS\" script rm cwdt >/dev/null"
+    ;;
+esac
+t scrm     "$D" script rm greet
+t scrmslow "$D" script rm slow
+
 # Listening-port discovery and kill-by-port against a real server.
 P=$("$D" sys free-port --raw)
 "$D" net serve "$T" --port "$P" >/dev/null 2>&1 &

@@ -9,6 +9,7 @@ pub struct Args {
     pub positionals: Vec<String>,
     pub flags: Vec<(String, String)>,
     pub bools: Vec<String>,
+    pub literal_start: usize,
 }
 
 impl Args {
@@ -18,6 +19,7 @@ impl Args {
         let mut bools = Vec::new();
         let mut i = 0;
         let mut literal = false;
+        let mut literal_start = usize::MAX;
 
         while i < raw.len() {
             let arg = &raw[i];
@@ -28,15 +30,16 @@ impl Args {
             }
             if arg == "--" {
                 literal = true;
+                literal_start = positionals.len();
                 i += 1;
                 continue;
             }
             if let Some(rest) = arg.strip_prefix("--") {
                 if let Some((k, v)) = rest.split_once('=') {
-                    set_flag(&mut flags, k, v);
+                    flags.push((k.to_string(), v.to_string()));
                 } else if i + 1 < raw.len() && !raw[i + 1].starts_with("--") && !is_bool_flag(rest)
                 {
-                    set_flag(&mut flags, rest, &raw[i + 1]);
+                    flags.push((rest.to_string(), raw[i + 1].clone()));
                     i += 1;
                 } else {
                     bools.push(rest.to_string());
@@ -45,7 +48,7 @@ impl Args {
                 let ch = &arg[1..];
                 let key = short_to_long(ch);
                 if i + 1 < raw.len() && !raw[i + 1].starts_with('-') && !is_bool_flag(key) {
-                    set_flag(&mut flags, key, &raw[i + 1]);
+                    flags.push((key.to_string(), raw[i + 1].clone()));
                     i += 1;
                 } else {
                     bools.push(key.to_string());
@@ -59,10 +62,14 @@ impl Args {
         if bools.iter().any(|b| b == "pretty") {
             PRETTY_FORCED.store(true, Ordering::Relaxed);
         }
+        if literal_start == usize::MAX {
+            literal_start = positionals.len();
+        }
         Self {
             positionals,
             flags,
             bools,
+            literal_start,
         }
     }
 
@@ -78,7 +85,7 @@ impl Args {
     pub fn opt(&self, key: &str) -> Option<&str> {
         self.flags
             .iter()
-            .find(|(k, _)| k == key)
+            .rfind(|(k, _)| k == key)
             .map(|(_, v)| v.as_str())
     }
 
@@ -111,15 +118,6 @@ impl Args {
 
     pub fn has(&self, key: &str) -> bool {
         self.bools.iter().any(|b| b == key) || self.flags.iter().any(|(k, _)| k == key)
-    }
-}
-
-fn set_flag(flags: &mut Vec<(String, String)>, k: &str, v: &str) {
-    if let Some(slot) = flags.iter_mut().find(|(ek, _)| ek == k) {
-        slot.1.clear();
-        slot.1.push_str(v);
-    } else {
-        flags.push((k.to_string(), v.to_string()));
     }
 }
 
@@ -175,6 +173,8 @@ fn is_bool_flag(k: &str) -> bool {
             | "no-fail"
             | "args"
             | "full"
+            | "local"
+            | "global"
     )
 }
 
@@ -472,11 +472,20 @@ pub struct UnixChild {
     pub pid: i32,
     pub stdout_fd: i32,
     pub stderr_fd: i32,
+    pub in_pgrp: bool,
 }
 
 #[cfg(unix)]
 impl UnixChild {
     pub fn spawn(program: &str, args: &[&str], capture: bool) -> Result<Self, String> {
+        Self::spawn_opts(program, args, capture, false)
+    }
+
+    pub fn spawn_pgrp(program: &str, args: &[&str], capture: bool) -> Result<Self, String> {
+        Self::spawn_opts(program, args, capture, true)
+    }
+
+    fn spawn_opts(program: &str, args: &[&str], capture: bool, new_pgrp: bool) -> Result<Self, String> {
         use std::ffi::{CString, c_char, c_int, c_void};
 
         unsafe extern "C" {
@@ -497,6 +506,10 @@ impl UnixChild {
                 oflag: c_int,
                 mode: u32,
             ) -> c_int;
+            fn posix_spawnattr_init(attr: *mut c_void) -> c_int;
+            fn posix_spawnattr_destroy(attr: *mut c_void) -> c_int;
+            fn posix_spawnattr_setflags(attr: *mut c_void, flags: i16) -> c_int;
+            fn posix_spawnattr_setpgroup(attr: *mut c_void, pgroup: c_int) -> c_int;
             fn posix_spawnp(
                 pid: *mut c_int,
                 file: *const c_char,
@@ -522,6 +535,20 @@ impl UnixChild {
         let actions = actions_buf.as_mut_ptr() as *mut c_void;
         unsafe { posix_spawn_file_actions_init(actions) };
 
+        // posix_spawnattr_t is 8B on macOS, ~144B on musl, 336B on glibc; 384B covers all.
+        let mut attr_buf = [0u64; 48];
+        let attr_ptr = if new_pgrp {
+            let ap = attr_buf.as_mut_ptr() as *mut c_void;
+            unsafe {
+                posix_spawnattr_init(ap);
+                posix_spawnattr_setflags(ap, 2); // POSIX_SPAWN_SETPGROUP = 0x02
+                posix_spawnattr_setpgroup(ap, 0);
+            }
+            ap as *const c_void
+        } else {
+            std::ptr::null()
+        };
+
         let mut out_fds = [-1i32; 2];
         let mut err_fds = [-1i32; 2];
 
@@ -531,6 +558,7 @@ impl UnixChild {
                     if out_fds[0] >= 0 { close(out_fds[0]); close(out_fds[1]); }
                     if err_fds[0] >= 0 { close(err_fds[0]); close(err_fds[1]); }
                     posix_spawn_file_actions_destroy(actions);
+                    if new_pgrp { posix_spawnattr_destroy(attr_buf.as_mut_ptr() as *mut c_void); }
                 }
                 return Err(format!("pipe failed for '{program}'"));
             }
@@ -560,13 +588,14 @@ impl UnixChild {
                 &mut pid,
                 c_prog.as_ptr(),
                 actions,
-                std::ptr::null(),
+                attr_ptr,
                 argv_ptrs.as_ptr(),
                 envp,
             )
         };
         unsafe {
             posix_spawn_file_actions_destroy(actions);
+            if new_pgrp { posix_spawnattr_destroy(attr_buf.as_mut_ptr() as *mut c_void); }
             if out_fds[1] >= 0 { close(out_fds[1]); }
             if err_fds[1] >= 0 { close(err_fds[1]); }
         }
@@ -581,6 +610,7 @@ impl UnixChild {
             pid,
             stdout_fd: out_fds[0],
             stderr_fd: err_fds[0],
+            in_pgrp: new_pgrp,
         })
     }
 

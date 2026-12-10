@@ -1291,6 +1291,7 @@ unsafe extern "system" {
     fn GetFileType(h: isize) -> u32;
     fn GetFileInformationByHandleEx(h: isize, class: u32, info: *mut c_void, size: u32) -> i32;
     fn GetEnvironmentVariableW(name: *const u16, buf: *mut u16, size: u32) -> u32;
+    fn SetEnvironmentVariableW(name: *const u16, val: *const u16) -> i32;
     fn GetSystemDirectoryW(buf: *mut u16, size: u32) -> u32;
     fn GetWindowsDirectoryW(buf: *mut u16, size: u32) -> u32;
     fn GetFileAttributesW(name: *const u16) -> u32;
@@ -1503,6 +1504,25 @@ pub fn env_var(key: &str) -> Option<String> {
             len = got;
         }
     }
+}
+
+pub fn set_env_var(key: &str, val: Option<&str>) {
+    let k = wide(key);
+    match val {
+        Some(v) => {
+            let vw = wide(v);
+            unsafe { SetEnvironmentVariableW(k.as_ptr(), vw.as_ptr()) };
+        }
+        None => {
+            unsafe { SetEnvironmentVariableW(k.as_ptr(), std::ptr::null()) };
+        }
+    }
+}
+
+pub fn unix_time_secs() -> u64 {
+    let mut ft: u64 = 0;
+    unsafe { GetSystemTimeAsFileTime(&mut ft) };
+    ft.saturating_sub(116_444_736_000_000_000) / 10_000_000
 }
 
 /// Parse Windows command line (excluding argv[0]) per standard MSVC rules.
@@ -1801,7 +1821,7 @@ fn append_bat_arg(out: &mut String, arg: &str) -> Result<(), String> {
 }
 
 fn make_bat_cmdline(script: &str, args: &[&str]) -> Result<String, String> {
-    if script.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n' | b'"')) || script.ends_with('\\') {
+    if script.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n' | b'"')) || script.ends_with(['\\', '/']) {
         return Err(format!("invalid batch script path '{script}'"));
     }
     let mut cmd = String::from("cmd.exe /e:ON /v:OFF /d /s /c \"\"");
@@ -1809,7 +1829,7 @@ fn make_bat_cmdline(script: &str, args: &[&str]) -> Result<String, String> {
         if ch == '%' {
             cmd.push_str("%%cd:~,");
         }
-        cmd.push(ch);
+        cmd.push(if ch == '/' { '\\' } else { ch });
     }
     cmd.push('"');
     for a in args {
@@ -1829,6 +1849,10 @@ pub struct WinChild {
 
 impl WinChild {
     pub fn spawn(program: &str, args: &[&str], capture: bool) -> Result<Self, String> {
+        Self::spawn_in_dir(program, args, capture, None)
+    }
+
+    pub fn spawn_in_dir(program: &str, args: &[&str], capture: bool, cwd: Option<&str>) -> Result<Self, String> {
         for a in args {
             if a.bytes().any(|b| b == 0) {
                 return Err("argument contains NUL byte".to_string());
@@ -1838,7 +1862,7 @@ impl WinChild {
         if is_batch_path(&resolved) {
             let cmdline = make_bat_cmdline(&resolved, args)?;
             let cmd_exe = system_cmd_exe();
-            return Self::spawn_process(&cmd_exe, &cmdline, capture, program).map_err(|(_, msg)| msg);
+            return Self::spawn_process(&cmd_exe, &cmdline, capture, cwd, program).map_err(|(_, msg)| msg);
         }
         let mut cmdline = String::new();
         quote_win_arg(&mut cmdline, &resolved);
@@ -1846,19 +1870,29 @@ impl WinChild {
             cmdline.push(' ');
             quote_win_arg(&mut cmdline, a);
         }
-        Self::spawn_process(&resolved, &cmdline, capture, program).map_err(|(_, msg)| msg)
+        Self::spawn_process(&resolved, &cmdline, capture, cwd, program).map_err(|(_, msg)| msg)
     }
 
     pub fn spawn_shell(shell_cmd: &str, capture: bool) -> Result<Self, String> {
+        Self::spawn_shell_in_dir(shell_cmd, capture, None)
+    }
+
+    pub fn spawn_shell_in_dir(shell_cmd: &str, capture: bool, cwd: Option<&str>) -> Result<Self, String> {
         if shell_cmd.bytes().any(|b| b == 0) {
             return Err("shell command contains NUL byte".to_string());
         }
         let cmd_exe = system_cmd_exe();
-        Self::spawn_process(&cmd_exe, &format!("cmd.exe /d /s /c \"{shell_cmd}\""), capture, "cmd.exe")
+        Self::spawn_process(&cmd_exe, &format!("cmd.exe /d /s /c \"{shell_cmd}\""), capture, cwd, "cmd.exe")
             .map_err(|(_, msg)| msg)
     }
 
-    fn spawn_process(app_path: &str, cmdline: &str, capture: bool, label: &str) -> Result<Self, (u32, String)> {
+    fn spawn_process(
+        app_path: &str,
+        cmdline: &str,
+        capture: bool,
+        cwd: Option<&str>,
+        label: &str,
+    ) -> Result<Self, (u32, String)> {
         let sa = SecurityAttributes {
             n_length: std::mem::size_of::<SecurityAttributes>() as u32,
             lp_security_descriptor: std::ptr::null_mut(),
@@ -1898,6 +1932,8 @@ impl WinChild {
             let mut pi: ProcessInformation = std::mem::zeroed();
             let app_w = wide(app_path);
             let mut cmd_w = wide(cmdline);
+            let cwd_w = cwd.map(wide);
+            let cwd_ptr = cwd_w.as_ref().map_or(std::ptr::null(), |w| w.as_ptr());
             let ok = CreateProcessW(
                 app_w.as_ptr(),
                 cmd_w.as_mut_ptr(),
@@ -1906,7 +1942,7 @@ impl WinChild {
                 1, // bInheritHandles = TRUE
                 0,
                 std::ptr::null(),
-                std::ptr::null(),
+                cwd_ptr,
                 &si,
                 &mut pi,
             );
@@ -3203,11 +3239,6 @@ pub fn verify_authenticode(path: &str) -> Result<(bool, String, Option<String>, 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn SetEnvironmentVariableW(name: *const u16, val: *const u16) -> i32;
-    }
 
     #[test]
     fn env_var_distinguishes_empty_from_unset() {
