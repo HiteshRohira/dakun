@@ -68,6 +68,19 @@ jobs:
           ls -l "$BIN"
           sh scripts/smoke.sh "$BIN"
 
+      # The static Linux binary must run on any distro, not just the Ubuntu runner.
+      - name: Smoke test on Alpine, Debian, Fedora
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          for img in alpine:latest debian:stable-slim fedora:latest; do
+            echo "== $img"
+            docker run --rm -v "$PWD/out:/d" -v "$PWD/scripts:/s" "$img" sh -c '
+              if command -v apt-get >/dev/null; then
+                apt-get update -qq && apt-get install -y -qq ca-certificates >/dev/null
+              fi
+              sh /s/smoke.sh /d/dakun'
+          done
+
       - name: Package
         shell: bash
         run: |

@@ -5,8 +5,8 @@ An ultra-small, ultra-fast cross-platform utility CLI built in Rust specifically
 Every command in `dakun` is backed by empirical recurrence across real macOS and Windows agent transcripts, replacing recurring multi-line Python, PowerShell, AppleScript, and Win32 scripts with one native, JSON-first binary plus a self-managed portable tool cache (`~/.dakun/tools`).
 
 - **313 KiB** single binary on Apple Silicon, linked only against `libSystem` (system frameworks load on demand)
-- **~1.9 ms** cold launch (native harness, 100 runs), about 2x faster than v0 (3.9 ms)
-- **59 commands**, every one benchmarked 50 times; averages are listed below
+- **2.1 ms** cold launch (`dakun --version`, mean of 100 runs); `python3 -c pass` takes 21.1 ms on the same machine
+- **56 commands** (`dakun list`), each benchmarked over 50 runs; averages are listed below
 
 ## Install
 
@@ -22,7 +22,9 @@ Windows (PowerShell):
 irm https://raw.githubusercontent.com/HiteshRohira/dakun/main/install.ps1 | iex
 ```
 
-Both scripts pick the right build for your OS and CPU, verify its SHA-256, and install to `~/.local/bin` (Windows: `%LOCALAPPDATA%\dakun\bin`, added to your user PATH). Set `DAKUN_VERSION=v0.2.0` to pin a release or `DAKUN_INSTALL_DIR` to change the location.
+Both scripts pick the right build for your OS and CPU, verify its SHA-256, and install to `~/.local/bin` (Windows: `%LOCALAPPDATA%\dakun\bin`, added to your user PATH). Set `DAKUN_VERSION=v0.2.0` to pin a release or `DAKUN_INSTALL_DIR` to change the location, for example `curl -fsSL .../install.sh | DAKUN_VERSION=v0.2.0 sh`.
+
+To uninstall, delete the binary and the tool cache: `rm ~/.local/bin/dakun; rm -rf ~/.dakun` (Windows: `Remove-Item -Recurse "$env:LOCALAPPDATA\dakun", "$HOME\.dakun"`, then remove `%LOCALAPPDATA%\dakun\bin` from your user PATH).
 
 Prebuilt binaries are on the [latest release](https://github.com/HiteshRohira/dakun/releases/latest):
 
@@ -41,12 +43,15 @@ The Linux binaries are statically linked (musl, OpenSSL built in), so they run o
 
 | Domain | macOS | Linux | Windows |
 | :--- | :--- | :--- | :--- |
-| `data`, `bin`, `net`, `log`, `run`, `bench` | Full | Full | Full |
-| `img` | Full (`raster` via Quick Look / sips) | Full (`raster` needs resvg or rsvg-convert) | Full (`raster` needs resvg or rsvg-convert) |
-| `media` | Full, needs ffmpeg | Full, needs ffmpeg | Full, needs ffmpeg |
-| `sys` | Full | No `settings`; `ports` reads `/proc`; `ps` needs procps | Full (`settings` reads the Registry) |
-| `screen` | Full | Not supported | Full |
-| `env` | Full | `ensure` has portable downloads for adb and jadx | Full |
+| `data`, `net`, `log`, `run`, `bench` | Full | Full (`data sqlite` needs the sqlite3 CLI) | Full (`data sqlite` needs the sqlite3 CLI) |
+| `bin` | Full (`sign` uses codesign) | Partial: `sign` only reports that it is unsupported | Full (`sign` checks Authenticode via PowerShell) |
+| `img` | Full: PNG, JPEG, WebP, GIF, BMP, TIFF; `raster` via Quick Look / sips | Partial: PNG, JPEG and WebP only; `raster` needs resvg or rsvg-convert | Partial: PNG, JPEG and WebP only; `raster` needs resvg or rsvg-convert |
+| `media` | Full, needs ffmpeg (`env ensure ffmpeg` installs it with Homebrew) | Full, needs ffmpeg from your package manager | Full, needs ffmpeg (`env ensure ffmpeg` downloads a portable build) |
+| `sys` | Full | Partial: no `settings`; `ports`, `ps` and `kill` read `/proc` | Full (`settings` reads the Registry) |
+| `screen` | Full | Not supported (commands exit 1 with an error) | Full (Win32 and GDI; `record` needs ffmpeg) |
+| `env` | Full: portable rg, adb, jadx; Homebrew fallback | Partial: portable adb and jadx; no package-manager fallback | Full: portable rg, adb, jadx, ffmpeg; WinGet fallback |
+
+CI smoke-tests every build on macOS, Windows and Ubuntu, and runs the static Linux binary on Debian, Fedora and Alpine as well.
 
 Build from source:
 
@@ -56,16 +61,30 @@ cargo build --release          # standard build
 sh scripts/smoke.sh ./target/release/dakun   # cross-platform smoke test
 ```
 
+## Use with agents
+
+Agents use dakun when their instructions mention it. Add this to `AGENTS.md`, `CLAUDE.md` or your system prompt:
+
+```markdown
+## Command-line tools
+
+`dakun` is on PATH. Use it instead of writing one-off Python, PowerShell or shell scripts for: freeing ports and killing processes, screenshots and image diffs, probing media, HTTP checks and readiness waits, archives and binaries, JSON queries, hard timeouts, and build-log triage.
+
+- `dakun list` prints every command; `dakun <domain> help` prints flags.
+- Output is JSON. Exit code 1 means failure, with the reason in "error".
+- Prefer `dakun run --timeout N -- <cmd>` for anything that might hang.
+```
+
 ## Conventions
 
-- Output is JSON. It is pretty-printed in a terminal and single-line when piped or captured (what agents see). `--pretty` and `--minify` force either form.
+- Output is JSON. It is pretty-printed in a terminal and single-line when piped or captured (what agents see). `--pretty` and `--minify` force either form. A few commands print plain text where that is the point (`net fetch` prints the body, `bin strings` and `env path` print lines); pass `--json` to wrap them.
 - Errors go to stderr as `{"ok":false,"error":"..."}` with exit code 1. Commands that return a result object on failure (`run`, `bin hash --expect`, `net fetch -o/--json`) print one object with `"ok": false` and an `error` field instead, still exiting 1.
 - Short flags: `-o` out, `-n` limit, `-m` match, `-t` timeout, `-X` method, `-H` header, `-d` data, `-w` width, `-c` cols, `-r` raw, `-f` force.
 - `dakun list [domain]` prints the machine-readable catalog; `dakun <domain> help` prints flags for a domain and `dakun <domain> <command> --help` for one command.
 
 ## Runtime figures
 
-**Avg** is the mean of 50 measured runs (+3 warmup) on an Apple M1 Pro (16 GB, macOS 27.2) with local fixtures. Each figure includes about 1 ms of process-spawn overhead from the Python harness (`scripts/bench_all.py`). Commands that call an external tool (ffmpeg, lsof, ps, codesign, osascript, qlmanage) are marked with `ext:` and are bound by that tool's runtime. The full spread analysis (p50, p95, max, variance, failures) is in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+**Avg** is the mean of 50 measured runs (+3 warmup) of the v0.1.0 build on an Apple M1 Pro (16 GB, macOS 27.2) with local fixtures. Each figure includes about 1 ms of process-spawn overhead from the Python harness (`scripts/bench_all.py`). Commands that call an external tool (ffmpeg, lsof, ps, codesign, osascript, qlmanage) are marked with `ext:` and are bound by that tool's runtime. The full spread analysis (p50, p95, max, variance, failures) is in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
 ## Command reference
 
@@ -86,7 +105,7 @@ sh scripts/smoke.sh ./target/release/dakun   # cross-platform smoke test
 | Command | Usage | What it does | Avg |
 | :--- | :--- | :--- | ---: |
 | `info` | `img info <img...>` | Dimensions, aspect, alpha, mean luma, stddev, average color, size | 3.22 ms |
-| `resize` | `img resize <in> -o <out> [--max N \| --width W --height H]` | Downscale and/or convert by extension (PNG, JPEG, WebP, GIF, BMP, TIFF) | 3.49 ms |
+| `resize` | `img resize <in> -o <out> [--max N \| --width W --height H]` | Downscale and/or convert by extension (PNG, JPEG, WebP; GIF, BMP and TIFF on macOS only) | 3.49 ms |
 | `crop` | `img crop <in> -o <out> --box x,y,w,h` | Crop a region. Errors if the box starts outside the image or is empty; a box running past the edge is clipped and reported (`clipped`, `requested`) | 3.64 ms |
 | `diff` | `img diff <a> <b> [-o diff.png] [--threshold 10]` | Changed pixels, percent, MAE, bounding box, optional heatmap | 3.98 ms |
 | `blank` | `img blank <img...> [--threshold 4]` | Classify black, white, solid color, or content | 3.07 ms |
@@ -94,7 +113,9 @@ sh scripts/smoke.sh ./target/release/dakun   # cross-platform smoke test
 | `annotate` | `img annotate <in> -o <out> [--box "x,y,w,h:label;..."] [--point "x,y;..."]` | Draw boxes, labels, crosshairs | 4.31 ms |
 | `raster` | `img raster <svg\|icns\|pdf> -o <out.png> [--size 512]` | Rasterize via resvg, rsvg-convert, sips, or Quick Look | ext: 192 ms |
 
-### `media`: audio/video QA (needs ffmpeg; `dakun env ensure ffmpeg`)
+### `media`: audio and video QA
+
+Needs ffmpeg on PATH or in `~/.dakun/tools`. `dakun env ensure ffmpeg` downloads a portable build on Windows and installs it with Homebrew on macOS; on Linux, install it with your package manager.
 
 | Command | Usage | What it does | Avg |
 | :--- | :--- | :--- | ---: |
@@ -109,11 +130,11 @@ sh scripts/smoke.sh ./target/release/dakun   # cross-platform smoke test
 
 | Command | Usage | What it does | Avg |
 | :--- | :--- | :--- | ---: |
-| `displays` | `screen displays` | Displays with bounds, pixel size, main flag | 41.2 ms |
+| `displays` | `screen displays` | Displays with bounds, pixel size, main flag (macOS and Windows) | 41.2 ms |
 | `windows` | `screen windows [--app name]` | Visible windows: id, pid, app, title, bounds | 59.5 ms |
 | `focus` | `screen focus <app>` | Bring app to front (macOS `open -a`, AppleScript fallback; Win32 on Windows) | ext: 50.5 ms |
 | `move` | `screen move <app> --box x,y,w,h` | Move and resize front window (System Events on macOS, Win32 on Windows) | ext: 1,725 ms* |
-| `capture` | `screen capture -o <out.png> [--display N \| --window ID \| --box x,y,w,h]` | Screenshot display, window, or region | ext: 93.5 ms |
+| `capture` | `screen capture -o <out.png> [--display N \| --window ID \| --box x,y,w,h]` | Screenshot display, window, or region (`screencapture` on macOS, GDI on Windows) | ext: 93.5 ms |
 | `record` | `screen record -o <out.mp4> [--duration 5] [--fps 30] [--display 1:none]` | Bounded recording via ffmpeg | bound by `--duration` |
 
 \* measured on the error path (nonexistent app) so no real windows were moved.
