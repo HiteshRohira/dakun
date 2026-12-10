@@ -189,7 +189,235 @@ fn save_img(img: &RgbaImg, out_path: &str) -> Result<(), String> {
     std::fs::write(out_path, &encoded).map_err(|e| format!("failed saving '{out_path}': {e}"))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+fn load_img(path: &str) -> Result<RgbaImg, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("failed opening image '{path}': {e}"))?;
+    match crate::winapi::wic_decode(&bytes) {
+        Ok((w, h, data)) => Ok(RgbaImg { w, h, data }),
+        Err(wic_err) => {
+            if let Ok((w, h, data)) = decode_webp_vp8l_simple(&bytes) {
+                return Ok(RgbaImg { w, h, data });
+            }
+            Err(format!("failed opening image '{path}': {wic_err}"))
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn save_img(img: &RgbaImg, out_path: &str) -> Result<(), String> {
+    let ext = Path::new(out_path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("png")
+        .to_ascii_lowercase();
+    let encoded = match ext.as_str() {
+        "jpg" | "jpeg" => crate::winapi::wic_encode(img.w, img.h, &img.data, "jpg")?,
+        "webp" => encode_webp_lossless(img.w, img.h, &img.data),
+        "gif" => crate::winapi::wic_encode(img.w, img.h, &img.data, "gif")?,
+        "bmp" => crate::winapi::wic_encode(img.w, img.h, &img.data, "bmp")?,
+        "tif" | "tiff" => crate::winapi::wic_encode(img.w, img.h, &img.data, "tiff")?,
+        _ => crate::winapi::wic_encode(img.w, img.h, &img.data, "png")?,
+    };
+    std::fs::write(out_path, &encoded).map_err(|e| format!("failed saving '{out_path}': {e}"))
+}
+
+#[cfg(target_os = "windows")]
+pub fn save_rgba_png(w: u32, h: u32, rgba: &[u8], out_path: &str) -> Result<(), String> {
+    let encoded = crate::winapi::wic_encode(w, h, rgba, "png")?;
+    std::fs::write(out_path, &encoded).map_err(|e| format!("failed saving '{out_path}': {e}"))
+}
+
+/// Minimal fallback decoder for lossless RIFF/VP8L WebP (used on Windows when the OS WebP WIC codec is absent).
+#[cfg(target_os = "windows")]
+fn decode_webp_vp8l_simple(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if bytes.len() < 25 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return Err("not a WebP".to_string());
+    }
+    // Locate VP8L chunk
+    let mut pos = 12usize;
+    let mut vp8l: Option<&[u8]> = None;
+    while pos + 8 <= bytes.len() {
+        let tag = &bytes[pos..pos + 4];
+        let clen = u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]]) as usize;
+        let start = pos + 8;
+        let end = start.saturating_add(clen).min(bytes.len());
+        if tag == b"VP8L" {
+            vp8l = Some(&bytes[start..end]);
+            break;
+        }
+        pos = end + (clen & 1);
+    }
+    let data = vp8l.ok_or_else(|| "no VP8L chunk".to_string())?;
+    if data.len() < 5 || data[0] != 0x2F {
+        return Err("invalid VP8L signature".to_string());
+    }
+    struct Br<'a> {
+        b: &'a [u8],
+        pos: usize,
+        acc: u64,
+        bits: u32,
+    }
+    impl<'a> Br<'a> {
+        fn need(&mut self, n: u32) {
+            while self.bits < n && self.pos < self.b.len() {
+                self.acc |= (self.b[self.pos] as u64) << self.bits;
+                self.pos += 1;
+                self.bits += 8;
+            }
+        }
+        fn get(&mut self, n: u32) -> u32 {
+            self.need(n);
+            let v = (self.acc & ((1u64 << n) - 1)) as u32;
+            self.acc >>= n;
+            self.bits = self.bits.saturating_sub(n);
+            v
+        }
+    }
+    let mut br = Br { b: &data[1..], pos: 0, acc: 0, bits: 0 };
+    let w = br.get(14) + 1;
+    let h = br.get(14) + 1;
+    let _alpha = br.get(1);
+    if br.get(3) != 0 {
+        return Err("unsupported VP8L version".to_string());
+    }
+    // Only handles transform-free, cache-free, single-group uniform/simple Huffman VP8L (e.g. dakun's own output)
+    if br.get(1) != 0 || br.get(1) != 0 || br.get(1) != 0 {
+        return Err("WebP requires Windows WebP WIC extension".to_string());
+    }
+    // Read 5 Huffman code groups (G=280, R=256, B=256, A=256, Dist=40)
+    fn read_huff(br: &mut Br, alpha: usize) -> Result<Vec<(u16, u8)>, String> {
+        // Returns (code_rev, len) -> symbol via simple table or single/two-symbol
+        let is_simple = br.get(1);
+        if is_simple == 1 {
+            let two = br.get(1);
+            let first8 = br.get(1);
+            let s0 = br.get(if first8 == 1 { 8 } else { 1 }) as u16;
+            if two == 0 {
+                return Ok(vec![(s0, 0)]);
+            }
+            let s1 = br.get(8) as u16;
+            return Ok(vec![(s0, 1), (s1, 1)]);
+        }
+        let num_cl = br.get(4) as usize + 4;
+        const ORDER: [usize; 19] = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        let mut cl_lens = [0u8; 19];
+        for i in 0..num_cl.min(19) {
+            cl_lens[ORDER[i]] = br.get(3) as u8;
+        }
+        let cl_tree = build_huff(&cl_lens)?;
+        let max_sym = if br.get(1) == 1 {
+            let bits = 2 + 2 * br.get(3);
+            (br.get(bits) as usize + 2).min(alpha)
+        } else {
+            alpha
+        };
+        let mut lens = vec![0u8; alpha];
+        let mut i = 0usize;
+        let mut prev_nonzero = 8u8;
+        let mut rem = max_sym;
+        while i < alpha && rem > 0 {
+            let sym = decode_sym(br, &cl_tree)? as usize;
+            rem -= 1;
+            match sym {
+                0..=15 => {
+                    lens[i] = sym as u8;
+                    if sym > 0 {
+                        prev_nonzero = sym as u8;
+                    }
+                    i += 1;
+                }
+                16 => {
+                    let rep = br.get(2) as usize + 3;
+                    for _ in 0..rep {
+                        if i < alpha { lens[i] = prev_nonzero; i += 1; }
+                    }
+                }
+                17 => {
+                    let rep = br.get(3) as usize + 3;
+                    i = (i + rep).min(alpha);
+                }
+                18 => {
+                    let rep = br.get(7) as usize + 11;
+                    i = (i + rep).min(alpha);
+                }
+                _ => return Err("invalid VP8L code length".to_string()),
+            }
+        }
+        build_huff(&lens)
+    }
+    fn build_huff(lens: &[u8]) -> Result<Vec<(u16, u8)>, String> {
+        let mut max_len = 0u8;
+        let mut counts = [0u32; 16];
+        for &l in lens {
+            if l > 15 { return Err("VP8L code too long".to_string()); }
+            if l > 0 { counts[l as usize] += 1; max_len = max_len.max(l); }
+        }
+        if max_len == 0 {
+            return Ok(vec![(0, 0)]);
+        }
+        let mut next_code = [0u32; 16];
+        let mut code = 0u32;
+        for bits in 1..=max_len as usize {
+            code = (code + counts[bits - 1]) << 1;
+            next_code[bits] = code;
+        }
+        let tsize = 1usize << max_len;
+        let mut table = vec![(0u16, 0u8); tsize];
+        for (sym, &l) in lens.iter().enumerate() {
+            if l == 0 { continue; }
+            let c = next_code[l as usize];
+            next_code[l as usize] += 1;
+            let rev = (c.reverse_bits() >> (32 - l)) as usize;
+            let step = 1usize << l;
+            let mut idx = rev;
+            while idx < tsize {
+                table[idx] = (sym as u16, l);
+                idx += step;
+            }
+        }
+        Ok(table)
+    }
+    fn decode_sym(br: &mut Br, table: &[(u16, u8)]) -> Result<u16, String> {
+        if table.len() == 1 && table[0].1 == 0 {
+            return Ok(table[0].0);
+        }
+        let bits = table.len().trailing_zeros();
+        br.need(bits);
+        let idx = (br.acc & ((1u64 << bits) - 1)) as usize;
+        let (sym, l) = table[idx];
+        if l == 0 {
+            return Err("invalid VP8L Huffman code".to_string());
+        }
+        br.acc >>= l;
+        br.bits = br.bits.saturating_sub(l as u32);
+        Ok(sym)
+    }
+
+    let tg = read_huff(&mut br, 280)?;
+    let tr = read_huff(&mut br, 256)?;
+    let tb = read_huff(&mut br, 256)?;
+    let ta = read_huff(&mut br, 256)?;
+    let _td = read_huff(&mut br, 40)?;
+
+    let count = (w as usize).checked_mul(h as usize).ok_or_else(|| "image too large".to_string())?;
+    let mut rgba = Vec::with_capacity(count * 4);
+    for _ in 0..count {
+        let g = decode_sym(&mut br, &tg)?;
+        if g >= 256 {
+            return Err("WebP LZ77 requires Windows WebP WIC extension".to_string());
+        }
+        let r = decode_sym(&mut br, &tr)?;
+        let b = decode_sym(&mut br, &tb)?;
+        let a = decode_sym(&mut br, &ta)?;
+        rgba.push(r as u8);
+        rgba.push(g as u8);
+        rgba.push(b as u8);
+        rgba.push(a as u8);
+    }
+    Ok((w, h, rgba))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn load_img(path: &str) -> Result<RgbaImg, String> {
     let img = image::open(path).map_err(|e| format!("failed opening image '{path}': {e}"))?;
     let rgba = img.to_rgba8();
@@ -201,7 +429,7 @@ fn load_img(path: &str) -> Result<RgbaImg, String> {
     })
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn save_img(img: &RgbaImg, out_path: &str) -> Result<(), String> {
     use image::{DynamicImage, ImageFormat, RgbaImage};
     let rgba = RgbaImage::from_raw(img.w, img.h, img.data.clone())
@@ -449,7 +677,7 @@ fn push_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
 }
 
 /// Compact pure-Rust lossless WebP (RIFF + VP8L) encoder with zero dependencies.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn encode_webp_lossless(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     struct BitWriter {
         buf: Vec<u8>,

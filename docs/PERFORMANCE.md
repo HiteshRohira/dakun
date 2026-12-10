@@ -11,6 +11,21 @@ Measured 2026-12-10 on the same Apple M1 Pro (16 GB, macOS 27.2) with `dakun ben
 | `dakun list --minify` | 2.17 | 2.10 | 2.81 | 3.39 |
 | `python3 -c pass` (Python 3.12.10, for comparison) | 21.14 | 21.16 | 21.69 | 22.27 |
 
+## Windows x86_64 binary size and launch time
+
+Measured 2026-12-10 on Windows 10.0.26300 (AMD Ryzen 5 5600 6-Core / 12 logical cores, 16 GB RAM, Rust 1.100.1, MSVC 14.44).
+
+- Before (`cargo build --release --target x86_64-pc-windows-msvc` with `RUSTFLAGS="-C target-feature=+crt-static"`): **1,281,536 bytes** (1,251.5 KiB; 1,282,560 bytes in CI).
+- After (`TARGET=x86_64-pc-windows-msvc ./scripts/build-tiny.sh`, zero external crate dependencies, lazy WinHTTP + WIC, pure-Rust RFC 1951 deflate/inflate, direct Win32 process/thread/stdio/entry, `build-std` with `optimize_for_size,compiler-builtins-mem`, linking only OS DLLs including `api-ms-win-crt-math-l1-1-0.dll`): **362,496 bytes** (354.0 KiB), **198,725 bytes** zipped (-71.7%).
+
+Cold launch measured with `dakun bench --runs 100 --warmup 5` on the 362,496-byte binary:
+
+| Command | Mean (ms) | p50 (ms) | p95 (ms) | Max (ms) |
+| :--- | ---: | ---: | ---: | ---: |
+| `dakun --version` | 10.32 | 10.02 | 12.87 | 16.60 |
+| `dakun --help` | 9.78 | 9.61 | 11.56 | 12.69 |
+| `dakun list --minify` | 11.00 | 9.93 | 16.55 | 28.07 |
+
 ## v0.1.0 per-command results
 
 Measured 2026-12-05 on an Apple M1 Pro (16 GB, macOS 27.2) with `scripts/bench_all.py`: 50 measured runs plus 3 warmup per command, local fixtures, local HTTP and mock CDP servers. All times are wall-clock per invocation and include about 1 ms of Python process-spawn overhead. "Before" is the v0 build (1,124,944 bytes). "After" is v0.1.0 (303,616 bytes).

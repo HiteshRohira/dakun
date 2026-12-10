@@ -679,10 +679,7 @@ fn cmd_capture(args: &Args) -> Result<(), String> {
     {
         let (x, y, w, h) = win_api::capture_rect(args.opt("display"), args.opt("window"), args.opt("box"))?;
         let rgba = win_api::capture(x, y, w, h)?;
-        image::RgbaImage::from_raw(w as u32, h as u32, rgba)
-            .ok_or_else(|| "invalid capture buffer".to_string())?
-            .save_with_format(out_path, image::ImageFormat::Png)
-            .map_err(|e| format!("failed saving '{out_path}': {e}"))?;
+        crate::img::save_rgba_png(w as u32, h as u32, &rgba, out_path)?;
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     return Err("screen capture is supported on macOS and Windows".to_string());

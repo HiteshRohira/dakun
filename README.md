@@ -45,7 +45,7 @@ The Linux binaries are statically linked (musl, OpenSSL built in), so they run o
 | :--- | :--- | :--- | :--- |
 | `data`, `net`, `log`, `run`, `bench` | Full | Full (`data sqlite` needs the sqlite3 CLI) | Full (`data sqlite` needs the sqlite3 CLI) |
 | `bin` | Full (`sign` uses codesign) | Partial: `sign` only reports that it is unsupported | Full (`sign` checks Authenticode via PowerShell) |
-| `img` | Full: PNG, JPEG, WebP, GIF, BMP, TIFF; `raster` via Quick Look / sips | Partial: PNG, JPEG and WebP only; `raster` needs resvg or rsvg-convert | Partial: PNG, JPEG and WebP only; `raster` needs resvg or rsvg-convert |
+| `img` | Full: PNG, JPEG, WebP, GIF, BMP, TIFF; `raster` via Quick Look / sips | Partial: PNG, JPEG and WebP only; `raster` needs resvg or rsvg-convert | Partial: PNG, JPEG, WebP, GIF, BMP, TIFF (lossy WebP decode uses the Windows WebP WIC codec if installed); `raster` needs resvg or rsvg-convert |
 | `media` | Full, needs ffmpeg (`env ensure ffmpeg` installs it with Homebrew) | Full, needs ffmpeg from your package manager | Full, needs ffmpeg (`env ensure ffmpeg` downloads a portable build) |
 | `sys` | Full | Partial: no `settings`; `ports`, `ps` and `kill` read `/proc` | Full (`settings` reads the Registry) |
 | `screen` | Full | Not supported (commands exit 1 with an error) | Full (Win32 and GDI; `record` needs ffmpeg) |
@@ -57,7 +57,7 @@ Build from source:
 
 ```bash
 cargo build --release          # standard build
-./scripts/build-tiny.sh        # ultra-compact build (~313 KiB on macOS, needs rust-src for build-std)
+./scripts/build-tiny.sh        # ultra-compact build (313 KiB macOS arm64, 354 KiB Windows x86_64; needs rust-src for build-std)
 sh scripts/smoke.sh ./target/release/dakun   # cross-platform smoke test
 ```
 
@@ -105,7 +105,7 @@ Agents use dakun when their instructions mention it. Add this to `AGENTS.md`, `C
 | Command | Usage | What it does | Avg |
 | :--- | :--- | :--- | ---: |
 | `info` | `img info <img...>` | Dimensions, aspect, alpha, mean luma, stddev, average color, size | 3.22 ms |
-| `resize` | `img resize <in> -o <out> [--max N \| --width W --height H]` | Downscale and/or convert by extension (PNG, JPEG, WebP; GIF, BMP and TIFF on macOS only) | 3.49 ms |
+| `resize` | `img resize <in> -o <out> [--max N \| --width W --height H]` | Downscale and/or convert by extension (PNG, JPEG, WebP; GIF, BMP and TIFF on macOS and Windows) | 3.49 ms |
 | `crop` | `img crop <in> -o <out> --box x,y,w,h` | Crop a region. Errors if the box starts outside the image or is empty; a box running past the edge is clipped and reported (`clipped`, `requested`) | 3.64 ms |
 | `diff` | `img diff <a> <b> [-o diff.png] [--threshold 10]` | Changed pixels, percent, MAE, bounding box, optional heatmap | 3.98 ms |
 | `blank` | `img blank <img...> [--threshold 4]` | Classify black, white, solid color, or content | 3.07 ms |

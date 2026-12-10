@@ -120,7 +120,7 @@ fn resolve_tool_with_path(name: &str, path_var: Option<&str>) -> Option<String> 
     }
     #[cfg(target_os = "windows")]
     {
-        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        if let Some(local_app) = crate::cli::env_var("LOCALAPPDATA") {
             let winget_links = PathBuf::from(&local_app).join("Microsoft\\WinGet\\Links");
             for en in &exe_names {
                 let p = winget_links.join(en);
@@ -352,7 +352,7 @@ pub fn cmd_doctor(args: &Args) -> Result<(), String> {
     let mut warnings = Vec::new();
     #[cfg(target_os = "windows")]
     {
-        if let Ok(path_var) = std::env::var("PATH") {
+        if let Some(path_var) = crate::cli::env_var("PATH") {
             if path_var.to_ascii_lowercase().contains("windowsapps") {
                 warnings.push(Value::str_val("WindowsApps alias folder is in PATH (watch out for Store python stub)"));
             }

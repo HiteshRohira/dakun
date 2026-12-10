@@ -536,7 +536,9 @@ fn cmd_kill(args: &Args) -> Result<(), String> {
 fn cmd_info(args: &Args) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let cores = mac_sysctl_u64(b"hw.logicalcpu\0").unwrap_or(1);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    let cores = crate::winapi::cpu_count() as u64;
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let cores = std::thread::available_parallelism()
         .map(|n| n.get() as u64)
         .unwrap_or(1);
@@ -603,7 +605,7 @@ fn cmd_info(args: &Args) -> Result<(), String> {
         if let Some(bytes) = ram {
             pairs.push(("ram_gb", Value::num((bytes as f64 / 1073741824.0 * 10.0).round() / 10.0)));
         }
-        if let Ok(host) = std::env::var("COMPUTERNAME") {
+        if let Some(host) = crate::cli::env_var("COMPUTERNAME") {
             pairs.push(("hostname", Value::str_val(host)));
         }
     }

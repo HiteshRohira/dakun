@@ -49,15 +49,14 @@ jobs:
             mkdir -p out && cp target/${{ matrix.target }}/release/dakun out/dakun'
           sudo chown -R "$(id -u)" out target
 
-      # Windows: static CRT so there is no VC++ redistributable dependency.
+      # Windows: ultra-compact build (build-std + optimize_for_size, zero VC++ redist dependency, links OS UCRT math only).
       - name: Build (Windows)
         if: matrix.kind == 'windows'
         shell: bash
-        env:
-          RUSTFLAGS: -C target-feature=+crt-static
         run: |
           rustup target add ${{ matrix.target }}
-          cargo build --release --target ${{ matrix.target }}
+          rustup component add rust-src
+          TARGET=${{ matrix.target }} ./scripts/build-tiny.sh
           mkdir -p out && cp target/${{ matrix.target }}/release/dakun.exe out/dakun.exe
 
       - name: Smoke test

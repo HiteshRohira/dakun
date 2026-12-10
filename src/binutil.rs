@@ -39,7 +39,11 @@ fn raw_inflate(raw: &[u8]) -> Result<Vec<u8>, String> {
     {
         crate::dylib::zlib_inflate(raw, -15)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        crate::winapi::raw_inflate(raw)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         miniz_oxide::inflate::decompress_to_vec(raw).map_err(|e| format!("inflate failed: {e:?}"))
     }
@@ -50,7 +54,11 @@ fn raw_deflate(content: &[u8]) -> Vec<u8> {
     {
         crate::dylib::zlib_deflate(content, 6, -15).unwrap_or_else(|_| content.to_vec())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        crate::winapi::raw_deflate(content)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         miniz_oxide::deflate::compress_to_vec(content, 6)
     }

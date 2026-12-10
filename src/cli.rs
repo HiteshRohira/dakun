@@ -1,7 +1,7 @@
 //! Minimal zero-dependency CLI argument parser and direct-I/O output helpers.
 
 use crate::json::Value;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 use std::io::{self, Read};
 
 #[derive(Debug, Clone)]
@@ -195,7 +195,9 @@ pub fn sleep_ms(ms: u64) {
         };
         unsafe { nanosleep(&ts, std::ptr::null_mut()) };
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    crate::winapi::sleep_ms(ms);
+    #[cfg(not(any(unix, target_os = "windows")))]
     std::thread::sleep(std::time::Duration::from_millis(ms));
 }
 
@@ -217,7 +219,9 @@ pub fn write_fd(fd: i32, mut bytes: &[u8]) {
 pub fn write_stdout_bytes(bytes: &[u8]) {
     #[cfg(unix)]
     write_fd(1, bytes);
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    crate::winapi::write_stdout(bytes);
+    #[cfg(not(any(unix, target_os = "windows")))]
     {
         use std::io::Write;
         let _ = io::stdout().write_all(bytes);
@@ -237,7 +241,9 @@ pub fn write_stderr_line(s: &str) {
     buf.push('\n');
     #[cfg(unix)]
     write_fd(2, buf.as_bytes());
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    crate::winapi::write_stderr(buf.as_bytes());
+    #[cfg(not(any(unix, target_os = "windows")))]
     {
         use std::io::Write;
         let _ = io::stderr().write_all(buf.as_bytes());
@@ -267,7 +273,11 @@ pub fn read_input_bytes(path: Option<&str>) -> Result<Vec<u8>, String> {
                 }
                 Ok(out)
             }
-            #[cfg(not(unix))]
+            #[cfg(target_os = "windows")]
+            {
+                crate::winapi::read_stdin()
+            }
+            #[cfg(not(any(unix, target_os = "windows")))]
             {
                 let mut buf = Vec::new();
                 io::stdin()
@@ -362,7 +372,12 @@ fn stdout_is_tty() -> bool {
     unsafe { isatty(1) == 1 }
 }
 
-#[cfg(not(unix))]
+#[cfg(target_os = "windows")]
+fn stdout_is_tty() -> bool {
+    crate::winapi::stdout_is_tty()
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
 fn stdout_is_tty() -> bool {
     use std::io::IsTerminal;
     io::stdout().is_terminal()
@@ -399,17 +414,31 @@ pub fn env_var(key: &str) -> Option<String> {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(target_os = "windows")]
+pub fn env_var(key: &str) -> Option<String> {
+    crate::winapi::env_var(key)
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
 pub fn env_var(key: &str) -> Option<String> {
     std::env::var(key).ok()
 }
 
+#[allow(dead_code)]
 pub fn temp_dir() -> std::path::PathBuf {
     #[cfg(unix)]
     {
         std::path::PathBuf::from(env_var("TMPDIR").unwrap_or_else(|| "/tmp".to_string()))
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    {
+        std::path::PathBuf::from(
+            env_var("TEMP")
+                .or_else(|| env_var("TMP"))
+                .unwrap_or_else(|| ".".to_string()),
+        )
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
     {
         std::env::temp_dir()
     }
@@ -423,7 +452,11 @@ pub fn get_pid() -> u32 {
         }
         unsafe { getpid() as u32 }
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    {
+        crate::winapi::get_pid()
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
     {
         std::process::id()
     }
@@ -652,7 +685,31 @@ pub fn run_cmd_capture(program: &str, args: &[&str]) -> Result<(i32, String, Str
             String::from_utf8_lossy(&err_bytes).into_owned(),
         ))
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    {
+        let mut child = crate::winapi::WinChild::spawn(program, args, true)?;
+        let mut out_bytes = Vec::new();
+        let mut err_bytes = Vec::new();
+        loop {
+            let drained = child.drain_pipes(&mut out_bytes, &mut err_bytes);
+            if child.try_wait().is_some() {
+                // Drain remaining buffered bytes after exit
+                while child.drain_pipes(&mut out_bytes, &mut err_bytes) {}
+                child.close_pipes();
+                break;
+            }
+            if !drained {
+                crate::winapi::sleep_ms(1);
+            }
+        }
+        let code = child.wait();
+        Ok((
+            code,
+            String::from_utf8_lossy(&out_bytes).into_owned(),
+            String::from_utf8_lossy(&err_bytes).into_owned(),
+        ))
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
     {
         let out = std::process::Command::new(program)
             .args(args)

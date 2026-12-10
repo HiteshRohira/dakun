@@ -642,8 +642,8 @@ for pid in out:
       <div class="plat">
         <h3><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 5.1l7.4-1v7.1H3V5.1zm0 13.8l7.4 1v-7H3v6zm8.2 1.1L21 21.4V12.9h-9.8v7.1zm0-15.9v7.1H21V2.6l-9.8 1.5z"/></svg>Windows</h3>
         <div class="arch"><code>x86_64</code><code>arm64</code></div>
-        <p>Static CRT, so no Visual C++ runtime to install. Windows, displays and capture call Win32 and GDI directly; <code>sys settings</code> and <code>bin sign</code> use reg.exe and PowerShell.</p>
-        <p class="size">1.2 MiB binary · 631 KB download</p>
+        <p>No Visual C++ runtime to install: loads WinHTTP and WIC on demand and links only OS DLLs (including UCRT math). Displays and capture call Win32 and GDI directly; <code>sys settings</code> and <code>bin sign</code> use reg.exe and PowerShell.</p>
+        <p class="size">354 KiB binary · 199 KB download</p>
       </div>
     </div>
 
@@ -662,7 +662,7 @@ for pid in out:
           <tr><th>img</th>
             <td data-os="macOS"><span class="y">Full</span><small>PNG, JPEG, WebP, GIF, BMP, TIFF; <code>raster</code> via Quick Look</small></td>
             <td data-os="Linux"><span class="p">Partial</span><small>PNG, JPEG and WebP only; <code>raster</code> needs resvg or rsvg-convert</small></td>
-            <td data-os="Windows"><span class="p">Partial</span><small>PNG, JPEG and WebP only; <code>raster</code> needs resvg or rsvg-convert</small></td></tr>
+            <td data-os="Windows"><span class="p">Partial</span><small>PNG, JPEG, WebP, GIF, BMP, TIFF (lossy WebP decode needs the OS WebP WIC codec); <code>raster</code> needs resvg or rsvg-convert</small></td></tr>
           <tr><th>media</th>
             <td data-os="macOS"><span class="y">Full</span><small>needs ffmpeg; <code>env ensure ffmpeg</code> installs it with Homebrew</small></td>
             <td data-os="Linux"><span class="y">Full</span><small>needs ffmpeg from your package manager</small></td>
