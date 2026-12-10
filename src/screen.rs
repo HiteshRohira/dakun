@@ -351,7 +351,7 @@ mod win_api {
         unsafe {
             EnumWindows(enum_cb, &mut state as *mut EnumState as isize);
         }
-        let Some((hwnd, _, _, _)) = state.items.first().copied() else {
+        let Some(&(hwnd, _, _, _)) = state.items.first() else {
             return Err(format!("no visible window matching '{filter}'"));
         };
         unsafe {
@@ -494,6 +494,9 @@ fn cmd_capture(args: &Args) -> Result<(), String> {
             return Err(format!("screen capture failed: {}", stderr.trim()));
         }
     }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    return Err("screen capture is supported on macOS and Windows".to_string());
+    #[allow(unreachable_code)]
     let size = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
     print_json(
         &Value::obj(vec![

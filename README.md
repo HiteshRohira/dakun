@@ -1,6 +1,6 @@
 # dakun
 
-An ultra-small, ultra-fast cross-platform utility CLI built in Rust specifically for AI agents.
+An ultra-small, ultra-fast cross-platform utility CLI built in Rust specifically for AI agents. Runs on macOS, Linux and Windows.
 
 Every command in `dakun` is backed by empirical recurrence across real macOS and Windows agent transcripts, replacing recurring multi-line Python, PowerShell, AppleScript, and Win32 scripts with one native, JSON-first binary plus a self-managed portable tool cache (`~/.dakun/tools`).
 
@@ -10,24 +10,50 @@ Every command in `dakun` is backed by empirical recurrence across real macOS and
 
 ## Install
 
-Download the prebuilt binary from the [latest release](https://github.com/HiteshRohira/dakun/releases/latest):
+macOS and Linux:
 
 ```bash
-# macOS Apple Silicon
-curl -fsSL -o /tmp/dakun.tar.gz \
-  https://github.com/HiteshRohira/dakun/releases/latest/download/dakun-aarch64-apple-darwin.tar.gz
-tar -xzf /tmp/dakun.tar.gz -C /tmp
-install -m 755 /tmp/dakun ~/.local/bin/dakun   # or /usr/local/bin
-dakun --version
+curl -fsSL https://raw.githubusercontent.com/HiteshRohira/dakun/main/install.sh | sh
 ```
 
-If you downloaded it through a browser, clear the quarantine flag once: `xattr -d com.apple.quarantine ~/.local/bin/dakun`.
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/HiteshRohira/dakun/main/install.ps1 | iex
+```
+
+Both scripts pick the right build for your OS and CPU, verify its SHA-256, and install to `~/.local/bin` (Windows: `%LOCALAPPDATA%\dakun\bin`, added to your user PATH). Set `DAKUN_VERSION=v0.2.0` to pin a release or `DAKUN_INSTALL_DIR` to change the location.
+
+Prebuilt binaries are on the [latest release](https://github.com/HiteshRohira/dakun/releases/latest):
+
+| Platform | Asset |
+| :--- | :--- |
+| macOS Apple Silicon | `dakun-aarch64-apple-darwin.tar.gz` |
+| macOS Intel | `dakun-x86_64-apple-darwin.tar.gz` |
+| Linux x86_64 (static, any distro) | `dakun-x86_64-unknown-linux-musl.tar.gz` |
+| Linux ARM64 (static, any distro) | `dakun-aarch64-unknown-linux-musl.tar.gz` |
+| Windows x86_64 | `dakun-x86_64-pc-windows-msvc.zip` |
+| Windows ARM64 | `dakun-aarch64-pc-windows-msvc.zip` |
+
+The Linux binaries are statically linked (musl, OpenSSL built in), so they run on any distro without a matching glibc or libssl. If you download a macOS binary through a browser, clear the quarantine flag once: `xattr -d com.apple.quarantine ~/.local/bin/dakun`.
+
+### Platform support
+
+| Domain | macOS | Linux | Windows |
+| :--- | :--- | :--- | :--- |
+| `data`, `bin`, `net`, `log`, `run`, `bench` | Full | Full | Full |
+| `img` | Full (`raster` via Quick Look / sips) | Full (`raster` needs resvg or rsvg-convert) | Full (`raster` needs resvg or rsvg-convert) |
+| `media` | Full, needs ffmpeg | Full, needs ffmpeg | Full, needs ffmpeg |
+| `sys` | Full | No `settings`; `ports` reads `/proc`; `ps` needs procps | Full (`settings` reads the Registry) |
+| `screen` | Full | Not supported | Full |
+| `env` | Full | `ensure` has portable downloads for adb and jadx | Full |
 
 Build from source:
 
 ```bash
 cargo build --release          # standard build
-./scripts/build-tiny.sh        # ultra-compact build (~313 KiB, needs rust-src for build-std)
+./scripts/build-tiny.sh        # ultra-compact build (~313 KiB on macOS, needs rust-src for build-std)
+sh scripts/smoke.sh ./target/release/dakun   # cross-platform smoke test
 ```
 
 ## Conventions

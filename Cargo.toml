@@ -1,6 +1,6 @@
 [package]
 name = "dakun"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Ultra-small, ultra-fast cross-platform utility CLI built for AI agents"
 
@@ -10,6 +10,10 @@ description = "Ultra-small, ultra-fast cross-platform utility CLI built for AI a
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 miniz_oxide = "0.9"
 native-tls = "0.2"
+
+# Static OpenSSL on Linux so one binary runs on any distro (glibc or musl, no libssl.so needed).
+[target.'cfg(target_os = "linux")'.dependencies]
+native-tls = { version = "0.2", features = ["vendored"] }
 
 [profile.release]
 opt-level = "z"

@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Ultra-compact release build (~300 KB on Apple Silicon macOS):
+# Ultra-compact release build (~300 KB on Apple Silicon macOS). Set TARGET=<triple> to cross-build.
 # Rebuilds libstd with optimize_for_size + panic=immediate-abort and places _main on page 0.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ORDER_FILE="$(mktemp)"
 trap 'rm -f "$ORDER_FILE"' EXIT
 printf "_main\n" > "$ORDER_FILE"
 
-TARGET="$(rustc -vV | awk '/^host:/ { print $2 }')"
+TARGET="${TARGET:-$(rustc -vV | awk '/^host:/ { print $2 }')}"
 FLAGS="-C force-unwind-tables=no -C panic=immediate-abort -Z unstable-options"
 if [[ "$TARGET" == *apple-darwin* ]]; then
   FLAGS="$FLAGS -C link-arg=-Wl,-dead_strip -C link-arg=-Wl,-order_file,$ORDER_FILE"

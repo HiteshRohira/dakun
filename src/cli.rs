@@ -442,15 +442,18 @@ impl UnixChild {
         use std::ffi::{CString, c_char, c_int, c_void};
 
         unsafe extern "C" {
+            #[cfg(target_os = "macos")]
             fn _NSGetEnviron() -> *mut *mut *mut c_char;
+            #[cfg(not(target_os = "macos"))]
+            static environ: *const *const c_char;
             fn pipe(fds: *mut c_int) -> c_int;
             fn close(fd: c_int) -> c_int;
-            fn posix_spawn_file_actions_init(actions: *mut *mut c_void) -> c_int;
-            fn posix_spawn_file_actions_destroy(actions: *mut *mut c_void) -> c_int;
-            fn posix_spawn_file_actions_adddup2(actions: *mut *mut c_void, fd: c_int, newfd: c_int) -> c_int;
-            fn posix_spawn_file_actions_addclose(actions: *mut *mut c_void, fd: c_int) -> c_int;
+            fn posix_spawn_file_actions_init(actions: *mut c_void) -> c_int;
+            fn posix_spawn_file_actions_destroy(actions: *mut c_void) -> c_int;
+            fn posix_spawn_file_actions_adddup2(actions: *mut c_void, fd: c_int, newfd: c_int) -> c_int;
+            fn posix_spawn_file_actions_addclose(actions: *mut c_void, fd: c_int) -> c_int;
             fn posix_spawn_file_actions_addopen(
-                actions: *mut *mut c_void,
+                actions: *mut c_void,
                 fd: c_int,
                 path: *const c_char,
                 oflag: c_int,
@@ -459,7 +462,7 @@ impl UnixChild {
             fn posix_spawnp(
                 pid: *mut c_int,
                 file: *const c_char,
-                actions: *const *mut c_void,
+                actions: *const c_void,
                 attrp: *const c_void,
                 argv: *const *const c_char,
                 envp: *const *const c_char,
@@ -475,8 +478,11 @@ impl UnixChild {
         let mut argv_ptrs: Vec<*const c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
         argv_ptrs.push(std::ptr::null());
 
-        let mut actions: *mut c_void = std::ptr::null_mut();
-        unsafe { posix_spawn_file_actions_init(&mut actions) };
+        // posix_spawn_file_actions_t is a pointer on macOS but an ~80-byte struct on glibc/musl;
+        // 128 aligned bytes covers both.
+        let mut actions_buf = [0u64; 16];
+        let actions = actions_buf.as_mut_ptr() as *mut c_void;
+        unsafe { posix_spawn_file_actions_init(actions) };
 
         let mut out_fds = [-1i32; 2];
         let mut err_fds = [-1i32; 2];
@@ -486,40 +492,43 @@ impl UnixChild {
                 unsafe {
                     if out_fds[0] >= 0 { close(out_fds[0]); close(out_fds[1]); }
                     if err_fds[0] >= 0 { close(err_fds[0]); close(err_fds[1]); }
-                    posix_spawn_file_actions_destroy(&mut actions);
+                    posix_spawn_file_actions_destroy(actions);
                 }
                 return Err(format!("pipe failed for '{program}'"));
             }
             unsafe {
-                posix_spawn_file_actions_adddup2(&mut actions, out_fds[1], 1);
-                posix_spawn_file_actions_adddup2(&mut actions, err_fds[1], 2);
-                posix_spawn_file_actions_addclose(&mut actions, out_fds[0]);
-                posix_spawn_file_actions_addclose(&mut actions, out_fds[1]);
-                posix_spawn_file_actions_addclose(&mut actions, err_fds[0]);
-                posix_spawn_file_actions_addclose(&mut actions, err_fds[1]);
+                posix_spawn_file_actions_adddup2(actions, out_fds[1], 1);
+                posix_spawn_file_actions_adddup2(actions, err_fds[1], 2);
+                posix_spawn_file_actions_addclose(actions, out_fds[0]);
+                posix_spawn_file_actions_addclose(actions, out_fds[1]);
+                posix_spawn_file_actions_addclose(actions, err_fds[0]);
+                posix_spawn_file_actions_addclose(actions, err_fds[1]);
             }
         } else {
             let devnull = b"/dev/null\0".as_ptr() as *const c_char;
             unsafe {
-                posix_spawn_file_actions_addopen(&mut actions, 1, devnull, 1, 0);
-                posix_spawn_file_actions_addopen(&mut actions, 2, devnull, 1, 0);
+                posix_spawn_file_actions_addopen(actions, 1, devnull, 1, 0);
+                posix_spawn_file_actions_addopen(actions, 2, devnull, 1, 0);
             }
         }
 
         let mut pid: c_int = 0;
         let rc = unsafe {
+            #[cfg(target_os = "macos")]
             let envp = *_NSGetEnviron() as *const *const c_char;
+            #[cfg(not(target_os = "macos"))]
+            let envp = environ;
             posix_spawnp(
                 &mut pid,
                 c_prog.as_ptr(),
-                &actions,
+                actions,
                 std::ptr::null(),
                 argv_ptrs.as_ptr(),
                 envp,
             )
         };
         unsafe {
-            posix_spawn_file_actions_destroy(&mut actions);
+            posix_spawn_file_actions_destroy(actions);
             if out_fds[1] >= 0 { close(out_fds[1]); }
             if err_fds[1] >= 0 { close(err_fds[1]); }
         }
