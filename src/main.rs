@@ -68,8 +68,13 @@ const LIST_COMPACT: &[u8] = concat!(
 .as_bytes();
 
 #[cfg(all(unix, not(test)))]
+/// C entry point.
+///
+/// # Safety
+///
+/// Called once by the C runtime with a valid `argv` of `argc` NUL-terminated strings.
 #[unsafe(no_mangle)]
-pub extern "C" fn main(argc: i32, argv: *const *const std::ffi::c_char) -> i32 {
+pub unsafe extern "C" fn main(argc: i32, argv: *const *const std::ffi::c_char) -> i32 {
     if argc <= 1 {
         write_stdout_bytes(HELP_TEXT);
         return 0;

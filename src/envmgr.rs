@@ -139,11 +139,10 @@ fn resolve_tool_with_path(name: &str, path_var: Option<&str>, include_wsl_mounts
         }
     }
     let tool_sub = dakun_tools_dir().join(name);
-    if tool_sub.is_dir() {
-        if let Some(found) = find_exe_recursive(&tool_sub, &exe_names, 4) {
+    if tool_sub.is_dir()
+        && let Some(found) = find_exe_recursive(&tool_sub, &exe_names, 4) {
             return Some(found.to_string_lossy().into_owned());
         }
-    }
 
     // 2. Check PATH
     if let Some(path_var) = path_var {
@@ -216,13 +215,11 @@ fn find_exe_recursive(dir: &Path, names: &[String], depth: usize) -> Option<Path
     for entry in rd.flatten() {
         let p = entry.path();
         if p.is_file() {
-            if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-                if let Some(rank) = names.iter().position(|n| n.eq_ignore_ascii_case(fname)) {
-                    if best.as_ref().is_none_or(|(r, _)| rank < *r) {
+            if let Some(fname) = p.file_name().and_then(|s| s.to_str())
+                && let Some(rank) = names.iter().position(|n| n.eq_ignore_ascii_case(fname))
+                    && best.as_ref().is_none_or(|(r, _)| rank < *r) {
                         best = Some((rank, p));
                     }
-                }
-            }
         } else if p.is_dir() {
             subdirs.push(p);
         }
@@ -381,12 +378,11 @@ fn scan_many_tools(tools: &[&str], path_var: Option<&str>) -> Vec<Option<String>
         scan_dir(Path::new(dir), false, &mut results, &mut remaining);
     }
     #[cfg(target_os = "windows")]
-    if remaining > 0 {
-        if let Some(local_app) = crate::cli::env_var_nonempty("LOCALAPPDATA") {
+    if remaining > 0
+        && let Some(local_app) = crate::cli::env_var_nonempty("LOCALAPPDATA") {
             let winget_links = PathBuf::from(&local_app).join("Microsoft\\WinGet\\Links");
             scan_dir(&winget_links, false, &mut results, &mut remaining);
         }
-    }
 
     results
 }
@@ -395,7 +391,7 @@ fn cmd_list(args: &Args) -> Result<(), String> {
     let path_var = crate::cli::env_var("PATH");
     let resolved_all = resolve_many_tools(MANAGED_TOOLS, path_var.as_deref());
     let mut rows = Vec::new();
-    for (&t, resolved) in MANAGED_TOOLS.iter().zip(resolved_all.into_iter()) {
+    for (&t, resolved) in MANAGED_TOOLS.iter().zip(resolved_all) {
         let source = match &resolved {
             Some(p) if p.contains(".dakun") => "dakun-cache",
             Some(_) => "system",
@@ -454,8 +450,8 @@ fn cmd_path(args: &Args) -> Result<(), String> {
 
 fn cmd_ensure(args: &Args) -> Result<(), String> {
     let tool = args.req_pos(0, "tool")?;
-    if !args.has("force") {
-        if let Some(existing) = resolve_tool(tool) {
+    if !args.has("force")
+        && let Some(existing) = resolve_tool(tool) {
             print_json(
                 &Value::obj(vec![
                     ("ok", Value::Bool(true)),
@@ -467,7 +463,6 @@ fn cmd_ensure(args: &Args) -> Result<(), String> {
             );
             return Ok(());
         }
-    }
 
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
@@ -572,7 +567,7 @@ fn cmd_ensure(args: &Args) -> Result<(), String> {
             ]),
             !args.has("minify"),
         );
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "windows")]
     {
@@ -600,11 +595,11 @@ fn cmd_ensure(args: &Args) -> Result<(), String> {
             ]),
             !args.has("minify"),
         );
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "linux")]
     {
-        return ensure_linux_pkgmgr(tool, args);
+        ensure_linux_pkgmgr(tool, args)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     Err(format!("no portable recipe configured for '{tool}' on {os}/{arch}"))
@@ -729,7 +724,7 @@ pub fn cmd_doctor(args: &Args) -> Result<(), String> {
     let resolved_all = resolve_many_tools(MANAGED_TOOLS, path_var.as_deref());
     let mut available = Vec::new();
     let mut missing = Vec::new();
-    for (&t, resolved) in MANAGED_TOOLS.iter().zip(resolved_all.into_iter()) {
+    for (&t, resolved) in MANAGED_TOOLS.iter().zip(resolved_all) {
         if let Some(p) = resolved {
             available.push(Value::obj(vec![
                 ("tool", Value::str_val(t)),
@@ -744,11 +739,10 @@ pub fn cmd_doctor(args: &Args) -> Result<(), String> {
     let mut warnings = Vec::new();
     #[cfg(target_os = "windows")]
     {
-        if let Some(path_var) = crate::cli::env_var("PATH") {
-            if path_var.to_ascii_lowercase().contains("windowsapps") {
+        if let Some(path_var) = crate::cli::env_var("PATH")
+            && path_var.to_ascii_lowercase().contains("windowsapps") {
                 warnings.push(Value::str_val("WindowsApps alias folder is in PATH (watch out for Store python stub)"));
             }
-        }
     }
 
     let out = Value::obj(vec![

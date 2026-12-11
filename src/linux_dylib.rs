@@ -126,7 +126,7 @@ const Z_NO_FLUSH: c_int = 0;
 const Z_FINISH: c_int = 4;
 const Z_DEFLATED: c_int = 8;
 const Z_DEFAULT_STRATEGY: c_int = 0;
-const ZLIB_VER: *const c_char = b"1.2.12\0".as_ptr() as *const c_char;
+const ZLIB_VER: *const c_char = c"1.2.12".as_ptr();
 
 fn zero_zstream() -> ZStream {
     ZStream {
@@ -494,12 +494,11 @@ pub fn openssl_https_exchange(
             "/etc/pki/tls/certs/ca-bundle.crt",
             "/etc/ssl/cert.pem",
         ] {
-            if std::path::Path::new(path).exists() {
-                if let Ok(cp) = CString::new(path) {
+            if std::path::Path::new(path).exists()
+                && let Ok(cp) = CString::new(path) {
                     (s.ctx_load_verify_locations)(ctx, cp.as_ptr(), std::ptr::null());
                     break;
                 }
-            }
         }
         (s.ctx_set_verify)(ctx, 1, std::ptr::null()); // SSL_VERIFY_PEER
     }

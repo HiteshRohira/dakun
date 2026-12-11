@@ -352,11 +352,10 @@ fn validate_arg_name(aname: &str) -> Result<(), String> {
 #[inline(never)]
 fn lookup_pair(table: &'static str, key: &str) -> Option<(&'static str, &'static str)> {
     for pair in table.split(' ') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k.eq_ignore_ascii_case(key) {
+        if let Some((k, v)) = pair.split_once('=')
+            && k.eq_ignore_ascii_case(key) {
                 return Some((k, v));
             }
-        }
     }
     None
 }
@@ -368,11 +367,10 @@ fn lang_ext(lang: &str) -> Result<(&'static str, &'static str), String> {
 }
 
 fn infer_lang(file_src: Option<&str>, body: &str) -> Option<&'static str> {
-    if let Some(ext) = file_src.and_then(|p| last_component(p).rsplit_once('.').map(|x| x.1)) {
-        if let Some((_, lang)) = lookup_pair(EXT_LANGS, ext) {
+    if let Some(ext) = file_src.and_then(|p| last_component(p).rsplit_once('.').map(|x| x.1))
+        && let Some((_, lang)) = lookup_pair(EXT_LANGS, ext) {
             return Some(lang);
         }
-    }
     let rest = body.lines().next()?.strip_prefix("#!")?.trim();
     let mut parts = rest.split_whitespace();
     let base = last_component(parts.next()?);
@@ -616,11 +614,10 @@ fn load_from_root(
 
 #[inline(never)]
 fn resolve_script(name: &str) -> Result<(&'static str, String, String, Value), String> {
-    if let Some(local_root) = find_local_dir(false) {
-        if let Some(found) = load_from_root(&local_root, name, "local")? {
+    if let Some(local_root) = find_local_dir(false)
+        && let Some(found) = load_from_root(&local_root, name, "local")? {
             return Ok(found);
         }
-    }
     if let Some(found) = load_from_root(&global_scripts_dir(), name, "global")? {
         return Ok(found);
     }
@@ -868,12 +865,11 @@ fn cmd_run(args: &Args) -> Result<(), String> {
         }
     }
     for (idx, p) in args.positionals.iter().enumerate().skip(1) {
-        if !declared.is_empty() && idx < args.literal_start {
-            if let Some((k, v)) = p.split_once('=') {
+        if !declared.is_empty() && idx < args.literal_start
+            && let Some((k, v)) = p.split_once('=') {
                 kv.push((k, v));
                 continue;
             }
-        }
         extra.push(p.as_str());
     }
 
@@ -987,23 +983,20 @@ fn find_git_bash_exe(exe_name: &str) -> Option<(String, &'static [&'static str])
         }
         None
     };
-    if let Some(git_path) = resolve_tool("git") {
-        if let Some(git_root) = parent_of(&git_path).and_then(parent_of) {
-            if let Some(p) = check_root(git_root) {
+    if let Some(git_path) = resolve_tool("git")
+        && let Some(git_root) = parent_of(&git_path).and_then(parent_of)
+            && let Some(p) = check_root(git_root) {
                 return Some((p, &[]));
             }
-        }
-    }
     for root in [r"C:\Program Files\Git", r"C:\Program Files (x86)\Git"] {
         if let Some(p) = check_root(root) {
             return Some((p, &[]));
         }
     }
-    if let Some(local_app) = env_var_nonempty("LOCALAPPDATA") {
-        if let Some(p) = check_root(&join2(&local_app, r"Programs\Git")) {
+    if let Some(local_app) = env_var_nonempty("LOCALAPPDATA")
+        && let Some(p) = check_root(&join2(&local_app, r"Programs\Git")) {
             return Some((p, &[]));
         }
-    }
     None
 }
 
@@ -1031,12 +1024,11 @@ fn scan_dir(dir: &str, scope: &'static str, rows: &mut Vec<Value>, skip_existing
         let Some(name) = meta_str(&meta, "name") else {
             continue;
         };
-        if skip_existing {
-            if let Some(existing) = rows.iter_mut().find(|v| meta_str(v, "name") == Some(name)) {
+        if skip_existing
+            && let Some(existing) = rows.iter_mut().find(|v| meta_str(v, "name") == Some(name)) {
                 set_obj_field(existing, "shadows_global", Value::Bool(true));
                 continue;
             }
-        }
         let Some((_, ext)) = meta_str(&meta, "lang").and_then(|l| lang_ext(l).ok()) else {
             continue;
         };
@@ -1064,18 +1056,16 @@ fn cmd_list(args: &Args) -> Result<(), String> {
     let global_dir = global_scripts_dir();
 
     let mut rows: Vec<Value> = Vec::new();
-    if !only_global {
-        if let Some(ref ld) = local_dir {
+    if !only_global
+        && let Some(ref ld) = local_dir {
             scan_dir(ld, "local", &mut rows, false);
         }
-    }
     if only_local {
         for v in &mut rows {
-            if let Some(n) = meta_str(v, "name") {
-                if has_meta(&join2(&global_dir, n)) {
+            if let Some(n) = meta_str(v, "name")
+                && has_meta(&join2(&global_dir, n)) {
                     set_obj_field(v, "shadows_global", Value::Bool(true));
                 }
-            }
         }
     } else {
         scan_dir(&global_dir, "global", &mut rows, !only_global);
@@ -1091,11 +1081,10 @@ fn cmd_list(args: &Args) -> Result<(), String> {
 
     let mut shadowed = Vec::new();
     for v in &rows {
-        if matches!(v.get("shadows_global"), Some(Value::Bool(true))) {
-            if let Some(n) = meta_str(v, "name") {
+        if matches!(v.get("shadows_global"), Some(Value::Bool(true)))
+            && let Some(n) = meta_str(v, "name") {
                 shadowed.push(Value::str_val(n));
             }
-        }
     }
 
     let mut top = Obj::new();

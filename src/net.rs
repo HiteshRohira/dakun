@@ -140,8 +140,8 @@ pub fn http_request(
             );
         }
         let resp = http_request_once(method, &current_url, extra_headers, body, timeout_sec)?;
-        if follow_redirects && matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
-            if let Some(loc) = resp.header("location") {
+        if follow_redirects && matches!(resp.status, 301 | 302 | 303 | 307 | 308)
+            && let Some(loc) = resp.header("location") {
                 current_url = if loc.starts_with("http://") || loc.starts_with("https://") {
                     loc.to_string()
                 } else {
@@ -157,7 +157,6 @@ pub fn http_request(
                 };
                 continue;
             }
-        }
         return Ok(resp);
     }
     Err("too many HTTP redirects".to_string())
@@ -334,10 +333,7 @@ fn http_request_once(
 
 fn decode_chunked(mut src: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    loop {
-        let Some(pos) = src.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
+    while let Some(pos) = src.windows(2).position(|w| w == b"\r\n") {
         let len_str = std::str::from_utf8(&src[..pos])
             .unwrap_or("0")
             .split(';')
@@ -364,11 +360,10 @@ fn cmd_fetch(args: &Args) -> Result<(), String> {
     let timeout = args.opt_u32("timeout", 30)? as u64;
     let follow = !args.has("no-follow");
     let mut hdrs = Vec::new();
-    if let Some(h) = args.opt("header") {
-        if let Some((k, v)) = h.split_once(':') {
+    if let Some(h) = args.opt("header")
+        && let Some((k, v)) = h.split_once(':') {
             hdrs.push((k.trim().to_string(), v.trim().to_string()));
         }
-    }
     let body = args.opt("data").map(|s| s.as_bytes());
     let resp = http_request(method, url, &hdrs, body, timeout, follow)?;
     // Like `curl --fail-with-body`: HTTP 4xx/5xx exits 1 unless --no-fail.
@@ -473,19 +468,17 @@ fn cmd_extract(args: &Args) -> Result<(), String> {
     for tag in find_tags(&html, "meta") {
         let key = attr_val(&tag, "property").or_else(|| attr_val(&tag, "name"));
         let val = attr_val(&tag, "content");
-        if let (Some(k), Some(v)) = (key, val) {
-            if k.starts_with("og:") || k.starts_with("twitter:") || k == "description" {
+        if let (Some(k), Some(v)) = (key, val)
+            && (k.starts_with("og:") || k.starts_with("twitter:") || k == "description") {
                 meta_og.push((k, Value::str_val(v)));
             }
-        }
     }
     let mut links = Vec::new();
     for tag in find_tags(&html, "a") {
-        if let Some(href) = attr_val(&tag, "href") {
-            if !href.is_empty() && !href.starts_with('#') && links.len() < 100 {
+        if let Some(href) = attr_val(&tag, "href")
+            && !href.is_empty() && !href.starts_with('#') && links.len() < 100 {
                 links.push(Value::str_val(href));
             }
-        }
     }
     let mut json_ld = Vec::new();
     let mut search_from = 0;
@@ -543,13 +536,12 @@ fn find_tags(html: &str, tag: &str) -> Vec<String> {
     while let Some(idx) = lc[pos..].find(&needle) {
         let abs = pos + idx;
         let next_ch = lc.as_bytes().get(abs + needle.len()).copied().unwrap_or(b' ');
-        if matches!(next_ch, b' ' | b'\t' | b'\n' | b'>' | b'/') {
-            if let Some(end) = lc[abs..].find('>') {
+        if matches!(next_ch, b' ' | b'\t' | b'\n' | b'>' | b'/')
+            && let Some(end) = lc[abs..].find('>') {
                 out.push(html[abs..abs + end + 1].to_string());
                 pos = abs + end + 1;
                 continue;
             }
-        }
         pos = abs + needle.len();
     }
     out
@@ -680,11 +672,10 @@ fn handle_http_static(mut stream: TcpStream, root: &Path) {
         if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
             break;
         }
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("range") {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("range") {
                 range_hdr = Some(v.trim().to_string());
             }
-        }
     }
 
     let rel = raw_path.trim_start_matches('/');
@@ -703,8 +694,8 @@ fn handle_http_static(mut stream: TcpStream, root: &Path) {
     let mime = guess_mime(&path);
     let total = bytes.len();
 
-    if let Some(rh) = range_hdr.and_then(|r| r.strip_prefix("bytes=").map(|s| s.to_string())) {
-        if let Some((s_str, e_str)) = rh.split_once('-') {
+    if let Some(rh) = range_hdr.and_then(|r| r.strip_prefix("bytes=").map(|s| s.to_string()))
+        && let Some((s_str, e_str)) = rh.split_once('-') {
             let start = s_str.parse::<usize>().unwrap_or(0).min(total.saturating_sub(1));
             let end = if e_str.is_empty() {
                 total.saturating_sub(1)
@@ -724,7 +715,6 @@ fn handle_http_static(mut stream: TcpStream, root: &Path) {
                 return;
             }
         }
-    }
 
     let hdr = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"

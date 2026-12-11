@@ -85,10 +85,10 @@ fn dct_cos_table() -> [[f32; 8]; 8] {
     let mut c = [[0.0f32; 8]; 8];
     let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
     let pi_16 = std::f32::consts::PI / 16.0;
-    for k in 0..8 {
+    for (k, row) in c.iter_mut().enumerate() {
         let scale = if k == 0 { 0.5 * inv_sqrt2 } else { 0.5 };
-        for n in 0..8 {
-            c[k][n] = scale * ((2 * n + 1) as f32 * k as f32 * pi_16).cos();
+        for (n, v) in row.iter_mut().enumerate() {
+            *v = scale * ((2 * n + 1) as f32 * k as f32 * pi_16).cos();
         }
     }
     c
@@ -202,11 +202,11 @@ fn fdct_quant_encode(
         }
     }
     let mut coeff = [0i32; 64];
-    for u in 0..8 {
+    for (u, cos_u) in cos.iter().enumerate() {
         for v in 0..8 {
             let mut s = 0.0f32;
             for r in 0..8 {
-                s += cos[u][r] * tmp[r * 8 + v];
+                s += cos_u[r] * tmp[r * 8 + v];
             }
             let idx = u * 8 + v;
             coeff[idx] = (s / qtable[idx] as f32).round() as i32;
@@ -392,7 +392,7 @@ impl<'a> JpegBitReader<'a> {
         if self.marker_hit {
             return Ok(0);
         }
-        while self.pos < self.data.len() {
+        if self.pos < self.data.len() {
             let b = self.data[self.pos];
             self.pos += 1;
             if b != 0xFF {
@@ -611,6 +611,7 @@ fn refine_nz(coeff: &mut [i16; 64], k: usize, p1: i16, m1: i16, br: &mut JpegBit
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_progressive_block(
     coeff: &mut [i16; 64],
     dc_h: &HuffDec,
@@ -828,7 +829,7 @@ pub fn decode_jpeg_baseline(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> 
             0xDD if seg.len() >= 2 => {
                 restart_interval = u16::from_be_bytes([seg[0], seg[1]]) as usize;
             }
-            0xC0 | 0xC1 | 0xC2 => {
+            0xC0..=0xC2 => {
                 // SOF0 (Baseline) / SOF1 (Extended sequential) / SOF2 (Progressive)
                 if seg.len() < 6 {
                     return Err("truncated JPEG SOF".to_string());
@@ -947,7 +948,7 @@ pub fn decode_jpeg_baseline(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> 
                     let c = comps[ci];
                     for by in 0..c.blocks_y {
                         for bx in 0..c.blocks_x {
-                            if restart_interval > 0 && mcu_count > 0 && mcu_count % restart_interval == 0 {
+                            if restart_interval > 0 && mcu_count > 0 && mcu_count.is_multiple_of(restart_interval) {
                                 br.align_and_skip_rst();
                                 prev_dc = [0; 3];
                                 eobrun = 0;
@@ -982,7 +983,7 @@ pub fn decode_jpeg_baseline(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> 
                     // Interleaved scan: MCU grid of mcu_cols x mcu_rows
                     for my in 0..mcu_rows {
                         for mx in 0..mcu_cols {
-                            if restart_interval > 0 && mcu_count > 0 && mcu_count % restart_interval == 0 {
+                            if restart_interval > 0 && mcu_count > 0 && mcu_count.is_multiple_of(restart_interval) {
                                 br.align_and_skip_rst();
                                 prev_dc = [0; 3];
                                 eobrun = 0;
@@ -1254,7 +1255,7 @@ pub fn decode_bmp(b: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         }
     }
     if bpp == 32 && !any_alpha_nz {
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
     }
@@ -1264,7 +1265,7 @@ pub fn decode_bmp(b: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 pub fn encode_bmp(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     let (wu, hu) = (w as usize, h as usize);
     check_alloc_bytes(wu, hu, 4)?;
-    let has_alpha = rgba.chunks_exact(4).any(|p| p[3] != 255);
+    let has_alpha = rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 255);
     let bpp: u16 = if has_alpha { 32 } else { 24 };
     let dib_sz: u32 = if has_alpha { 108 } else { 40 }; // BITMAPV4HEADER for alpha masks
     let hdr_sz = 14 + dib_sz as usize;
@@ -1310,9 +1311,7 @@ pub fn encode_bmp(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
                 out.push(rgba[o + 3]);
             }
         }
-        for _ in 0..pad {
-            out.push(0);
-        }
+        out.resize(out.len() + pad, 0);
     }
     Ok(out)
 }
@@ -1363,7 +1362,7 @@ fn gif_lzw_decode(data: &[u8], min_cs: u8, expected: usize) -> Result<Vec<u8>, S
             break;
         }
         let mut cur = code;
-        let first_byte;
+        
         stack.clear();
         if cur >= next_code {
             let Some(p) = prev else {
@@ -1385,15 +1384,15 @@ fn gif_lzw_decode(data: &[u8], min_cs: u8, expected: usize) -> Result<Vec<u8>, S
                 return Err("GIF LZW cycle".to_string());
             }
         }
-        first_byte = suffix[cur as usize];
+        let first_byte = suffix[cur as usize];
         stack.push(first_byte);
         for &b in stack.iter().rev() {
             if out.len() < expected {
                 out.push(b);
             }
         }
-        if let Some(p) = prev {
-            if (next_code as usize) < 4096 {
+        if let Some(p) = prev
+            && (next_code as usize) < 4096 {
                 prefix[next_code as usize] = p;
                 suffix[next_code as usize] = first_byte;
                 next_code += 1;
@@ -1401,7 +1400,6 @@ fn gif_lzw_decode(data: &[u8], min_cs: u8, expected: usize) -> Result<Vec<u8>, S
                     code_size += 1;
                 }
             }
-        }
         prev = Some(code);
         if out.len() >= expected {
             break;
@@ -1543,7 +1541,7 @@ pub fn decode_gif(b: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 
 fn gif_quantize(rgba: &[u8]) -> (Vec<[u8; 3]>, Vec<u8>, bool) {
     let npix = rgba.len() / 4;
-    let has_trans = rgba.chunks_exact(4).any(|p| p[3] < 128);
+    let has_trans = rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 128);
     let max_opaque = if has_trans { 255usize } else { 256usize };
     let base_idx = if has_trans { 1u8 } else { 0u8 };
 
@@ -1551,24 +1549,24 @@ fn gif_quantize(rgba: &[u8]) -> (Vec<[u8; 3]>, Vec<u8>, bool) {
     let mut exact_map: std::collections::HashMap<u32, u8> = std::collections::HashMap::new();
     let mut exact_pal: Vec<[u8; 3]> = if has_trans { vec![[0, 0, 0]] } else { Vec::new() };
     let mut too_many = false;
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         if has_trans && px[3] < 128 {
             continue;
         }
         let key = ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32);
-        if !exact_map.contains_key(&key) {
+        if let std::collections::hash_map::Entry::Vacant(e) = exact_map.entry(key) {
             if exact_pal.len() >= 256 {
                 too_many = true;
                 break;
             }
             let idx = exact_pal.len() as u8;
-            exact_map.insert(key, idx);
+            e.insert(idx);
             exact_pal.push([px[0], px[1], px[2]]);
         }
     }
     if !too_many {
         let mut indices = Vec::with_capacity(npix);
-        for px in rgba.chunks_exact(4) {
+        for px in rgba.as_chunks::<4>().0 {
             if has_trans && px[3] < 128 {
                 indices.push(0);
             } else {
@@ -1584,7 +1582,7 @@ fn gif_quantize(rgba: &[u8]) -> (Vec<[u8; 3]>, Vec<u8>, bool) {
     let mut sum_r = vec![0u64; 32768];
     let mut sum_g = vec![0u64; 32768];
     let mut sum_b = vec![0u64; 32768];
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         if has_trans && px[3] < 128 {
             continue;
         }
@@ -1674,7 +1672,7 @@ fn gif_quantize(rgba: &[u8]) -> (Vec<[u8; 3]>, Vec<u8>, bool) {
     }
 
     let mut indices = Vec::with_capacity(npix);
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         if has_trans && px[3] < 128 {
             indices.push(0);
         } else {
@@ -1855,8 +1853,8 @@ fn tiff_lzw_decode(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
         for &b in stack.iter().rev() {
             out.push(b);
         }
-        if let Some(p) = prev {
-            if (next_code as usize) < 4096 {
+        if let Some(p) = prev
+            && (next_code as usize) < 4096 {
                 prefix[next_code as usize] = p;
                 suffix[next_code as usize] = first_byte;
                 next_code += 1;
@@ -1865,7 +1863,6 @@ fn tiff_lzw_decode(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
                     code_size += 1;
                 }
             }
-        }
         prev = Some(code);
     }
     Ok(out)
@@ -1979,7 +1976,7 @@ pub fn decode_tiff(b: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
             return Err("truncated TIFF strip".to_string());
         }
         let rows_in_strip = rows_per_strip.min(h.saturating_sub(si * rows_per_strip));
-        let strip_max = (rows_in_strip * row_bytes).max(1024).min(MAX_IMAGE_BYTES);
+        let strip_max = (rows_in_strip * row_bytes).clamp(1024, MAX_IMAGE_BYTES);
         let src = &b[off..off + cnt];
         let mut dec = match compression {
             1 => src.to_vec(),
@@ -2098,9 +2095,7 @@ pub fn encode_tiff(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     out.extend_from_slice(b"II\x2A\x00");
     out.extend_from_slice(&ifd_off.to_le_bytes());
     out.extend_from_slice(&payload);
-    for _ in 0..bps_pad {
-        out.push(0);
-    }
+    out.resize(out.len() + bps_pad as usize, 0);
     for _ in 0..4 {
         out.extend_from_slice(&8u16.to_le_bytes());
     }

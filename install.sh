@@ -119,3 +119,20 @@ case ":$PATH:" in
   *":$DIR:"*) ;;
   *) echo "Add it to your PATH:  export PATH=\"$DIR:\$PATH\"" ;;
 esac
+
+# Warn about other copies (for example an old `cargo install`) that this install does not update.
+old_ifs=$IFS; IFS=:
+for d in $PATH; do
+  [ -n "$d" ] && [ -x "$d/dakun" ] || continue
+  [ "$d/dakun" -ef "$DIR/dakun" ] && continue
+  echo "Note: another dakun is at $d/dakun ($("$d/dakun" --version 2>/dev/null || echo "unknown version")). Remove it if it is older."
+done
+IFS=$old_ifs
+
+cat <<'EOS'
+
+Add these lines to your agent's instructions (AGENTS.md, CLAUDE.md or a system prompt):
+
+- Before writing a throwaway script, run `dakun list` to check for a built-in command. Use `dakun <domain> --help` for usage.
+- If no built-in fits and the script will be useful again, check `dakun script list` for an existing one, then reuse it with `dakun script run <name>`, or save the new script with `dakun script save <name>`.
+EOS

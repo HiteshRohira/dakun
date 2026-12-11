@@ -31,6 +31,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Lint every OS-specific code path once per OS (both Windows entry-point variants); warnings fail the job.
+      - name: Clippy
+        if: matrix.test
+        shell: bash
+        run: |
+          rustup component add clippy
+          rustup target add ${{ matrix.target }}
+          cargo clippy --release --all-targets --target ${{ matrix.target }} -- -D warnings
+          if [ "${{ matrix.kind }}" = windows ]; then
+            RUSTFLAGS="--cfg dakun_no_crt" cargo clippy --release --target ${{ matrix.target }} -- -D warnings
+          fi
+
       # macOS: ultra-compact build (build-std + optimize_for_size), same as the published binaries.
       - name: Build (macOS)
         if: matrix.kind == 'mac'

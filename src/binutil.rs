@@ -682,13 +682,11 @@ fn cmd_binary_info(args: &Args) -> Result<(), String> {
             for e in &entries {
                 if e.name.ends_with(".dex") {
                     dex.push(Value::str_val(&e.name));
-                } else if let Some(rest) = e.name.strip_prefix("lib/") {
-                    if let Some((abi, _)) = rest.split_once('/') {
-                        if !abis.iter().any(|v: &Value| v.as_str() == Some(abi)) {
+                } else if let Some(rest) = e.name.strip_prefix("lib/")
+                    && let Some((abi, _)) = rest.split_once('/')
+                        && !abis.iter().any(|v: &Value| v.as_str() == Some(abi)) {
                             abis.push(Value::str_val(abi));
                         }
-                    }
-                }
             }
             pairs.push(("dex_files", Value::Array(dex)));
             pairs.push(("native_abis", Value::Array(abis)));
@@ -785,11 +783,10 @@ fn push_if_match(out: &mut Vec<String>, s: &str, filter: Option<&str>, limit: us
     if out.len() >= limit {
         return;
     }
-    if let Some(f) = filter {
-        if !s.to_ascii_lowercase().contains(f) {
+    if let Some(f) = filter
+        && !s.to_ascii_lowercase().contains(f) {
             return;
         }
-    }
     out.push(s.to_string());
 }
 
@@ -870,7 +867,7 @@ fn parse_macho_dylibs(data: &[u8]) -> Vec<String> {
     if data.len() < 32 {
         return Vec::new();
     }
-    let slice = if &data[0..4] == &[0xCA, 0xFE, 0xBA, 0xBE] {
+    let slice = if data[0..4] == [0xCA, 0xFE, 0xBA, 0xBE] {
         let nfat = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
         if nfat > 0 && data.len() >= 28 {
             let off = u32::from_be_bytes([data[16], data[17], data[18], data[19]]) as usize;
@@ -882,9 +879,9 @@ fn parse_macho_dylibs(data: &[u8]) -> Vec<String> {
     } else {
         data
     };
-    let (hdr_size, ncmds) = if slice.len() >= 32 && &slice[0..4] == &[0xCF, 0xFA, 0xED, 0xFE] {
+    let (hdr_size, ncmds) = if slice.len() >= 32 && slice[0..4] == [0xCF, 0xFA, 0xED, 0xFE] {
         (32usize, u32::from_le_bytes([slice[16], slice[17], slice[18], slice[19]]) as usize)
-    } else if slice.len() >= 28 && &slice[0..4] == &[0xCE, 0xFA, 0xED, 0xFE] {
+    } else if slice.len() >= 28 && slice[0..4] == [0xCE, 0xFA, 0xED, 0xFE] {
         (28usize, u32::from_le_bytes([slice[16], slice[17], slice[18], slice[19]]) as usize)
     } else {
         return Vec::new();
@@ -1032,7 +1029,7 @@ fn cmd_sign(args: &Args) -> Result<(), String> {
             ("xattrs", Value::str_val(xattr_out.trim())),
         ]);
         print_json(&out, !args.has("minify"));
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "windows")]
     {
@@ -1056,11 +1053,11 @@ fn cmd_sign(args: &Args) -> Result<(), String> {
             ]),
             !args.has("minify"),
         );
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "linux")]
     {
-        return cmd_sign_linux(path, args);
+        cmd_sign_linux(path, args)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
@@ -1107,7 +1104,7 @@ fn check_kernel_module_sig(path: &str) -> Option<Value> {
     if len < (MAGIC.len() + 12) as u64 {
         return None;
     }
-    let tail_len = (MAGIC.len() + 12) as usize;
+    let tail_len = MAGIC.len() + 12;
     f.seek(SeekFrom::End(-(tail_len as i64))).ok()?;
     let mut tail = vec![0u8; tail_len];
     f.read_exact(&mut tail).ok()?;
@@ -1225,11 +1222,10 @@ fn cmd_sign_linux(path: &str, args: &Args) -> Result<(), String> {
         candidates.push(abs);
     }
     // usrmerge: packages may list /lib/... while the file resolves to /usr/lib/...
-    if let Some(rest) = canon.strip_prefix("/usr") {
-        if rest.starts_with('/') {
+    if let Some(rest) = canon.strip_prefix("/usr")
+        && rest.starts_with('/') {
             candidates.push(rest.to_string());
         }
-    }
     if let Some(dpkg) = crate::envmgr::resolve_tool("dpkg") {
         // `dpkg -S` prints `pkg[:arch][, pkg2[:arch]]: /path`; the owner must name exactly our file.
         let owner = candidates.iter().find_map(|cand| {

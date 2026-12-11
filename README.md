@@ -68,17 +68,11 @@ sh scripts/smoke.sh ./target/release/dakun   # cross-platform smoke test
 
 ## Use with agents
 
-Agents use dakun when their instructions mention it. Add this to `AGENTS.md`, `CLAUDE.md` or your system prompt:
+Add these two lines to `AGENTS.md`, `CLAUDE.md` or your system prompt. Agents discover commands with `dakun list`, so the lines stay current as dakun gains commands:
 
 ```markdown
-## Command-line tools
-
-`dakun` is on PATH. Use it instead of writing one-off Python, PowerShell or shell scripts for: freeing ports and killing processes, screenshots and image diffs, probing media, HTTP checks and readiness waits, archives and binaries, JSON queries, hard timeouts, and build-log triage.
-
-- `dakun list` prints every command; `dakun <domain> help` prints flags.
-- Output is JSON. Exit code 1 means failure, with the reason in "error".
-- Prefer `dakun run --timeout N -- <cmd>` for anything that might hang.
-- If a task isn't built in and you expect to run it again, save it once with `dakun script save <name>` and reuse it with `dakun script run <name>`.
+- Before writing a throwaway script, run `dakun list` to check for a built-in command. Use `dakun <domain> --help` for usage.
+- If no built-in fits and the script will be useful again, check `dakun script list` for an existing one, then reuse it with `dakun script run <name>`, or save the new script with `dakun script save <name>`.
 ```
 
 When an agent keeps repeating a project- or machine-specific workflow that isn't a built-in command, it can save the script once with `dakun script save` (globally in `~/.dakun/scripts`, or per-repo in `./.dakun/scripts` with `--local`) and invoke it later with `dakun script run <name>`. Declared arguments are validated before execution and passed both as `DAKUN_ARG_<NAME>` environment variables and positional arguments, timeouts tear down the process tree, and valid JSON stdout is parsed directly into `result`.
@@ -95,6 +89,9 @@ When an agent keeps repeating a project- or machine-specific workflow that isn't
 **Avg** is the mean of 50 measured runs (+3 warmup) of the v0.2.0 build (354,480 bytes, measured 2026-12-11) on an Apple M1 Pro (16 GB, macOS 27.2) with local fixtures. Each figure includes about 1 ms of process-spawn overhead from the Python harness (`scripts/bench_all.py`). Commands that call an external tool (ffmpeg, lsof, ps, codesign, osascript, qlmanage) are marked with `ext:` and are bound by that tool's runtime. The full spread analysis (p50, p95, max, variance, failures) is in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
 ## Command reference
+
+<details>
+<summary>All 61 commands with usage and average latency</summary>
 
 ### Top level
 
@@ -218,6 +215,8 @@ Stores reusable scripts in `~/.dakun/scripts` (override with `DAKUN_SCRIPTS_DIR`
 | `list` | `script list [--local \| --global]` | List saved scripts with scope, metadata, run counts, and local shadowing | 3.03 ms |
 | `show` | `script show <name>` | Print metadata and full script body (local first, then global) | 3.03 ms |
 | `rm` | `script rm <name> [--local]` | Delete one saved script | 3.24 ms |
+
+</details>
 
 ## Reproducing the benchmarks
 

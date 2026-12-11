@@ -96,7 +96,7 @@ const Z_NO_FLUSH: c_int = 0;
 const Z_FINISH: c_int = 4;
 const Z_DEFLATED: c_int = 8;
 const Z_DEFAULT_STRATEGY: c_int = 0;
-const ZLIB_VER: *const c_char = b"1.2.12\0".as_ptr() as *const c_char;
+const ZLIB_VER: *const c_char = c"1.2.12".as_ptr();
 
 fn zero_zstream() -> ZStream {
     ZStream {
@@ -497,7 +497,7 @@ pub fn imageio_decode(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         (f.cg_image_release)(cg_img);
 
         // Un-premultiply alpha for pixels where 0 < a < 255
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             let a = px[3] as u32;
             if a > 0 && a < 255 {
                 px[0] = ((px[0] as u32 * 255 + a / 2) / a).min(255) as u8;
@@ -514,11 +514,11 @@ pub fn imageio_encode(w: u32, h: u32, rgba: &[u8], uti: &str, opaque: bool) -> R
     let f = iio()?;
     let mut premul = rgba.to_vec();
     if opaque {
-        for px in premul.chunks_exact_mut(4) {
+        for px in premul.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
     } else {
-        for px in premul.chunks_exact_mut(4) {
+        for px in premul.as_chunks_mut::<4>().0 {
             let a = px[3] as u32;
             if a < 255 {
                 px[0] = ((px[0] as u32 * a + 127) / 255) as u8;

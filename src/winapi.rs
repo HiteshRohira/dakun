@@ -169,11 +169,10 @@ unsafe extern "system" fn winhttp_status_cb(
         WINHTTP_CALLBACK_STATUS_REQUEST_SENT => {
             t.req_sent = Some(now);
         }
-        WINHTTP_CALLBACK_STATUS_RECEIVING_RESPONSE | WINHTTP_CALLBACK_STATUS_RESPONSE_RECEIVED => {
-            if t.resp_recv.is_none() {
+        WINHTTP_CALLBACK_STATUS_RECEIVING_RESPONSE | WINHTTP_CALLBACK_STATUS_RESPONSE_RECEIVED
+            if t.resp_recv.is_none() => {
                 t.resp_recv = Some(now);
             }
-        }
         _ => {}
     }
 }
@@ -199,7 +198,7 @@ fn split_url(url: &str) -> Result<(bool, String, u16, String), String> {
     } else {
         return Err(format!("URL must start with http:// or https://: '{url}'"));
     };
-    let (host_port, path) = match rest.find(|c| c == '/' || c == '?') {
+    let (host_port, path) = match rest.find(['/', '?']) {
         Some(idx) => {
             let p = &rest[idx..];
             if p.starts_with('?') {
@@ -245,7 +244,7 @@ pub fn winhttp_request(
     }
     let _sess = WinHttpHandle { f, h: h_sess };
 
-    let timeout_ms = (timeout_sec.max(1).min(3600) * 1000) as i32;
+    let timeout_ms = (timeout_sec.clamp(1, 3600) * 1000) as i32;
     unsafe { (f.set_timeouts)(h_sess, timeout_ms, timeout_ms, timeout_ms, timeout_ms) };
 
     let host_w = wide(&host);
@@ -1197,7 +1196,7 @@ pub fn zlib_inflate(input: &[u8]) -> Result<Vec<u8>, String> {
     }
     let cmf = input[0];
     let flg = input[1];
-    if (cmf & 0x0F) != 8 || (((cmf as u16) << 8) | flg as u16) % 31 != 0 {
+    if (cmf & 0x0F) != 8 || !(((cmf as u16) << 8) | flg as u16).is_multiple_of(31) {
         return Err("invalid zlib header".to_string());
     }
     let start = if (flg & 0x20) != 0 { 6 } else { 2 };
@@ -2651,13 +2650,11 @@ pub fn list_processes(
             continue;
         }
         let cmd = process_command_line(pid as u32).unwrap_or_else(|| name.clone());
-        if !name_hit {
-            if let Some(f) = filter {
-                if !cmd.to_ascii_lowercase().contains(f) {
+        if !name_hit
+            && let Some(f) = filter
+                && !cmd.to_ascii_lowercase().contains(f) {
                     continue;
                 }
-            }
-        }
         out.push(WinProc {
             pid,
             ppid,
@@ -2682,8 +2679,8 @@ pub fn kill_pid(pid: u32, force: bool) -> bool {
     if h == 0 {
         return false;
     }
-    if !force {
-        if let Ok(u32_lib) = WinLib::open(b"user32.dll\0") {
+    if !force
+        && let Ok(u32_lib) = WinLib::open(b"user32.dll\0") {
             type EnumWindowsFn = unsafe extern "system" fn(unsafe extern "system" fn(isize, isize) -> i32, isize) -> i32;
             type GetWinPidFn = unsafe extern "system" fn(isize, *mut u32) -> u32;
             type PostMsgFn = unsafe extern "system" fn(isize, u32, usize, isize) -> i32;
@@ -2732,7 +2729,6 @@ pub fn kill_pid(pid: u32, force: bool) -> bool {
                 }
             }
         }
-    }
     let ok = unsafe { TerminateProcess(h, 1) } != 0;
     if ok {
         unsafe { WaitForSingleObject(h, 2000) };
@@ -2954,7 +2950,7 @@ fn format_reg_data(kind: u32, data: &[u8]) -> crate::json::Value {
         1 | 2 => {
             // REG_SZ / REG_EXPAND_SZ
             let u16s: Vec<u16> = data
-                .chunks_exact(2)
+                .as_chunks::<2>().0.iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
             let s = String::from_utf16_lossy(&u16s).trim_end_matches('\0').to_string();
@@ -2971,7 +2967,7 @@ fn format_reg_data(kind: u32, data: &[u8]) -> crate::json::Value {
         7 => {
             // REG_MULTI_SZ
             let u16s: Vec<u16> = data
-                .chunks_exact(2)
+                .as_chunks::<2>().0.iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
             let parts: Vec<String> = u16s

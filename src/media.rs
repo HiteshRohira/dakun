@@ -266,7 +266,7 @@ fn cmd_fixture(args: &Args) -> Result<(), String> {
             run_cmd_capture(&ffmpeg, &["-v", "error", "-y", "-f", "lavfi", "-i", &src_a, out_path])?
         }
         "silence" => {
-            let src_a = format!("anullsrc=r=48000:cl=stereo");
+            let src_a = "anullsrc=r=48000:cl=stereo".to_string();
             run_cmd_capture(&ffmpeg, &["-v", "error", "-y", "-f", "lavfi", "-i", &src_a, "-t", dur, out_path])?
         }
         other => return Err(format!("unknown fixture kind '{other}' (use video, audio, silence)")),

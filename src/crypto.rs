@@ -161,8 +161,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
         }
     };
 
-    let chunks = data.chunks_exact(64);
-    let rem = chunks.remainder();
+    let (chunks, rem) = data.as_chunks::<64>();
     for block in chunks {
         compress(block);
     }
@@ -218,8 +217,7 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
         }
     };
 
-    let chunks = data.chunks_exact(64);
-    let rem = chunks.remainder();
+    let (chunks, rem) = data.as_chunks::<64>();
     for block in chunks {
         compress(block);
     }
@@ -285,8 +283,7 @@ pub fn md5(data: &[u8]) -> [u8; 16] {
         d0 = d0.wrapping_add(d);
     };
 
-    let chunks = data.chunks_exact(64);
-    let rem = chunks.remainder();
+    let (chunks, rem) = data.as_chunks::<64>();
     for block in chunks {
         compress(block);
     }

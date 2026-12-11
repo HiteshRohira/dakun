@@ -490,8 +490,7 @@ fn split_pipeline(expr: &str) -> Vec<String> {
     let mut cur = String::new();
     let mut in_str = false;
     let mut depth = 0i32;
-    let mut chars = expr.chars().peekable();
-    while let Some(c) = chars.next() {
+    for c in expr.chars() {
         if c == '"' {
             in_str = !in_str;
             cur.push(c);

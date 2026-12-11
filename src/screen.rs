@@ -222,11 +222,10 @@ mod mac_cg {
             }
             let owner = read_cf_string(f, unsafe { (f.cf_dict_get)(dict, k_owner) }).unwrap_or_default();
             let title = read_cf_string(f, unsafe { (f.cf_dict_get)(dict, k_name) }).unwrap_or_default();
-            if let Some(ref f_str) = filter_lc {
-                if !owner.to_ascii_lowercase().contains(f_str) && !title.to_ascii_lowercase().contains(f_str) {
+            if let Some(ref f_str) = filter_lc
+                && !owner.to_ascii_lowercase().contains(f_str) && !title.to_ascii_lowercase().contains(f_str) {
                     continue;
                 }
-            }
             let pid = read_cf_i64(f, unsafe { (f.cf_dict_get)(dict, k_pid) }).unwrap_or(0);
             let wid = read_cf_i64(f, unsafe { (f.cf_dict_get)(dict, k_num) }).unwrap_or(0);
             let bdict = unsafe { (f.cf_dict_get)(dict, k_bounds) };
@@ -271,6 +270,7 @@ mod mac_cg {
 mod win_api {
     use crate::json::Value;
 
+    #[allow(clippy::upper_case_acronyms)]
     #[repr(C)]
     #[derive(Default)]
     struct RECT {
@@ -280,6 +280,7 @@ mod win_api {
         bottom: i32,
     }
 
+    #[allow(clippy::upper_case_acronyms)]
     #[repr(C)]
     struct MONITORINFO {
         cb_size: u32,
@@ -288,6 +289,7 @@ mod win_api {
         dw_flags: u32,
     }
 
+    #[allow(clippy::upper_case_acronyms)]
     #[repr(C)]
     struct BITMAPINFOHEADER {
         bi_size: u32,
@@ -303,6 +305,7 @@ mod win_api {
         bi_clr_important: u32,
     }
 
+    #[allow(clippy::upper_case_acronyms)]
     #[repr(C)]
     struct BITMAPINFO {
         header: BITMAPINFOHEADER,
@@ -367,11 +370,10 @@ mod win_api {
             }
             let app = crate::winapi::process_name_by_pid(pid).unwrap_or_default();
             let state = &mut *(lparam as *mut EnumState);
-            if let Some(ref f) = state.filter {
-                if !app.to_ascii_lowercase().contains(f) && !title.to_ascii_lowercase().contains(f) {
+            if let Some(ref f) = state.filter
+                && !app.to_ascii_lowercase().contains(f) && !title.to_ascii_lowercase().contains(f) {
                     return 1;
                 }
-            }
             state.items.push((hwnd, pid, app, title, rect));
             1
         }
@@ -504,7 +506,7 @@ mod win_api {
             if lines != h {
                 return Err("screen capture failed (BitBlt/GetDIBits)".to_string());
             }
-            for px in buf.chunks_exact_mut(4) {
+            for px in buf.as_chunks_mut::<4>().0 {
                 px.swap(0, 2); // BGRA -> RGBA
                 px[3] = 255;
             }
@@ -892,6 +894,8 @@ mod linux_x11 {
             vec![(1, true, 0, 0, sw, sh)]
         }
 
+        /// (window, pid, title, class, x, y, width, height)
+        #[allow(clippy::type_complexity)]
         fn raw_windows(&self) -> Vec<(Window, i64, String, String, i32, i32, i32, i32)> {
             let a_client_list = self.atom("_NET_CLIENT_LIST");
             let a_wm_name = self.atom("_NET_WM_NAME");
@@ -981,11 +985,10 @@ mod linux_x11 {
             } else {
                 query.parse::<u64>().ok()
             };
-            if let Some(id) = parsed_id {
-                if let Some(&(wid, _, ref app, _, x, y, w, h)) = wins.iter().find(|r| r.0 as u64 == id) {
+            if let Some(id) = parsed_id
+                && let Some(&(wid, _, ref app, _, x, y, w, h)) = wins.iter().find(|r| r.0 == id) {
                     return Ok((wid, app.clone(), x, y, w, h));
                 }
-            }
             let q = query.to_ascii_lowercase();
             if let Some(&(wid, _, ref app, _, x, y, w, h)) = wins
                 .iter()
@@ -1105,9 +1108,9 @@ mod linux_x11 {
             }
             Err(xerr) => {
                 // Pure Wayland fallback via wlr-randr --json if available
-                if let Some(wr) = resolve_tool("wlr-randr") {
-                    if let Ok((0, stdout, _)) = run_cmd_capture(&wr, &["--json"]) {
-                        if let Ok(Value::Array(arr)) = crate::json::parse(&stdout) {
+                if let Some(wr) = resolve_tool("wlr-randr")
+                    && let Ok((0, stdout, _)) = run_cmd_capture(&wr, &["--json"])
+                        && let Ok(Value::Array(arr)) = crate::json::parse(&stdout) {
                             let mut out = Vec::new();
                             for (i, item) in arr.iter().enumerate() {
                                 let x = item.get("position").and_then(|p| p.get("x")).and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -1130,9 +1133,7 @@ mod linux_x11 {
                             }
                             return Ok(out);
                         }
-                    }
-                }
-                Err(format!("{xerr}"))
+                Err(xerr.to_string())
             }
         }
     }
@@ -1142,14 +1143,13 @@ mod linux_x11 {
         let filter_lc = filter_app.map(|s| s.to_ascii_lowercase());
         let mut out = Vec::new();
         for (wid, pid, app, title, x, y, w, h) in conn.raw_windows() {
-            if let Some(ref fl) = filter_lc {
-                if !app.to_ascii_lowercase().contains(fl)
+            if let Some(ref fl) = filter_lc
+                && !app.to_ascii_lowercase().contains(fl)
                     && !title.to_ascii_lowercase().contains(fl)
                     && wid.to_string() != *fl
                 {
                     continue;
                 }
-            }
             out.push(Value::obj(vec![
                 ("window_id", Value::int(wid as i64)),
                 ("pid", Value::int(pid)),
@@ -1184,7 +1184,7 @@ mod linux_x11 {
             (conn.f.flush)(conn.dpy);
             (conn.f.sync)(conn.dpy, 0);
         }
-        Ok((wid as u64, app))
+        Ok((wid, app))
     }
 
     pub fn move_window(query: &str, x: i32, y: i32, w: i32, h: i32) -> Result<(u64, String), String> {
@@ -1198,7 +1198,7 @@ mod linux_x11 {
             (conn.f.flush)(conn.dpy);
             (conn.f.sync)(conn.dpy, 0);
         }
-        Ok((wid as u64, app))
+        Ok((wid, app))
     }
 
     pub fn capture(
@@ -1273,8 +1273,8 @@ mod linux_x11 {
         }
 
         // Pure Wayland fallback: xdg-desktop-portal Screenshot via gdbus
-        if crate::cli::env_var("WAYLAND_DISPLAY").is_some() {
-            if let Some(gdbus) = resolve_tool("gdbus") {
+        if crate::cli::env_var("WAYLAND_DISPLAY").is_some()
+            && let Some(gdbus) = resolve_tool("gdbus") {
                 let (code, stdout, _) = run_cmd_capture(
                     &gdbus,
                     &[
@@ -1285,8 +1285,8 @@ mod linux_x11 {
                         "", "{'interactive': <false>}",
                     ],
                 )?;
-                if code == 0 && stdout.contains("file://") {
-                    if let Some(rest) = stdout.split("file://").nth(1) {
+                if code == 0 && stdout.contains("file://")
+                    && let Some(rest) = stdout.split("file://").nth(1) {
                         let uri_path = rest.split(['\'', '"', ',', ')', '}']).next().unwrap_or("");
                         if !uri_path.is_empty() && std::path::Path::new(uri_path).is_file() {
                             std::fs::copy(uri_path, out_path)
@@ -1294,9 +1294,7 @@ mod linux_x11 {
                             return Ok(());
                         }
                     }
-                }
             }
-        }
 
         let detail = x11_err.unwrap_or_else(|| "no X11 display (DISPLAY unset)".to_string());
         Err(format!(
@@ -1438,7 +1436,7 @@ fn cmd_focus(args: &Args) -> Result<(), String> {
             return Err(format!("focus failed: {}", stderr.trim()));
         }
         print_json(&Value::obj(vec![("ok", Value::Bool(true)), ("app", Value::str_val(app))]), !args.has("minify"));
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "windows")]
     {
@@ -1451,7 +1449,7 @@ fn cmd_focus(args: &Args) -> Result<(), String> {
             ]),
             !args.has("minify"),
         );
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "linux")]
     {
@@ -1464,7 +1462,7 @@ fn cmd_focus(args: &Args) -> Result<(), String> {
             ]),
             !args.has("minify"),
         );
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     Err("window focus is not supported on this OS".to_string())
@@ -1492,7 +1490,7 @@ fn cmd_move(args: &Args) -> Result<(), String> {
             return Err(format!("move failed: {}", stderr.trim()));
         }
         print_json(&Value::obj(vec![("ok", Value::Bool(true)), ("app", Value::str_val(app))]), !args.has("minify"));
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "windows")]
     {
@@ -1505,7 +1503,7 @@ fn cmd_move(args: &Args) -> Result<(), String> {
             ]),
             !args.has("minify"),
         );
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "linux")]
     {
@@ -1518,7 +1516,7 @@ fn cmd_move(args: &Args) -> Result<(), String> {
             ]),
             !args.has("minify"),
         );
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     Err("window move is not supported on this OS".to_string())

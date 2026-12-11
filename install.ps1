@@ -39,3 +39,18 @@ if (-not (($userPath -split ";") -contains $dir)) {
     Write-Host "Added $dir to your user PATH (open a new terminal to pick it up)."
 }
 Write-Host "Installed $(& (Join-Path $dir 'dakun.exe') --version) to $dir\dakun.exe"
+
+# Warn about other copies (for example an old `cargo install`) that this install does not update.
+$installed = (Join-Path $dir 'dakun.exe')
+Get-Command dakun -All -CommandType Application -ErrorAction SilentlyContinue |
+    Where-Object { $_.Source -and ((Resolve-Path $_.Source).Path -ne (Resolve-Path $installed).Path) } |
+    ForEach-Object { Write-Host "Note: another dakun is at $($_.Source) ($(& $_.Source --version 2>$null)). Remove it if it is older." }
+
+Write-Host @'
+
+Add these lines to your agent's instructions (AGENTS.md, CLAUDE.md or a system prompt):
+
+- Before writing a throwaway script, run `dakun list` to check for a built-in command. Use `dakun <domain> --help` for usage.
+- If no built-in fits and the script will be useful again, check `dakun script list` for an existing one, then reuse it with `dakun script run <name>`, or save the new script with `dakun script save <name>`.
+'@
+

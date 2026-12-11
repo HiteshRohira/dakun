@@ -161,11 +161,10 @@ impl RgbaImg {
 #[cfg(target_os = "macos")]
 fn load_img(path: &str) -> Result<RgbaImg, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("failed opening image '{path}': {e}"))?;
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        if let Ok(img) = decode_png_fast(&bytes) {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        && let Ok(img) = decode_png_fast(&bytes) {
             return Ok(img);
         }
-    }
     let (w, h, data) = crate::dylib::imageio_decode(&bytes)
         .map_err(|e| format!("failed opening image '{path}': {e}"))?;
     Ok(RgbaImg { w, h, data })
@@ -192,11 +191,10 @@ fn save_img(img: &RgbaImg, out_path: &str) -> Result<(), String> {
 #[cfg(target_os = "windows")]
 fn load_img(path: &str) -> Result<RgbaImg, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("failed opening image '{path}': {e}"))?;
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        if let Ok(img) = decode_png_fast(&bytes) {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        && let Ok(img) = decode_png_fast(&bytes) {
             return Ok(img);
         }
-    }
     match crate::winapi::wic_decode(&bytes) {
         Ok((w, h, data)) => Ok(RgbaImg { w, h, data }),
         Err(wic_err) => {
@@ -405,7 +403,7 @@ fn decode_png_fast(bytes: &[u8]) -> Result<RgbaImg, String> {
                 interlace = chunk[12];
             }
             b"PLTE" => {
-                for rgb in chunk.chunks_exact(3) {
+                for rgb in chunk.as_chunks::<3>().0 {
                     plte.push([rgb[0], rgb[1], rgb[2]]);
                 }
             }
@@ -756,7 +754,7 @@ fn encode_webp_lossless(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     bw.put(0, 1); // sym 0
 
     // Emit pixels in VP8L G, R, B, A order (MSB-first 8-bit canonical code reversed into LSB-first stream)
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         bw.put(px[1].reverse_bits() as u64, 8);
         bw.put(px[0].reverse_bits() as u64, 8);
         bw.put(px[2].reverse_bits() as u64, 8);
@@ -1241,7 +1239,7 @@ fn cmd_raster(args: &Args) -> Result<(), String> {
             return finish_raster(inp, out_path, "qlmanage", args);
         }
         let _ = std::fs::remove_dir_all(&tmp_dir);
-        return Err(format!("qlmanage raster failed: {}", err.trim()));
+        Err(format!("qlmanage raster failed: {}", err.trim()))
     }
 
     #[cfg(not(target_os = "macos"))]
