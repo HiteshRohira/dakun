@@ -1,5 +1,7 @@
 # dakun
 
+![dakun: throwaway agent scripts, compiled. 61 JSON-first commands in one Rust binary for macOS, Linux and Windows.](docs/poster.png)
+
 An ultra-small, ultra-fast cross-platform utility CLI built in Rust specifically for AI agents. Runs on macOS, Linux and Windows.
 
 Every command in `dakun` is backed by empirical recurrence across real macOS and Windows agent transcripts, replacing recurring multi-line Python, PowerShell, AppleScript, and Win32 scripts with one native, JSON-first binary plus a self-managed portable tool cache (`~/.dakun/tools`).
