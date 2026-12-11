@@ -184,10 +184,6 @@ t extract  "$D" net extract https://example.com
 t bench    "$D" bench --runs 3 -- true
 
 # Saved scripts (isolated in temp dir via DAKUN_SCRIPTS_DIR).
-case "$D" in
-  /*|[A-Za-z]:/*|[A-Za-z]:\\*) D_ABS="$D" ;;
-  *) D_ABS="$(pwd)/$D" ;;
-esac
 export DAKUN_SCRIPTS_DIR="$T/scripts"
 t scsave   "$D" script save greet --lang sh --desc "greet test" --arg who --body 'printf "{\"env\":\"%s\",\"pos\":\"%s\",\"extra\":\"%s\"}\n" "$DAKUN_ARG_WHO" "$1" "$2"'
 t scdup    sh -c "\"$D\" script save greet --lang sh --body 'echo x' >/dev/null 2>&1; test \$? -ne 0"
