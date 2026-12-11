@@ -6,12 +6,14 @@ Measured 2026-12-10 on an AMD Ryzen 5 5600 (12 logical cores, 17 GB RAM host, Ub
 
 ### Linux binary sizes (before vs after)
 
+"After" sizes are the release CI artifacts (GitHub Actions `ubuntu-latest` and `ubuntu-24.04-arm`, same `scripts/build-tiny.sh`) and include the saved scripts domain.
+
 | Target | Before (static musl + vendored OpenSSL + image) | After (dynamic libc + lazy dlopen + full-parity codecs/X11) | `.tar.gz` | Dynamic deps (`readelf -d` / `readelf -V`) |
 | :--- | ---: | ---: | ---: | :--- |
-| `x86_64-unknown-linux-gnu` | 6,504,928 B (6.20 MiB) | 491,008 B (479.5 KiB) | 265,814 B (260 KiB) | `libm.so.6`, `libpthread.so.0`, `libc.so.6`, `libdl.so.2` (`<= GLIBC_2.17`) |
-| `aarch64-unknown-linux-gnu` | — | 408,936 B (399.4 KiB) | 259,773 B (254 KiB) | `libm.so.6`, `libpthread.so.0`, `libc.so.6`, `libdl.so.2` (`<= GLIBC_2.17`) |
-| `x86_64-unknown-linux-musl` | 6,493,192 B (6.19 MiB) | 486,352 B (475.0 KiB) | 263,725 B (258 KiB) | `libc.musl-x86_64.so.1` |
-| `aarch64-unknown-linux-musl` | — | 400,152 B (390.8 KiB) | 255,408 B (249 KiB) | `libc.musl-aarch64.so.1` |
+| `x86_64-unknown-linux-gnu` | 6,504,928 B (6.20 MiB) | 527,360 B (515.0 KiB) | 284,632 B (278 KiB) | `libm.so.6`, `libpthread.so.0`, `libc.so.6`, `libdl.so.2` (`<= GLIBC_2.17`) |
+| `aarch64-unknown-linux-gnu` | — | 437,920 B (427.7 KiB) | 277,649 B (271 KiB) | `libm.so.6`, `libpthread.so.0`, `libc.so.6`, `libdl.so.2` (`<= GLIBC_2.17`) |
+| `x86_64-unknown-linux-musl` | 6,493,192 B (6.19 MiB) | 522,256 B (510.0 KiB) | 282,615 B (276 KiB) | `libc.musl-x86_64.so.1` |
+| `aarch64-unknown-linux-musl` | — | 433,600 B (423.4 KiB) | 275,987 B (270 KiB) | `libc.musl-aarch64.so.1` |
 
 ### Linux launch time
 
@@ -26,7 +28,7 @@ Measured 2026-12-10 on the same Ubuntu 26.04.1 LTS WSL2 machine with `dakun benc
 
 ### Linux per-command results (50 runs)
 
-Measured 2026-12-10 on the same Ubuntu 26.04.1 LTS WSL2 machine with `scripts/bench_all.py`: 50 measured runs plus 3 warmup per command against the 486,152-byte `x86_64-unknown-linux-gnu` (`GLIBC_2.17`) binary, local fixtures, local HTTP and mock CDP servers, and headless `Xvfb` + `openbox` + `xeyes` (`DISPLAY=:97`) for `screen`. "Before mean" is the first Linux 50-run pass before fixing WSL2 9P PATH scanning (`env list`, `env doctor`, `sys doctor`, `img raster`), multi-process `media frames`, and full-package `dpkg --verify` in `bin sign`.
+Measured 2026-12-10 on the same Ubuntu 26.04.1 LTS WSL2 machine with `scripts/bench_all.py`: 50 measured runs plus 3 warmup per command against an earlier 486,152-byte `x86_64-unknown-linux-gnu` (`GLIBC_2.17`) build that predates the saved scripts domain, local fixtures, local HTTP and mock CDP servers, and headless `Xvfb` + `openbox` + `xeyes` (`DISPLAY=:97`) for `screen`. "Before mean" is the first Linux 50-run pass before fixing WSL2 9P PATH scanning (`env list`, `env doctor`, `sys doctor`, `img raster`), multi-process `media frames`, and full-package `dpkg --verify` in `bin sign`.
 
 Spread columns: **CV** is stddev / mean. **max/p50** shows the worst single run against the typical run. Anything with CV above 10% or max/p50 above 1.5 is flagged.
 
@@ -129,6 +131,7 @@ Measured 2026-12-11 on Windows 10.0.26300 (AMD Ryzen 5 5600 6-Core / 12 logical 
 - Baseline (`cargo build --release --target x86_64-pc-windows-msvc` with `RUSTFLAGS="-C target-feature=+crt-static"`): **1,281,536 bytes** (1,251.5 KiB; 1,282,560 bytes in CI).
 - Initial tiny build (`TARGET=x86_64-pc-windows-msvc ./scripts/build-tiny.sh`, zero external crate dependencies, lazy WinHTTP + WIC, pure-Rust RFC 1951 deflate/inflate, direct Win32 process/thread/stdio/entry, `build-std` with `optimize_for_size,compiler-builtins-mem`): **362,496 bytes** (354.0 KiB).
 - After replacing PowerShell/netstat/reg/taskkill subprocesses with native Win32/NT APIs (`NtQuerySystemInformation`, `NtQueryInformationProcess`, `GetExtendedTcpTable`, `RegOpenKeyExW`/`RegQueryValueExW`, `WinVerifyTrust`, `TerminateProcess`), fast pure-Rust PNG codec, blocking pipe capture, and single-pass PATH scanning: **395,264 bytes** (386.0 KiB), **214,800 bytes** zipped (-69.2% vs baseline).
+- Current release CI artifacts, which add the saved scripts domain and a built-in lossless WebP decoder: x86_64 **448,512 bytes** (438.0 KiB), **236,355 bytes** zipped; aarch64 **395,776 bytes** (386.5 KiB), **221,788 bytes** zipped.
 
 Cold launch measured with `dakun bench --runs 100 --warmup 5` on the 395,264-byte binary:
 

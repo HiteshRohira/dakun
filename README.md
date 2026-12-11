@@ -60,7 +60,7 @@ Build from source:
 
 ```bash
 cargo build --release          # standard build
-./scripts/build-tiny.sh        # ultra-compact build (MACSIZE macOS arm64, WINSIZE Windows x86_64, LINA64 Linux arm64, LINX64 Linux x86_64; needs rust-src for build-std)
+./scripts/build-tiny.sh        # ultra-compact build (346 KiB macOS arm64, 438 KiB Windows x86_64, 428 KiB Linux arm64, 515 KiB Linux x86_64; needs rust-src for build-std)
 sh scripts/smoke.sh ./target/release/dakun   # cross-platform smoke test
 ```
 
