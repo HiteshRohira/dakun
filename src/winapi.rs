@@ -1278,6 +1278,34 @@ struct SystemInfo {
     processor_revision: u16,
 }
 
+#[repr(C)]
+struct ByHandleFileInfo {
+    dw_file_attributes: u32,
+    ft_creation_time: [u32; 2],
+    ft_last_access_time: [u32; 2],
+    ft_last_write_time: [u32; 2],
+    dw_volume_serial_number: u32,
+    n_file_size_high: u32,
+    n_file_size_low: u32,
+    n_number_of_links: u32,
+    n_file_index_high: u32,
+    n_file_index_low: u32,
+}
+
+#[repr(C)]
+struct Win32FindDataW {
+    dw_file_attributes: u32,
+    ft_creation_time: [u32; 2],
+    ft_last_access_time: [u32; 2],
+    ft_last_write_time: [u32; 2],
+    n_file_size_high: u32,
+    n_file_size_low: u32,
+    dw_reserved0: u32,
+    dw_reserved1: u32,
+    c_file_name: [u16; 260],
+    c_alternate_file_name: [u16; 14],
+}
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn Sleep(ms: u32);
@@ -1291,9 +1319,19 @@ unsafe extern "system" {
     fn GetFileType(h: isize) -> u32;
     fn GetFileInformationByHandleEx(h: isize, class: u32, info: *mut c_void, size: u32) -> i32;
     fn GetEnvironmentVariableW(name: *const u16, buf: *mut u16, size: u32) -> u32;
+    fn SetEnvironmentVariableW(name: *const u16, val: *const u16) -> i32;
     fn GetSystemDirectoryW(buf: *mut u16, size: u32) -> u32;
     fn GetWindowsDirectoryW(buf: *mut u16, size: u32) -> u32;
     fn GetFileAttributesW(name: *const u16) -> u32;
+    fn SetFileAttributesW(name: *const u16, attrs: u32) -> i32;
+    fn GetFileInformationByHandle(h: isize, info: *mut ByHandleFileInfo) -> i32;
+    fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
+    fn CreateDirectoryW(path: *const u16, sa: *const c_void) -> i32;
+    fn RemoveDirectoryW(path: *const u16) -> i32;
+    fn DeleteFileW(path: *const u16) -> i32;
+    fn FindFirstFileW(pattern: *const u16, data: *mut Win32FindDataW) -> isize;
+    fn FindNextFileW(h: isize, data: *mut Win32FindDataW) -> i32;
+    fn FindClose(h: isize) -> i32;
     fn GetCurrentProcessId() -> u32;
     fn GetCommandLineW() -> *const u16;
     fn GetSystemInfo(info: *mut SystemInfo);
@@ -1505,6 +1543,25 @@ pub fn env_var(key: &str) -> Option<String> {
     }
 }
 
+pub fn set_env_var(key: &str, val: Option<&str>) {
+    let k = wide(key);
+    match val {
+        Some(v) => {
+            let vw = wide(v);
+            unsafe { SetEnvironmentVariableW(k.as_ptr(), vw.as_ptr()) };
+        }
+        None => {
+            unsafe { SetEnvironmentVariableW(k.as_ptr(), std::ptr::null()) };
+        }
+    }
+}
+
+pub fn unix_time_secs() -> u64 {
+    let mut ft: u64 = 0;
+    unsafe { GetSystemTimeAsFileTime(&mut ft) };
+    ft.saturating_sub(116_444_736_000_000_000) / 10_000_000
+}
+
 /// Parse Windows command line (excluding argv[0]) per standard MSVC rules.
 pub fn cmdline_args() -> Vec<String> {
     let ptr = unsafe { GetCommandLineW() };
@@ -1636,12 +1693,139 @@ fn quote_win_arg(out: &mut String, arg: &str) {
     out.push('"');
 }
 
-fn is_existing_file(path: &str) -> bool {
+pub fn is_existing_file(path: &str) -> bool {
     const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
     let w = wide(path);
     let attrs = unsafe { GetFileAttributesW(w.as_ptr()) };
     attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0
+}
+
+pub fn is_existing_dir(path: &str) -> bool {
+    const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    let w = wide(path);
+    let attrs = unsafe { GetFileAttributesW(w.as_ptr()) };
+    attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
+}
+
+pub fn path_exists(path: &str) -> bool {
+    let w = wide(path);
+    unsafe { GetFileAttributesW(w.as_ptr()) != 0xFFFF_FFFF }
+}
+
+pub fn path_file_id(path: &str) -> Option<(u64, u64)> {
+    let w = wide(path);
+    // Access = 0 (metadata query only), FILE_SHARE_READ|WRITE|DELETE (7), OPEN_EXISTING (3), FILE_FLAG_BACKUP_SEMANTICS
+    let h = unsafe { CreateFileW(w.as_ptr(), 0, 7, std::ptr::null(), 3, 0x0200_0000, 0) };
+    if h == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut info: ByHandleFileInfo = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(h, &mut info) != 0 };
+    unsafe { CloseHandle(h) };
+    if ok {
+        let idx = ((info.n_file_index_high as u64) << 32) | (info.n_file_index_low as u64);
+        Some((info.dw_volume_serial_number as u64, idx))
+    } else {
+        None
+    }
+}
+
+pub fn move_file(src: &str, dst: &str, replace: bool) -> bool {
+    let sw = wide(src);
+    let dw = wide(dst);
+    // MOVEFILE_REPLACE_EXISTING = 0x1
+    unsafe { MoveFileExW(sw.as_ptr(), dw.as_ptr(), if replace { 1 } else { 0 }) != 0 }
+}
+
+pub fn create_dir(path: &str) -> bool {
+    let w = wide(path);
+    unsafe { CreateDirectoryW(w.as_ptr(), std::ptr::null()) != 0 }
+}
+
+pub fn delete_file(path: &str) -> bool {
+    let w = wide(path);
+    unsafe { DeleteFileW(w.as_ptr()) != 0 }
+}
+
+pub fn remove_dir_all(path: &str) -> bool {
+    let mut w = wide(path);
+    w.pop(); // strip trailing NUL; remove_dir_w appends as needed
+    while w.last().is_some_and(|&c| c == b'\\' as u16 || c == b'/' as u16) {
+        w.pop();
+    }
+    remove_dir_w(&w)
+}
+
+fn remove_dir_w(dir: &[u16]) -> bool {
+    const INVALID: u32 = 0xFFFF_FFFF;
+    const RO: u32 = 0x1;
+    const DIR: u32 = 0x10;
+    const REPARSE: u32 = 0x400;
+
+    let mut path_z = Vec::with_capacity(dir.len() + 3);
+    path_z.extend_from_slice(dir);
+    path_z.push(0);
+    let attrs = unsafe { GetFileAttributesW(path_z.as_ptr()) };
+    if attrs == INVALID {
+        return false;
+    }
+    if (attrs & RO) != 0 {
+        unsafe { SetFileAttributesW(path_z.as_ptr(), attrs & !RO) };
+    }
+    if (attrs & DIR) == 0 {
+        return unsafe { DeleteFileW(path_z.as_ptr()) != 0 };
+    }
+    if (attrs & REPARSE) != 0 {
+        return unsafe { RemoveDirectoryW(path_z.as_ptr()) != 0 };
+    }
+
+    path_z.pop();
+    path_z.push(b'\\' as u16);
+    path_z.push(b'*' as u16);
+    path_z.push(0);
+    let mut data: Win32FindDataW = unsafe { std::mem::zeroed() };
+    let h = unsafe { FindFirstFileW(path_z.as_ptr(), &mut data) };
+    if h != INVALID_HANDLE_VALUE {
+        let mut child = Vec::with_capacity(dir.len() + 32);
+        loop {
+            let len = data
+                .c_file_name
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(data.c_file_name.len());
+            let name = &data.c_file_name[..len];
+            let dots = (len == 1 && name[0] == b'.' as u16)
+                || (len == 2 && name[0] == b'.' as u16 && name[1] == b'.' as u16);
+            if !dots {
+                child.clear();
+                child.extend_from_slice(dir);
+                child.push(b'\\' as u16);
+                child.extend_from_slice(name);
+                if (data.dw_file_attributes & DIR) != 0 && (data.dw_file_attributes & REPARSE) == 0 {
+                    let _ = remove_dir_w(&child);
+                } else {
+                    child.push(0);
+                    if (data.dw_file_attributes & RO) != 0 {
+                        unsafe { SetFileAttributesW(child.as_ptr(), data.dw_file_attributes & !RO) };
+                    }
+                    if (data.dw_file_attributes & DIR) != 0 {
+                        unsafe { RemoveDirectoryW(child.as_ptr()) };
+                    } else {
+                        unsafe { DeleteFileW(child.as_ptr()) };
+                    }
+                }
+            }
+            if unsafe { FindNextFileW(h, &mut data) } == 0 {
+                break;
+            }
+        }
+        unsafe { FindClose(h) };
+    }
+    path_z.truncate(dir.len());
+    path_z.push(0);
+    unsafe { RemoveDirectoryW(path_z.as_ptr()) != 0 }
 }
 
 fn system_dir() -> Option<String> {
@@ -1801,7 +1985,7 @@ fn append_bat_arg(out: &mut String, arg: &str) -> Result<(), String> {
 }
 
 fn make_bat_cmdline(script: &str, args: &[&str]) -> Result<String, String> {
-    if script.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n' | b'"')) || script.ends_with('\\') {
+    if script.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n' | b'"')) || script.ends_with(['\\', '/']) {
         return Err(format!("invalid batch script path '{script}'"));
     }
     let mut cmd = String::from("cmd.exe /e:ON /v:OFF /d /s /c \"\"");
@@ -1809,7 +1993,7 @@ fn make_bat_cmdline(script: &str, args: &[&str]) -> Result<String, String> {
         if ch == '%' {
             cmd.push_str("%%cd:~,");
         }
-        cmd.push(ch);
+        cmd.push(if ch == '/' { '\\' } else { ch });
     }
     cmd.push('"');
     for a in args {
@@ -1829,6 +2013,10 @@ pub struct WinChild {
 
 impl WinChild {
     pub fn spawn(program: &str, args: &[&str], capture: bool) -> Result<Self, String> {
+        Self::spawn_in_dir(program, args, capture, None)
+    }
+
+    pub fn spawn_in_dir(program: &str, args: &[&str], capture: bool, cwd: Option<&str>) -> Result<Self, String> {
         for a in args {
             if a.bytes().any(|b| b == 0) {
                 return Err("argument contains NUL byte".to_string());
@@ -1838,7 +2026,7 @@ impl WinChild {
         if is_batch_path(&resolved) {
             let cmdline = make_bat_cmdline(&resolved, args)?;
             let cmd_exe = system_cmd_exe();
-            return Self::spawn_process(&cmd_exe, &cmdline, capture, program).map_err(|(_, msg)| msg);
+            return Self::spawn_process(&cmd_exe, &cmdline, capture, cwd, program).map_err(|(_, msg)| msg);
         }
         let mut cmdline = String::new();
         quote_win_arg(&mut cmdline, &resolved);
@@ -1846,19 +2034,29 @@ impl WinChild {
             cmdline.push(' ');
             quote_win_arg(&mut cmdline, a);
         }
-        Self::spawn_process(&resolved, &cmdline, capture, program).map_err(|(_, msg)| msg)
+        Self::spawn_process(&resolved, &cmdline, capture, cwd, program).map_err(|(_, msg)| msg)
     }
 
     pub fn spawn_shell(shell_cmd: &str, capture: bool) -> Result<Self, String> {
+        Self::spawn_shell_in_dir(shell_cmd, capture, None)
+    }
+
+    pub fn spawn_shell_in_dir(shell_cmd: &str, capture: bool, cwd: Option<&str>) -> Result<Self, String> {
         if shell_cmd.bytes().any(|b| b == 0) {
             return Err("shell command contains NUL byte".to_string());
         }
         let cmd_exe = system_cmd_exe();
-        Self::spawn_process(&cmd_exe, &format!("cmd.exe /d /s /c \"{shell_cmd}\""), capture, "cmd.exe")
+        Self::spawn_process(&cmd_exe, &format!("cmd.exe /d /s /c \"{shell_cmd}\""), capture, cwd, "cmd.exe")
             .map_err(|(_, msg)| msg)
     }
 
-    fn spawn_process(app_path: &str, cmdline: &str, capture: bool, label: &str) -> Result<Self, (u32, String)> {
+    fn spawn_process(
+        app_path: &str,
+        cmdline: &str,
+        capture: bool,
+        cwd: Option<&str>,
+        label: &str,
+    ) -> Result<Self, (u32, String)> {
         let sa = SecurityAttributes {
             n_length: std::mem::size_of::<SecurityAttributes>() as u32,
             lp_security_descriptor: std::ptr::null_mut(),
@@ -1898,6 +2096,8 @@ impl WinChild {
             let mut pi: ProcessInformation = std::mem::zeroed();
             let app_w = wide(app_path);
             let mut cmd_w = wide(cmdline);
+            let cwd_w = cwd.map(wide);
+            let cwd_ptr = cwd_w.as_ref().map_or(std::ptr::null(), |w| w.as_ptr());
             let ok = CreateProcessW(
                 app_w.as_ptr(),
                 cmd_w.as_mut_ptr(),
@@ -1906,7 +2106,7 @@ impl WinChild {
                 1, // bInheritHandles = TRUE
                 0,
                 std::ptr::null(),
-                std::ptr::null(),
+                cwd_ptr,
                 &si,
                 &mut pi,
             );
@@ -3203,11 +3403,6 @@ pub fn verify_authenticode(path: &str) -> Result<(bool, String, Option<String>, 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn SetEnvironmentVariableW(name: *const u16, val: *const u16) -> i32;
-    }
 
     #[test]
     fn env_var_distinguishes_empty_from_unset() {

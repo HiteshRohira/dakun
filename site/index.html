@@ -3,17 +3,17 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>dakun: 56 JSON commands for AI agents</title>
-<meta name="description" content="dakun is a single small Rust binary with 56 JSON-first commands that replace the Python, PowerShell and AppleScript glue AI agents keep rewriting. Builds for macOS, Linux and Windows.">
+<title>dakun: 61 JSON commands for AI agents</title>
+<meta name="description" content="dakun is a single small Rust binary with 61 JSON-first commands that replace the Python, PowerShell and AppleScript glue AI agents keep rewriting. Builds for macOS, Linux and Windows.">
 <link rel="canonical" href="https://hiteshrohira.github.io/dakun/">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://hiteshrohira.github.io/dakun/">
-<meta property="og:title" content="dakun: 56 JSON commands for AI agents">
+<meta property="og:title" content="dakun: 61 JSON commands for AI agents">
 <meta property="og:description" content="Free a port, diff a screenshot, probe a video or triage a build log with one command. One Rust binary for macOS, Linux and Windows, with JSON output.">
 <meta property="og:image" content="https://hiteshrohira.github.io/dakun/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="dakun: throwaway agent scripts, compiled. 313 KiB, 2.1 ms launch, 56 commands.">
+<meta property="og:image:alt" content="dakun: throwaway agent scripts, compiled. 346 KiB, 2.1 ms launch, 61 commands.">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2315130f'/%3E%3Cpath d='M9 8h6.5c5 0 8.5 3.2 8.5 8s-3.5 8-8.5 8H9z' fill='none' stroke='%23ff5a1f' stroke-width='3.4'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -402,7 +402,7 @@ footer a{color:var(--ink-2)}
       </h1>
       <p class="lede">
         Coding agents keep rewriting the same Python, PowerShell and AppleScript to free a port, diff a screenshot, probe a video or triage a build log.
-        <strong>dakun</strong> replaces them with <strong>56 commands</strong> in a single binary, each returning JSON.
+        <strong>dakun</strong> replaces them with <strong>61 commands</strong> in a single binary, each returning JSON.
       </p>
 
       <div class="install" data-install>
@@ -431,12 +431,12 @@ footer a{color:var(--ink-2)}
     <aside class="spec" aria-label="Specifications">
       <header><span>Datasheet · dakun</span><b>v0.2</b></header>
       <div class="big">
-        <span class="num">313</span><span class="u">KiB</span>
+        <span class="num">346</span><span class="u">KiB</span>
         <small>macOS arm64 binary, links only libSystem</small>
       </div>
       <dl>
         <dt>Cold launch</dt><dd><b>2.1 ms</b> mean, 100 runs</dd>
-        <dt>Commands</dt><dd><b>56</b> in <code>dakun list</code></dd>
+        <dt>Commands</dt><dd><b>61</b> in <code>dakun list</code></dd>
         <dt>Benchmarked</dt><dd><b>50</b> runs per command</dd>
         <dt>Output</dt><dd>JSON, exit 1 on failure</dd>
         <dt>Binary deps</dt><dd>none · some commands wrap ffmpeg</dd>
@@ -463,7 +463,7 @@ footer a{color:var(--ink-2)}
       <p>Each example pairs the one-off glue an agent writes from scratch with the dakun command that replaces it, and that command's real output, captured on a MacBook.</p>
     </div>
 
-    <p class="demo-hint">5 examples. Swipe the tabs for more →</p>
+    <p class="demo-hint">6 examples. Swipe the tabs for more →</p>
     <div class="demo reveal" id="demoBox">
       <div class="demo-nav" role="tablist" aria-label="Examples"></div>
       <div class="demo-body" role="tabpanel" id="demo-panel">
@@ -510,9 +510,9 @@ for pid in out:
     <div class="sec-head reveal">
       <div>
         <div class="kicker">02 <i>/ the toolkit</i></div>
-        <h2>Eight domains.<br>One binary.</h2>
+        <h2>Nine domains.<br>One binary.</h2>
       </div>
-      <p>56 commands: eight domains plus <code>run</code>, <code>log</code> and <code>bench</code> at the top level. Each one comes from a task that kept recurring in real macOS and Windows agent sessions. <code>dakun list</code> prints the full catalog as JSON.</p>
+      <p>61 commands: nine domains plus <code>run</code>, <code>log</code> and <code>bench</code> at the top level. Each one comes from a task that kept recurring in real macOS and Windows agent sessions. <code>dakun list</code> prints the full catalog as JSON.</p>
     </div>
     <div class="domains reveal">
       <a class="dom" href="https://github.com/HiteshRohira/dakun#img-visual-qa"><span class="idx">01</span><h3>img<span class="c">8</span></h3><p>Visual QA without Pillow: inspect, resize, crop, diff, flag blank screenshots, build contact sheets and annotate.</p><div class="chips"><code>info</code><code>resize</code><code>crop</code><code>diff</code><code>blank</code><code>grid</code><code>annotate</code><code>raster</code></div><span class="ref">Reference →</span></a>
@@ -523,6 +523,7 @@ for pid in out:
       <a class="dom" href="https://github.com/HiteshRohira/dakun#net-http-servers-readiness-cdp"><span class="idx">06</span><h3>net<span class="c">6</span></h3><p>HTTP without curl flags: fetch, timing probes, page extraction, static serving, readiness waits and CDP.</p><div class="chips"><code>fetch</code><code>probe</code><code>extract</code><code>serve</code><code>wait</code><code>cdp</code></div><span class="ref">Reference →</span></a>
       <a class="dom" href="https://github.com/HiteshRohira/dakun#bin-archives-and-binary-forensics"><span class="idx">07</span><h3>bin<span class="c">7</span></h3><p>Archives and binaries: list, pack and unpack ZIP, TAR.GZ and ASAR; inspect Mach-O, PE, ELF, strings, hashes and signatures.</p><div class="chips"><code>list</code><code>unpack</code><code>pack</code><code>info</code><code>strings</code><code>hash</code><code>sign</code></div><span class="ref">Reference →</span></a>
       <a class="dom" href="https://github.com/HiteshRohira/dakun#env-tool-cache-and-environment"><span class="idx">08</span><h3>env<span class="c">6</span></h3><p>Portable tool cache in ~/.dakun/tools: resolve or fetch tools like rg and adb, check PATH, and audit .env files.</p><div class="chips"><code>list</code><code>which</code><code>ensure</code><code>dotenv</code><code>path</code><code>doctor</code></div><span class="ref">Reference →</span></a>
+      <a class="dom" href="https://github.com/HiteshRohira/dakun#script-saved-scripts"><span class="idx">09</span><h3>script<span class="c">5</span></h3><p>Save repeated scripts once in ~/.dakun/scripts or ./.dakun/scripts and run them by name with declared args, timeouts and parsed JSON output.</p><div class="chips"><code>save</code><code>run</code><code>list</code><code>show</code><code>rm</code></div><span class="ref">Reference →</span></a>
       <a class="dom" href="https://github.com/HiteshRohira/dakun#top-level"><span class="idx">+</span><h3>top level<span class="c">3</span></h3><p>Hard timeouts and server-then-test runs, build log triage, and a benchmarker for any command.</p><div class="chips"><code>run</code><code>log</code><code>bench</code></div><span class="ref">Reference →</span></a>
     </div>
 
@@ -560,7 +561,8 @@ for pid in out:
 
 <span class="c">- `dakun list` prints every command; `dakun &lt;domain&gt; help` prints flags.</span>
 <span class="c">- Output is JSON. Exit code 1 means failure, with the reason in "error".</span>
-<span class="c">- Prefer `dakun run --timeout N -- &lt;cmd&gt;` for anything that might hang.</span></pre>
+<span class="c">- Prefer `dakun run --timeout N -- &lt;cmd&gt;` for anything that might hang.</span>
+<span class="c">- If a task isn't built in and you expect to run it again, save it once with `dakun script save &lt;name&gt;` and reuse it with `dakun script run &lt;name&gt;`.</span></pre>
       </div>
     </div>
   </div>
@@ -631,7 +633,7 @@ for pid in out:
         <h3><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M16.37 12.6c-.03-2.6 2.12-3.85 2.22-3.91-1.21-1.77-3.09-2.01-3.76-2.04-1.6-.16-3.12.94-3.93.94-.81 0-2.06-.92-3.39-.89-1.74.03-3.35 1.01-4.25 2.57-1.81 3.14-.46 7.79 1.3 10.34.86 1.25 1.89 2.65 3.24 2.6 1.3-.05 1.79-.84 3.36-.84 1.57 0 2.01.84 3.38.81 1.4-.02 2.29-1.27 3.14-2.52.99-1.45 1.4-2.85 1.42-2.92-.03-.01-2.72-1.05-2.75-4.14zM13.79 4.98c.72-.87 1.2-2.07 1.07-3.27-1.03.04-2.28.69-3.02 1.56-.66.77-1.24 2-1.09 3.18 1.15.09 2.32-.58 3.04-1.47z"/></svg>macOS</h3>
         <div class="arch"><code>arm64</code><code>x86_64</code></div>
         <p>Image codecs, TLS and window APIs come from the OS: ImageIO, libcurl and CoreGraphics load on demand, only when a command needs them.</p>
-        <p class="size">313 KiB binary · 181 KB download</p>
+        <p class="size">346 KiB binary · 195 KiB download</p>
       </div>
       <div class="plat">
         <h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 2.5c-2.2 0-3.3 1.9-3.3 4.3 0 1.4.3 2.3-.6 3.7C6.8 12.4 5 14.6 5 17.2c0 .7.2 1.3.4 1.8M12 2.5c2.2 0 3.3 1.9 3.3 4.3 0 1.4-.3 2.3.6 3.7 1.3 1.9 3.1 4.1 3.1 6.7 0 .7-.2 1.3-.4 1.8"/><path d="M4 19.5c1.5.4 2.6 1.5 4.3 1.5 1.3 0 1.6-1 3.7-1s2.4 1 3.7 1c1.7 0 2.8-1.1 4.3-1.5"/><circle cx="10.5" cy="7" r=".6" fill="currentColor"/><circle cx="13.5" cy="7" r=".6" fill="currentColor"/></svg>Linux</h3>
@@ -643,7 +645,7 @@ for pid in out:
         <h3><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 5.1l7.4-1v7.1H3V5.1zm0 13.8l7.4 1v-7H3v6zm8.2 1.1L21 21.4V12.9h-9.8v7.1zm0-15.9v7.1H21V2.6l-9.8 1.5z"/></svg>Windows</h3>
         <div class="arch"><code>x86_64</code><code>arm64</code></div>
         <p>No Visual C++ runtime to install: loads WinHTTP, WIC, iphlpapi and WinVerifyTrust on demand and links only OS DLLs (including UCRT math). Processes, ports, registry, displays and capture all call Win32/NT APIs directly.</p>
-        <p class="size">391 KiB binary · 212 KB download</p>
+        <p class="size">424 KiB binary · 223 KiB download</p>
       </div>
     </div>
 
@@ -679,6 +681,10 @@ for pid in out:
             <td data-os="macOS"><span class="y">Full</span><small>portable rg, adb, jadx; Homebrew fallback</small></td>
             <td data-os="Linux"><span class="p">Partial</span><small>portable adb and jadx; no package-manager fallback</small></td>
             <td data-os="Windows"><span class="y">Full</span><small>portable rg, adb, jadx, ffmpeg, sqlite3; WinGet fallback</small></td></tr>
+          <tr><th>script</th>
+            <td data-os="macOS"><span class="y">Full</span><small><code>cmd</code> is Windows-only</small></td>
+            <td data-os="Linux"><span class="y">Full</span><small><code>cmd</code> is Windows-only</small></td>
+            <td data-os="Windows"><span class="y">Full</span><small><code>sh</code>/<code>bash</code> use Git Bash</small></td></tr>
         </tbody>
       </table>
     </div>
@@ -690,7 +696,7 @@ for pid in out:
   <div class="wrap">
     <div class="cta reveal">
       <div>
-        <h2>One install.<br><em>56 commands.</em></h2>
+        <h2>One install.<br><em>61 commands.</em></h2>
         <div class="links">
           <a href="https://github.com/HiteshRohira/dakun#command-reference">Command reference</a>
           <a href="https://github.com/HiteshRohira/dakun/blob/main/docs/PERFORMANCE.md">Benchmarks</a>
@@ -852,6 +858,17 @@ print("min", ts[0], "p50", statistics.median(ts),
       "mean", statistics.mean(ts),
       "stdev", statistics.stdev(ts))`,
       out:{command:"dakun --version",runs:20,warmup:1,failures:0,last_exit_code:0,min_ms:2.02,p50_ms:2.39,p95_ms:3.34,p99_ms:3.51,max_ms:3.51,mean_ms:2.53,stddev_ms:0.42} },
+    { tab:'Save and run a script', tag:'script', cmd:'dakun script save rs-files --lang sh --arg dir=src --force --body \'printf "{\\"dir\\":\\"%s\\",\\"rs_files\\":%d}\\n" "$1" "$(ls "$1"/*.rs | wc -l)"\' >/dev/null && dakun script run rs-files dir=src',
+      before:`# Session 1: write a quick helper from scratch
+python3 -c '
+import glob, json, sys
+d = sys.argv[1] if len(sys.argv) > 1 else "src"
+print(json.dumps({"dir": d,
+                  "rs_files": len(glob.glob(f"{d}/*.rs"))}))
+' src
+# Session 2: write the same script all over again,
+# with no saved args, timeout or run history`,
+      out:{ok:true,script:"rs-files",exit_code:0,timed_out:false,elapsed_ms:7.9,stdout:"{\"dir\":\"src\",\"rs_files\":15}\n",stderr:"",result:{dir:"src",rs_files:15}} },
   ];
   const box = document.getElementById('demoBox');
   const nav = box.querySelector('.demo-nav');

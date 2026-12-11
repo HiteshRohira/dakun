@@ -11,6 +11,19 @@ Measured 2026-12-10 on the same Apple M1 Pro (16 GB, macOS 27.2) with `dakun ben
 | `dakun list --minify` | 2.17 | 2.10 | 2.81 | 3.39 |
 | `python3 -c pass` (Python 3.12.10, for comparison) | 21.14 | 21.16 | 21.69 | 22.27 |
 
+## Saved scripts (`script` domain)
+
+Measured 2026-12-11 on the same Apple M1 Pro (16 GB, macOS 27.2) with `dakun bench --runs 50 --warmup 3` against a trivial `sh` script (`echo ok`) in a temp `DAKUN_SCRIPTS_DIR`. Binary: `scripts/build-tiny.sh` for aarch64-apple-darwin, 354,384 bytes (346 KiB). For comparison, main at 19b2ac4 (before saved scripts) builds to 320,352 bytes. The 320,288-byte figure above is v0.2.0.
+
+| Command | Mean | p50 | p95 | Max | Stddev | Fail |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `script save` (`--force`) | 2.99 | 2.79 | 3.48 | 6.69 | 0.62 | 0 |
+| `script list` | 1.97 | 1.94 | 2.17 | 2.18 | 0.08 | 0 |
+| `script show` | 2.00 | 1.95 | 2.28 | 2.47 | 0.12 | 0 |
+| `script run` (`sh`, `echo ok`) | 6.54 | 6.75 | 6.92 | 7.27 | 0.55 | 0 |
+
+`script save --force` builds the new entry in a temp directory and swaps it in with two renames. Across three 50-run passes, one or two runs per pass took 6 to 8 ms in that swap; p50 stayed at 2.8 to 2.9 ms.
+
 ## Windows x86_64 binary size, launch time, and per-command results
 
 Measured 2026-12-11 on Windows 10.0.26300 (AMD Ryzen 5 5600 6-Core / 12 logical cores, 16 GB RAM, Rust 1.100.1, MSVC 14.44).

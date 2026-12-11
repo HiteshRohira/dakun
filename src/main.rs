@@ -18,6 +18,7 @@ mod media;
 mod net;
 mod ops;
 mod screen;
+mod script;
 mod sys;
 
 use cli::{Args, print_json, write_stderr_line, write_stdout_bytes};
@@ -44,6 +45,7 @@ DOMAINS:
   net      Network: fetch, probe, extract, serve, wait, cdp
   bin      Archives & Forensics: list, unpack, pack, info, strings, hash, sign
   env      Tool Cache & Config: list, which, ensure, dotenv, path, doctor
+  script   Saved Scripts: save, run, list, show, rm
 
 DISCOVERY:
   dakun list [domain]    Compact machine-readable JSON catalog for agents
@@ -54,7 +56,7 @@ DISCOVERY:
 const LIST_COMPACT: &[u8] = concat!(
     r#"{"name":"dakun","version":""#,
     env!("CARGO_PKG_VERSION"),
-    r#"","domains":[{"domain":"bench","description":"Built-in Command Benchmarker (min/p50/p95/p99/mean/stddev)","commands":["bench"]},{"domain":"run","description":"Managed Start-Wait-Test-Teardown & Hard Timeout Runner","commands":["run"]},{"domain":"log","description":"Smart Log Error Extractor & Deduplicator","commands":["log"]},{"domain":"img","description":"Visual QA & Image Toolkit (+ SVG/Icon Rasterizer)","commands":["info","resize","crop","diff","blank","grid","annotate","raster"]},{"domain":"media","description":"Media Probing, Frames & Test Fixtures","commands":["probe","frames","fixture","analyze","trim","transcode"]},{"domain":"screen","description":"Desktop Displays, Windows, Capture & Recording","commands":["displays","windows","focus","move","capture","record"]},{"domain":"data","description":"JSON/YAML/TOML/CSV/Plist, SQLite, UTF-8 & Math","commands":["json","diff","convert","sqlite","utf8","calc"]},{"domain":"sys","description":"Processes, Ports, Disk Usage, Hardware & OS Diagnostics","commands":["ports","free-port","ps","kill","du","info","settings","doctor"]},{"domain":"net","description":"HTTP Probing, HTML Extract, Range Server, Port Wait & CDP","commands":["fetch","probe","extract","serve","wait","cdp"]},{"domain":"bin","description":"Archives (ZIP/TAR/ASAR/APK/7z) & Binary Forensics","commands":["list","unpack","pack","info","strings","hash","sign"]},{"domain":"env","description":"Portable Tool Cache (~/.dakun/tools), Dotenv Audit & Doctor","commands":["list","which","ensure","dotenv","path","doctor"]}]}"#,
+    r#"","domains":[{"domain":"bench","description":"Built-in Command Benchmarker (min/p50/p95/p99/mean/stddev)","commands":["bench"]},{"domain":"run","description":"Managed Start-Wait-Test-Teardown & Hard Timeout Runner","commands":["run"]},{"domain":"log","description":"Smart Log Error Extractor & Deduplicator","commands":["log"]},{"domain":"img","description":"Visual QA & Image Toolkit (+ SVG/Icon Rasterizer)","commands":["info","resize","crop","diff","blank","grid","annotate","raster"]},{"domain":"media","description":"Media Probing, Frames & Test Fixtures","commands":["probe","frames","fixture","analyze","trim","transcode"]},{"domain":"screen","description":"Desktop Displays, Windows, Capture & Recording","commands":["displays","windows","focus","move","capture","record"]},{"domain":"data","description":"JSON/YAML/TOML/CSV/Plist, SQLite, UTF-8 & Math","commands":["json","diff","convert","sqlite","utf8","calc"]},{"domain":"sys","description":"Processes, Ports, Disk Usage, Hardware & OS Diagnostics","commands":["ports","free-port","ps","kill","du","info","settings","doctor"]},{"domain":"net","description":"HTTP Probing, HTML Extract, Range Server, Port Wait & CDP","commands":["fetch","probe","extract","serve","wait","cdp"]},{"domain":"bin","description":"Archives (ZIP/TAR/ASAR/APK/7z) & Binary Forensics","commands":["list","unpack","pack","info","strings","hash","sign"]},{"domain":"env","description":"Portable Tool Cache (~/.dakun/tools), Dotenv Audit & Doctor","commands":["list","which","ensure","dotenv","path","doctor"]},{"domain":"script","description":"Saved Reusable Scripts (~/.dakun/scripts & ./.dakun/scripts)","commands":["save","run","list","show","rm"]}]}"#,
     "\n"
 )
 .as_bytes();
@@ -162,6 +164,7 @@ fn run_app(raw: &[String]) -> i32 {
         "net" => dispatch_domain(&raw[1..], net::dispatch),
         "bin" => dispatch_domain(&raw[1..], binutil::dispatch),
         "env" => dispatch_domain(&raw[1..], envmgr::dispatch),
+        "script" => dispatch_domain(&raw[1..], script::dispatch),
         other => Err(format!(
             "unknown domain '{other}' (run 'dakun list' or 'dakun --help')"
         )),
@@ -212,6 +215,7 @@ fn cmd_schema(args: &Args) -> Result<(), String> {
         ("net", "HTTP Probing, HTML Extract, Range Server, Port Wait & CDP", &["fetch", "probe", "extract", "serve", "wait", "cdp"]),
         ("bin", "Archives (ZIP/TAR/ASAR/APK/7z) & Binary Forensics", &["list", "unpack", "pack", "info", "strings", "hash", "sign"]),
         ("env", "Portable Tool Cache (~/.dakun/tools), Dotenv Audit & Doctor", &["list", "which", "ensure", "dotenv", "path", "doctor"]),
+        ("script", "Saved Reusable Scripts (~/.dakun/scripts & ./.dakun/scripts)", &["save", "run", "list", "show", "rm"]),
     ];
 
     let entries: Vec<Value> = domains
