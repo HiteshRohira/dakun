@@ -634,6 +634,7 @@ fn ensure_linux_pkgmgr(tool: &str, args: &Args) -> Result<(), String> {
             let pkg = match tool {
                 "rg" => "ripgrep",
                 "7z" => "p7zip-plugins",
+                "adb" => "android-tools",
                 "ffmpeg" | "ffprobe" => "ffmpeg",
                 "sqlite3" => "sqlite",
                 "rsvg-convert" => "librsvg2-tools",
@@ -645,6 +646,7 @@ fn ensure_linux_pkgmgr(tool: &str, args: &Args) -> Result<(), String> {
             let pkg = match tool {
                 "rg" => "ripgrep",
                 "7z" => "7zip",
+                "adb" => "android-tools",
                 "ffmpeg" | "ffprobe" => "ffmpeg",
                 "sqlite3" => "sqlite",
                 other => other,
@@ -655,6 +657,7 @@ fn ensure_linux_pkgmgr(tool: &str, args: &Args) -> Result<(), String> {
             let pkg = match tool {
                 "rg" => "ripgrep",
                 "7z" => "p7zip",
+                "adb" => "android-tools",
                 "ffmpeg" | "ffprobe" => "ffmpeg",
                 "sqlite3" => "sqlite",
                 "rsvg-convert" => "librsvg",

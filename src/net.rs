@@ -175,16 +175,39 @@ fn http_request_once(
     let timeout = Duration::from_secs(timeout_sec.max(1));
 
     let t_dns = Instant::now();
-    let addr = format!("{host}:{port}")
+    let addrs: Vec<std::net::SocketAddr> = format!("{host}:{port}")
         .to_socket_addrs()
         .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?
-        .next()
-        .ok_or_else(|| format!("no IP addresses resolved for {host}"))?;
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("no IP addresses resolved for {host}"));
+    }
     let dns_ms = t_dns.elapsed().as_secs_f64() * 1000.0;
 
+    // Try every resolved address (e.g. IPv6 first, then IPv4) within the overall timeout.
     let t_conn = Instant::now();
-    let stream = TcpStream::connect_timeout(&addr, timeout)
-        .map_err(|e| format!("TCP connect failed to {host}:{port}: {e}"))?;
+    let mut last_err = None;
+    let mut connected = None;
+    for (i, addr) in addrs.iter().enumerate() {
+        let left = timeout.saturating_sub(t_conn.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        // While other addresses remain, give each one at most 3 s so a blackholed address
+        // cannot use up the whole budget (curl-style fallback); the last one gets what is left.
+        let per = if i + 1 < addrs.len() { left.min(Duration::from_secs(3)) } else { left };
+        match TcpStream::connect_timeout(addr, per) {
+            Ok(st) => {
+                connected = Some(st);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let stream = connected.ok_or_else(|| match last_err {
+        Some(e) => format!("TCP connect failed to {host}:{port}: {e}"),
+        None => format!("TCP connect to {host}:{port} timed out"),
+    })?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let connect_ms = t_conn.elapsed().as_secs_f64() * 1000.0;
@@ -744,11 +767,10 @@ pub fn probe_ready_once(target: &str) -> bool {
         } else {
             format!("127.0.0.1:{target}")
         };
+        // `localhost` resolves to ::1 and 127.0.0.1; servers often listen on only one of them.
         addr.to_socket_addrs()
-            .ok()
-            .and_then(|mut it| it.next())
-            .and_then(|sa| TcpStream::connect_timeout(&sa, Duration::from_millis(500)).ok())
-            .is_some()
+            .map(|mut it| it.any(|sa| TcpStream::connect_timeout(&sa, Duration::from_millis(500)).is_ok()))
+            .unwrap_or(false)
     }
 }
 

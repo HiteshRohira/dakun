@@ -416,11 +416,14 @@ fn cmd_transcode(args: &Args) -> Result<(), String> {
         run_cmd_capture(&ffmpeg, &["-v", "error", "-y", "-i", inp, "-vf", &vf, out_path])?
     } else {
         let crf = args.opt("crf").unwrap_or("26");
-        let preset = args.opt("preset").unwrap_or("fast");
         let mut ff_args = vec![
-            "-v", "error", "-y", "-i", inp, "-c:v", "libx264", "-preset", preset, "-crf", crf,
-            "-pix_fmt", "yuv420p", "-c:a", "aac",
+            "-v", "error", "-y", "-i", inp, "-c:v", "libx264", "-crf", crf, "-pix_fmt", "yuv420p", "-c:a", "aac",
         ];
+        // libx264's own default preset (medium) unless the caller asks for another.
+        if let Some(preset) = args.opt("preset") {
+            ff_args.push("-preset");
+            ff_args.push(preset);
+        }
         let scale_vf;
         if let Some(w) = args.opt("width") {
             scale_vf = format!("scale={w}:-2");

@@ -190,8 +190,9 @@ pub fn zlib_inflate_capped(input: &[u8], window_bits: c_int, max_bytes: usize) -
             strm.avail_in = step as u32;
             consumed += step;
         } else if produced == 0 && strm.avail_in == 0 {
+            // All input consumed but zlib never reported Z_STREAM_END: the stream is truncated.
             unsafe { (z.inflate_end)(&mut strm) };
-            return Ok(out);
+            return Err("truncated deflate stream".to_string());
         }
     }
 }
@@ -607,7 +608,41 @@ pub fn openssl_https_exchange(
     if raw_resp.is_empty() {
         return Err(format!("TLS read error from {host}: empty response"));
     }
+    // Servers often close without close_notify, so a read error alone does not mean truncation.
+    // Judge completeness from HTTP framing instead: Content-Length or the chunked terminator.
+    if !http_response_complete(&raw_resp, req_hdrs.starts_with(b"HEAD ")) {
+        return Err(format!("connection to {host} closed before the full response arrived"));
+    }
     Ok((raw_resp, tls_ms, ttfb_ms))
+}
+
+/// True when `raw` holds a complete HTTP/1.x response per its framing headers.
+/// Close-delimited bodies (no Content-Length, not chunked) are complete by definition.
+fn http_response_complete(raw: &[u8], is_head: bool) -> bool {
+    let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&raw[..hdr_end]).to_ascii_lowercase();
+    let body = &raw[hdr_end + 4..];
+    let status: u32 = head.split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    if is_head || status == 204 || status == 304 || (100..200).contains(&status) {
+        return true;
+    }
+    let header = |name: &str| {
+        head.lines().skip(1).find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            (k.trim() == name).then(|| v.trim().to_string())
+        })
+    };
+    if header("transfer-encoding").is_some_and(|v| v.contains("chunked")) {
+        // Last chunk is `0\r\n` (optionally followed by trailers), then the final blank line.
+        return body.ends_with(b"\r\n\r\n")
+            && (body.starts_with(b"0\r\n") || body.windows(5).any(|w| w == b"\r\n0\r\n"));
+    }
+    match header("content-length").and_then(|v| v.parse::<usize>().ok()) {
+        Some(len) => body.len() >= len,
+        None => true,
+    }
 }
 
 // --- Lazy libcurl.so.4 fallback for HTTPS when libssl is absent ---
@@ -690,13 +725,14 @@ pub fn curl_https_request(
     follow_redirects: bool,
 ) -> Result<crate::net::HttpResponse, String> {
     let c = load_curl()?;
+    // Validate inputs before creating the easy handle so early returns cannot leak it.
+    let c_url = CString::new(url).map_err(|_| "invalid URL".to_string())?;
+    let c_method = CString::new(method).map_err(|_| "invalid method".to_string())?;
     let h = unsafe { (c.easy_init)() };
     if h.is_null() {
         return Err("curl_easy_init failed".to_string());
     }
 
-    let c_url = CString::new(url).map_err(|_| "invalid URL".to_string())?;
-    let c_method = CString::new(method).map_err(|_| "invalid method".to_string())?;
     let c_ua = CString::new("dakun/0.2").unwrap();
 
     let mut resp_body: Vec<u8> = Vec::new();
@@ -848,6 +884,28 @@ pub fn libwebp_decode(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 mod tests {
     use super::*;
     use std::process::{Command, Stdio};
+
+    #[test]
+    fn http_framing_detects_truncated_bodies() {
+        assert!(http_response_complete(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", false));
+        assert!(!http_response_complete(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhel", false));
+        assert!(http_response_complete(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", true));
+        assert!(http_response_complete(b"HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\n", false));
+        assert!(http_response_complete(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n", false));
+        assert!(!http_response_complete(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n", false));
+        assert!(http_response_complete(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npartial-or-not", false));
+        assert!(!http_response_complete(b"HTTP/1.1 200 OK\r\nContent-Le", false));
+    }
+
+    #[test]
+    fn inflate_rejects_truncated_streams() {
+        let data: Vec<u8> = (0..20000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let z = zlib_deflate(&data, 6, 15).unwrap();
+        assert_eq!(zlib_inflate(&z, 15).unwrap(), data);
+        for cut in [2usize, 10, z.len() / 2, z.len() - 5] {
+            assert!(zlib_inflate(&z[..cut], 15).is_err(), "cut at {cut}/{} must fail", z.len());
+        }
+    }
 
     fn gen_self_signed(dir: &std::path::Path, cn: &str, san: &str, name: &str) -> (String, String) {
         let key = dir.join(format!("{name}.key")).to_string_lossy().into_owned();

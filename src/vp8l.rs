@@ -24,7 +24,10 @@ pub fn find_vp8l_chunk(bytes: &[u8]) -> Result<Option<&[u8]>, String> {
         let tag = &bytes[pos..pos + 4];
         let len = u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]]) as usize;
         let start = pos + 8;
-        let end = start.saturating_add(len).min(bytes.len());
+        if start.saturating_add(len) > bytes.len() {
+            return Err("truncated WebP chunk".to_string());
+        }
+        let end = start + len;
         if tag == b"VP8X" && end - start >= 1 && (bytes[start] & 0x02) != 0 {
             return Ok(None); // animated
         }
@@ -45,11 +48,13 @@ struct Vp8lReader<'a> {
     pos: usize,
     acc: u64,
     bits: u32,
+    /// Set when a read consumed bits past the end of the data (truncated stream).
+    overrun: bool,
 }
 
 impl<'a> Vp8lReader<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0, acc: 0, bits: 0 }
+        Self { data, pos: 0, acc: 0, bits: 0, overrun: false }
     }
 
     fn fill(&mut self) {
@@ -65,6 +70,9 @@ impl<'a> Vp8lReader<'a> {
             return 0;
         }
         self.fill();
+        if n > self.bits {
+            self.overrun = true;
+        }
         let v = (self.acc & ((1u64 << n) - 1)) as u32;
         self.acc >>= n;
         self.bits = self.bits.saturating_sub(n);
@@ -77,6 +85,9 @@ impl<'a> Vp8lReader<'a> {
     }
 
     fn drop_bits(&mut self, n: u32) {
+        if n > self.bits {
+            self.overrun = true;
+        }
         self.acc >>= n;
         self.bits = self.bits.saturating_sub(n);
     }
@@ -601,6 +612,9 @@ pub fn decode_vp8l_chunk(vp8l: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         }
     }
 
+    if r.overrun {
+        return Err("truncated VP8L stream".to_string());
+    }
     let mut rgba = Vec::with_capacity(orig_w * h * 4);
     for px in argb {
         rgba.push(((px >> 16) & 0xFF) as u8);
@@ -614,6 +628,21 @@ pub fn decode_vp8l_chunk(vp8l: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_truncated_streams() {
+        let bytes = include_bytes!("../tests/fixtures/vp8l_cwebp_48x40.webp");
+        for cut in [13usize, 20, 30, bytes.len() / 2, bytes.len() - 4, bytes.len() - 1] {
+            let res = find_vp8l_chunk(&bytes[..cut]).and_then(|c| match c {
+                Some(chunk) => decode_vp8l_chunk(chunk),
+                None => Err("no chunk".to_string()),
+            });
+            assert!(res.is_err(), "truncated at {cut}/{} must fail", bytes.len());
+        }
+        // Chunk length intact but pixel data missing.
+        let chunk = find_vp8l_chunk(bytes).unwrap().unwrap();
+        assert!(decode_vp8l_chunk(&chunk[..chunk.len() / 2]).is_err());
+    }
 
     #[test]
     fn rejects_oversized_header() {
