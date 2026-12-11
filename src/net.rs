@@ -5,7 +5,7 @@
 use crate::cli::{Args, print_json, write_stdout_bytes};
 use crate::crypto::base64_encode;
 use crate::json::{self, Value};
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 use native_tls::TlsConnector;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
@@ -73,7 +73,18 @@ fn parse_url(url: &str) -> Result<(bool, String, u16, String), String> {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
-    let (host, port) = if let Some((h, p)) = host_port.rsplit_once(':') {
+    let (host, port) = if host_port.starts_with('[') {
+        if let Some(end) = host_port.find(']') {
+            let h = &host_port[..=end];
+            let port = host_port[end + 1..]
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .unwrap_or(if https { 443 } else { 80 });
+            (h.to_string(), port)
+        } else {
+            (host_port.to_string(), if https { 443 } else { 80 })
+        }
+    } else if let Some((h, p)) = host_port.rsplit_once(':') {
         if let Ok(pn) = p.parse::<u16>() {
             (h.to_string(), pn)
         } else {
@@ -109,6 +120,17 @@ pub fn http_request(
         #[cfg(target_os = "windows")]
         if current_url.starts_with("https://") {
             return crate::winapi::winhttp_request(
+                method,
+                &current_url,
+                extra_headers,
+                body,
+                timeout_sec,
+                follow_redirects,
+            );
+        }
+        #[cfg(target_os = "linux")]
+        if current_url.starts_with("https://") && !crate::linux_dylib::has_openssl() {
+            return crate::linux_dylib::curl_https_request(
                 method,
                 &current_url,
                 extra_headers,
@@ -183,7 +205,7 @@ fn http_request_once(
     let ttfb_ms;
 
     if https {
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
             let t_tls = Instant::now();
             let connector = TlsConnector::new().map_err(|e| format!("TLS init error: {e}"))?;
@@ -204,6 +226,19 @@ fn http_request_once(
                 raw_resp.push(first[0]);
                 let _ = tls.read_to_end(&mut raw_resp);
             }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let (resp_bytes, t_tls_ms, t_ttfb_ms) = crate::linux_dylib::openssl_https_exchange(
+                stream,
+                &host,
+                req.as_bytes(),
+                body,
+                timeout_sec,
+            )?;
+            raw_resp = resp_bytes;
+            tls_ms = t_tls_ms;
+            ttfb_ms = t_ttfb_ms;
         }
         #[cfg(target_os = "macos")]
         {

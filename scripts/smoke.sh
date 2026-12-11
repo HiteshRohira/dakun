@@ -15,6 +15,11 @@ t() {
   fi
 }
 
+case "$D" in
+  /*|[A-Za-z]:/*|[A-Za-z]:\\*) D_ABS="$D" ;;
+  *) D_ABS="$(pwd)/$D" ;;
+esac
+
 t version  "$D" --version
 t list     "$D" list --minify
 t sysinfo  "$D" sys info
@@ -38,15 +43,32 @@ t run      "$D" run -- echo hi
 t timeout  sh -c "\"$D\" run --timeout 1 -- sleep 3; test \$? -eq 1"
 printf 'ok\nerror: boom\nerror: boom\npanic here\n' > "$T/l.log"
 t log      "$D" log "$T/l.log"
-# Images: an 8x8 RGBA PNG fixture.
-echo 'iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAXElEQVR42hXKMQEDQQgAsJPyUpCCFKQgBSk4acOQLe+9+n0ESdEMy3ufQJAUzbDfhRAIkqIZNi6kQJAUzbB5oQSCpGiGrQstECRFM2xfGIEgKZph58IKBEnRDMsf+pGXwU1D2IUAAAAASUVORK5CYII=' | base64 -d > "$T/a.png" 2>/dev/null || echo 'iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAXElEQVR42hXKMQEDQQgAsJPyUpCCFKQgBSk4acOQLe+9+n0ESdEMy3ufQJAUzbDfhRAIkqIZNi6kQJAUzbB5oQSCpGiGrQstECRFM2xfGIEgKZph58IKBEnRDMsf+pGXwU1D2IUAAAAASUVORK5CYII=' | base64 -D > "$T/a.png"
+# Images: an 8x8 RGBA PNG fixture plus edge-case PNG/JPEG/WebP fixtures.
+b64dec() { base64 -d 2>/dev/null || base64 -D; }
+echo 'iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAXElEQVR42hXKMQEDQQgAsJPyUpCCFKQgBSk4acOQLe+9+n0ESdEMy3ufQJAUzbDfhRAIkqIZNi6kQJAUzbB5oQSCpGiGrQstECRFM2xfGIEgKZph58IKBEnRDMsf+pGXwU1D2IUAAAAASUVORK5CYII=' | b64dec > "$T/a.png"
+echo 'iVBORw0KGgoAAAANSUhEUgAAAAQAAAAEEAYAAAD5YUI9AAAAP0lEQVR42iXKQREAMRACwUiJhJOAgmjAxLlBISaSrRo+/WDWmv3fvWdjhDXOfTYBRljjBBEBRljjBDUBRljjA5hmPtG7Y/VfAAAAAElFTkSuQmCC' | b64dec > "$T/p16.png"
+echo 'iVBORw0KGgoAAAANSUhEUgAAAAgAAAAEAQAAAACbtkNdAAAADklEQVR42mNYxRDKAMQACKoB/y4b9jcAAAAASUVORK5CYII=' | b64dec > "$T/p1g.png"
+echo 'iVBORw0KGgoAAAANSUhEUgAAAAQAAAAEBAMAAABb34NNAAAADFBMVEX/AAAA/wAAAP///wDWAo97AAAADUlEQVR42mNgVGaAIQADKACR0mVWlAAAAABJRU5ErkJggg==' | b64dec > "$T/p4p.png"
+echo 'iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHCAYAAADam2dgAAAAG0lEQVR4nGNkYGj4L8PAwIAPszCoMBAEQ1YRAMndA1HaXbtSAAAAAElFTkSuQmCC' | b64dec > "$T/padam.png"
+echo '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wgARCAAQABADASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAABQb/xAAVAQEBAAAAAAAAAAAAAAAAAAABAv/aAAwDAQACEAMQAAABlGmGqP/EABYQAAMAAAAAAAAAAAAAAAAAAAADBP/aAAgBAQABBQJU4qcVOKnP/8QAFhEBAQEAAAAAAAAAAAAAAAAABQAx/9oACAEDAQE/ASkcv//EABYRAAMAAAAAAAAAAAAAAAAAAAADBP/aAAgBAgEBPwF9x//EABQQAQAAAAAAAAAAAAAAAAAAACD/2gAIAQEABj8CH//EABcQAAMBAAAAAAAAAAAAAAAAAAAhMWH/2gAIAQEAAT8hmjMmiaP/2gAMAwEAAgADAAAAEK//xAAVEQEBAAAAAAAAAAAAAAAAAAAAUf/aAAgBAwEBPxCp/8QAFhEAAwAAAAAAAAAAAAAAAAAAACEx/9oACAECAQE/EKM//8QAFxABAQEBAAAAAAAAAAAAAAAAAPExwf/aAAgBAQABPxCCw5QUF//Z' | b64dec > "$T/prog.jpg"
+echo '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/wAALCAAQABABASIA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/9oACAEBAAA/APKtJ8O/d+T9K7PSfDvT5P0rsdJ8O/d+T9K7PSfDv3fk/Sv/2Q==' | b64dec > "$T/gray22.jpg"
+echo 'UklGRlQAAABXRUJQVlA4TEgAAAAvD8ADALkyRPQ/dhHR/wCjSJIU5eKX/NvFOwNm07YNaiudknYAQ5HbJkwncOQZNDyllFjunpXAiZ0jJud4RuO8/H/+/S+VEwA=' | b64dec > "$T/vp8l.webp"
 t imginfo  sh -c "\"$D\" img info \"$T/a.png\" --minify | grep -q '\"width\":8'"
 t imgjpg   "$D" img resize "$T/a.png" -o "$T/a.jpg" --max 4
 t imgwebp  "$D" img resize "$T/a.png" -o "$T/a.webp" --max 4
 t imgdiff  "$D" img diff "$T/a.png" "$T/a.png"
 t imgblank "$D" img blank "$T/a.png"
-# A .gif must either be a real GIF or be refused, never PNG bytes under the wrong name.
-t imggif   sh -c "if \"$D\" img resize \"$T/a.png\" -o \"$T/a.gif\" >/dev/null 2>&1; then head -c 4 \"$T/a.gif\" | grep -q GIF8; else test ! -s \"$T/a.gif\"; fi"
+t img16    "$D" img blank "$T/p16.png"
+t img1g    "$D" img blank "$T/p1g.png"
+t img4p    "$D" img blank "$T/p4p.png"
+t imgadam  "$D" img blank "$T/padam.png"
+t imgprog  "$D" img blank "$T/prog.jpg"
+t imgg22   "$D" img blank "$T/gray22.jpg"
+t imgvp8l  "$D" img blank "$T/vp8l.webp"
+# A .gif/.bmp/.tiff must either be a real encoded file (and readable back) or be refused, never PNG bytes under the wrong name.
+t imggif   sh -c "if \"$D\" img resize \"$T/a.png\" -o \"$T/a.gif\" >/dev/null 2>&1; then head -c 4 \"$T/a.gif\" | grep -q GIF8 && \"$D\" img info \"$T/a.gif\" --minify | grep -q '\"width\":8'; else test ! -s \"$T/a.gif\"; fi"
+t imgbmp   sh -c "if \"$D\" img resize \"$T/a.png\" -o \"$T/a.bmp\" >/dev/null 2>&1; then head -c 2 \"$T/a.bmp\" | grep -q BM && \"$D\" img info \"$T/a.bmp\" --minify | grep -q '\"width\":8'; else test ! -s \"$T/a.bmp\"; fi"
+t imgtiff  sh -c "if \"$D\" img resize \"$T/a.png\" -o \"$T/a.tiff\" >/dev/null 2>&1; then \"$D\" img info \"$T/a.tiff\" --minify | grep -q '\"width\":8'; else test ! -s \"$T/a.tiff\"; fi"
 
 t infofull sh -c "\"$D\" sys info --minify | grep -q '\"ram_gb\"'"
 
@@ -102,6 +124,55 @@ case "$(uname -s)" in
     sleep 3018 &
     sleep 0.2
     t killshell sh -c "\"$D\" sys kill \"sleep 3018\" --minify | grep -q 'killed_pids\":\\[[0-9]'"
+    # bin sign: package ownership is matched on exact absolute paths (multi-arch dpkg names, no relative globbing).
+    if [ "$(uname -s)" = "Linux" ] && command -v dpkg >/dev/null 2>&1; then
+      LIBZ=$(ls /usr/lib/*-linux-gnu/libz.so.1 /lib/*-linux-gnu/libz.so.1 2>/dev/null | head -1)
+      if [ -n "$LIBZ" ]; then
+        t signdpkg sh -c "out=\$(\"$D\" bin sign \"$LIBZ\" --minify) && echo \"\$out\" | grep -q '\"package\":\"zlib1g\"' && echo \"\$out\" | grep -q '\"verified\":true'"
+      fi
+      # BMP with biClrUsed = 0xFFFFFFFF must not loop over 4 billion palette entries.
+      printf 'BM\072\000\000\000\000\000\000\000\066\000\000\000\050\000\000\000\001\000\000\000\001\000\000\000\001\000\010\000\000\000\000\000\004\000\000\000\000\000\000\000\000\000\000\000\377\377\377\377\000\000\000\000\000\000\000\000' > "$T/pal.bmp"
+      t bmppal   sh -c "\"$D\" run --timeout 1 --minify -- \"$D_ABS\" img info \"$T/pal.bmp\" | grep -q '\"timed_out\":false'"
+      mkdir -p "$T/signrel" && printf 'not packaged\n' > "$T/signrel/ls"
+      t signrel  sh -c "cd \"$T/signrel\" && \"$D_ABS\" bin sign ls --minify | grep -q '\"package\":null'"
+    fi
+    # Linux X11 screen checks when Xvfb or DISPLAY is available.
+    if [ "$(uname -s)" = "Linux" ]; then
+      if command -v Xvfb >/dev/null 2>&1; then
+        Xvfb :98 -screen 0 640x480x24 -ac +extension RANDR >/dev/null 2>&1 &
+        XVFB_PID=$!
+        sleep 0.4
+        WM_PID=""
+        APP_PID=""
+        if command -v openbox >/dev/null 2>&1; then
+          DISPLAY=:98 openbox >/dev/null 2>&1 &
+          WM_PID=$!
+          sleep 0.4
+        fi
+        if command -v xeyes >/dev/null 2>&1; then
+          DISPLAY=:98 xeyes -geometry 160x120+40+50 -fg '#ff0000' >/dev/null 2>&1 &
+          APP_PID=$!
+          sleep 0.6
+        fi
+        t xdisplays sh -c "DISPLAY=:98 \"$D\" screen displays --minify | grep -q '\"width\":640'"
+        t xcapbox   sh -c "DISPLAY=:98 \"$D\" screen capture --box 0,0,64,48 -o \"$T/xcap.png\" && \"$D\" img info \"$T/xcap.png\" --minify | grep -q '\"height\":48'"
+        t xnegbox   sh -c "DISPLAY=:98 \"$D\" screen capture --box -10,-5,64,48 -o \"$T/xneg.png\" && \"$D\" img info \"$T/xneg.png\" --minify | grep -q '\"width\":54' && \"$D\" img info \"$T/xneg.png\" --minify | grep -q '\"height\":43'"
+        if command -v ffmpeg >/dev/null 2>&1; then
+          t xrecdisp sh -c "env -u DISPLAY \"$D\" screen record --display :98 --duration 1 --fps 5 -o \"$T/xrec.mp4\" >/dev/null && \"$D\" media probe \"$T/xrec.mp4\" --minify | grep -q '\"width\":640'"
+        fi
+        if [ -n "$APP_PID" ]; then
+          t xwindows sh -c "DISPLAY=:98 \"$D\" screen windows --app xeyes --minify | grep -q '\"count\":1'"
+          t xfocus   sh -c "DISPLAY=:98 \"$D\" screen focus xeyes --minify | grep -q '\"ok\":true'"
+          t xmove    sh -c "DISPLAY=:98 \"$D\" screen move xeyes --box 80,90,200,140 --minify | grep -q '\"ok\":true'"
+          sleep 0.2
+          t xmoved   sh -c "DISPLAY=:98 \"$D\" screen windows --app xeyes --minify | grep -q '\"width\":200'"
+          t xcapwin  sh -c "DISPLAY=:98 \"$D\" screen capture --window xeyes -o \"$T/xwin.png\" && \"$D\" img blank \"$T/xwin.png\" --minify | grep -q '\"is_blank\":false'"
+        fi
+        kill ${APP_PID:-} ${WM_PID:-} ${XVFB_PID:-} 2>/dev/null || true
+      elif [ -n "${DISPLAY:-}" ] && (ldconfig -p 2>/dev/null | grep -q libX11.so.6 || ls /usr/lib*/libX11.so.6 /usr/lib/*-linux-gnu/libX11.so.6 >/dev/null 2>&1); then
+        t xdisplays sh -c "\"$D\" screen displays --minify | grep -q '\"count\":[1-9]'"
+      fi
+    fi
     ;;
 esac
 

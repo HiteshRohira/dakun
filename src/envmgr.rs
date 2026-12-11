@@ -88,10 +88,37 @@ pub fn find_in_path_filtered(exe_name: &str, skip: fn(&str) -> bool) -> Option<S
 /// then common WinGet / Homebrew locations (fixing stale Windows PATH!).
 pub fn resolve_tool(name: &str) -> Option<String> {
     let path_var = crate::cli::env_var("PATH");
-    resolve_tool_with_path(name, path_var.as_deref())
+    resolve_tool_with_path(name, path_var.as_deref(), false)
 }
 
-fn resolve_tool_with_path(name: &str, path_var: Option<&str>) -> Option<String> {
+#[cfg(target_os = "linux")]
+fn is_wsl_env() -> bool {
+    crate::cli::env_var("WSL_DISTRO_NAME").is_some()
+        || crate::cli::env_var("WSL_INTEROP").is_some()
+        || Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists()
+}
+
+#[cfg(target_os = "linux")]
+fn is_wsl_win_mount(dir: &str) -> bool {
+    let b = dir.as_bytes();
+    b.len() >= 7 && dir.starts_with("/mnt/") && b[5].is_ascii_lowercase() && b[6] == b'/'
+}
+
+#[cfg(unix)]
+fn is_executable_file(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::metadata(p) {
+        Ok(m) => m.is_file() && (m.permissions().mode() & 0o111) != 0,
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(p: &Path) -> bool {
+    p.is_file()
+}
+
+fn resolve_tool_with_path(name: &str, path_var: Option<&str>, include_wsl_mounts: bool) -> Option<String> {
     let exe_names: Vec<String> = if cfg!(target_os = "windows") {
         vec![
             format!("{name}.exe"),
@@ -107,7 +134,7 @@ fn resolve_tool_with_path(name: &str, path_var: Option<&str>) -> Option<String> 
     let bin_dir = dakun_bin_dir();
     for en in &exe_names {
         let p = bin_dir.join(en);
-        if p.is_file() {
+        if is_executable_file(&p) {
             return Some(p.to_string_lossy().into_owned());
         }
     }
@@ -121,9 +148,22 @@ fn resolve_tool_with_path(name: &str, path_var: Option<&str>) -> Option<String> 
     // 2. Check PATH
     if let Some(path_var) = path_var {
         let sep = if cfg!(target_os = "windows") { ';' } else { ':' };
+        #[cfg(target_os = "linux")]
+        let skip_wsl_win = !include_wsl_mounts
+            && !name.ends_with(".exe")
+            && !name.ends_with(".cmd")
+            && !name.ends_with(".bat")
+            && is_wsl_env();
+        #[cfg(not(target_os = "linux"))]
+        let _ = include_wsl_mounts;
         for raw_dir in path_var.split(sep) {
             let dir = raw_dir.trim().trim_matches('"');
             if dir.is_empty() {
+                continue;
+            }
+            // Skip slow 9P Windows drive mounts in WSL PATH for native Linux tools
+            #[cfg(target_os = "linux")]
+            if skip_wsl_win && is_wsl_win_mount(dir) {
                 continue;
             }
             // Skip Windows Store App Execution Alias stubs
@@ -133,7 +173,7 @@ fn resolve_tool_with_path(name: &str, path_var: Option<&str>) -> Option<String> 
             }
             for en in &exe_names {
                 let candidate = Path::new(dir).join(en);
-                if candidate.is_file() {
+                if is_executable_file(&candidate) {
                     return Some(candidate.to_string_lossy().into_owned());
                 }
             }
@@ -247,7 +287,7 @@ fn resolve_many_tools(tools: &[&str], path_var: Option<&str>) -> Vec<Option<Stri
                 let matched = stem.eq_ignore_ascii_case(tool);
                 #[cfg(not(target_os = "windows"))]
                 let matched = fname == tool;
-                if matched && ent.path().is_file() {
+                if matched && is_executable_file(&ent.path()) {
                     best[idx] = Some((rank, ent.path().to_string_lossy().into_owned()));
                 }
             }
@@ -291,6 +331,8 @@ fn resolve_many_tools(tools: &[&str], path_var: Option<&str>) -> Vec<Option<Stri
     // 2. Scan each unique PATH directory once
     if let Some(pv) = path_var {
         let sep = if cfg!(target_os = "windows") { ';' } else { ':' };
+        #[cfg(target_os = "linux")]
+        let skip_wsl_win = is_wsl_env();
         let mut seen: Vec<String> = Vec::new();
         for raw_dir in pv.split(sep) {
             if remaining == 0 {
@@ -298,6 +340,10 @@ fn resolve_many_tools(tools: &[&str], path_var: Option<&str>) -> Vec<Option<Stri
             }
             let dir = raw_dir.trim().trim_matches('"');
             if dir.is_empty() {
+                continue;
+            }
+            #[cfg(target_os = "linux")]
+            if skip_wsl_win && is_wsl_win_mount(dir) {
                 continue;
             }
             let key = if cfg!(target_os = "windows") {
@@ -361,7 +407,10 @@ fn cmd_list(args: &Args) -> Result<(), String> {
 
 fn cmd_which(args: &Args) -> Result<(), String> {
     let name = args.req_pos(0, "tool")?;
-    match resolve_tool(name) {
+    let path_var = crate::cli::env_var("PATH");
+    let found = resolve_tool_with_path(name, path_var.as_deref(), false)
+        .or_else(|| resolve_tool_with_path(name, path_var.as_deref(), true));
+    match found {
         Some(p) => {
             if args.has("raw") {
                 crate::cli::write_stdout_line(&p);
@@ -415,21 +464,28 @@ fn cmd_ensure(args: &Args) -> Result<(), String> {
     let url: Option<&str> = match (tool, os, arch) {
         ("adb", "macos", _) => Some("https://dl.google.com/android/repository/platform-tools-latest-darwin.zip"),
         ("adb", "windows", _) => Some("https://dl.google.com/android/repository/platform-tools-latest-windows.zip"),
-        ("adb", "linux", _) => Some("https://dl.google.com/android/repository/platform-tools-latest-linux.zip"),
+        // glibc-linked downloads: musl (Alpine) falls through to the package manager instead.
+        ("adb", "linux", _) if cfg!(target_env = "gnu") => Some("https://dl.google.com/android/repository/platform-tools-latest-linux.zip"),
         ("jadx", _, _) => Some("https://github.com/skylot/jadx/releases/download/v1.5.1/jadx-1.5.1.zip"),
         ("ffmpeg" | "ffprobe", "windows", _) => Some("https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"),
+        ("ffmpeg" | "ffprobe", "linux", "x86_64") => Some("https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz"),
+        ("ffmpeg" | "ffprobe", "linux", "aarch64") => Some("https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-arm64-static.tar.xz"),
         ("rg", "macos", "aarch64") => Some("https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-aarch64-apple-darwin.tar.gz"),
         ("rg", "macos", "x86_64") => Some("https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-x86_64-apple-darwin.tar.gz"),
         ("rg", "windows", "x86_64") => Some("https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-x86_64-pc-windows-msvc.zip"),
         ("sqlite3", "windows", "x86_64") => Some("https://www.sqlite.org/2026/sqlite-tools-win-x64-3550000.zip"),
         ("sqlite3", "windows", "aarch64") => Some("https://www.sqlite.org/2026/sqlite-tools-win-arm64-3550000.zip"),
+        ("rg", "linux", "x86_64") => Some("https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-x86_64-unknown-linux-musl.tar.gz"),
+        ("rg", "linux", "aarch64") if cfg!(target_env = "gnu") => Some("https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-aarch64-unknown-linux-gnu.tar.gz"),
+        ("sqlite3", "linux", "x86_64") if cfg!(target_env = "gnu") => Some("https://www.sqlite.org/2025/sqlite-tools-linux-x64-3490100.zip"),
         _ => None,
     };
 
     if let Some(dl_url) = url {
-        let dest = dakun_tools_dir().join(tool);
+        let cache_name = if matches!(tool, "ffmpeg" | "ffprobe") { "ffmpeg" } else { tool };
+        let dest = dakun_tools_dir().join(cache_name);
         std::fs::create_dir_all(&dest).map_err(|e| format!("cannot create cache dir: {e}"))?;
-        let resp = net::http_request("GET", dl_url, &[], None, 120, true)?;
+        let resp = net::http_request("GET", dl_url, &[], None, 180, true)?;
         if resp.status < 200 || resp.status >= 400 {
             return Err(format!("download failed ({}) from {dl_url}", resp.status));
         }
@@ -438,11 +494,37 @@ fn cmd_ensure(args: &Args) -> Result<(), String> {
         } else if dl_url.ends_with(".tar.gz") {
             let tar = binutil::gunzip(&resp.body)?;
             binutil::tar_extract_or_list(&tar, Some(&dest))?;
+        } else if dl_url.ends_with(".tar.xz") {
+            let tmp_arc = dest.join("_download.tar.xz");
+            std::fs::write(&tmp_arc, &resp.body).map_err(|e| format!("cannot write temp archive: {e}"))?;
+            let tar_bin = resolve_tool("tar").ok_or_else(|| "tar is required to extract .tar.xz archives".to_string())?;
+            let arc_s = tmp_arc.to_string_lossy().into_owned();
+            let dest_s = dest.to_string_lossy().into_owned();
+            let (code, _, stderr) = run_cmd_capture(&tar_bin, &["-xf", &arc_s, "-C", &dest_s])?;
+            let _ = std::fs::remove_file(&tmp_arc);
+            if code != 0 {
+                return Err(format!("failed extracting {dl_url}: {}", stderr.trim()));
+            }
         }
-        // Ensure executable bit on Unix
+        // Ensure executable bit and link into ~/.dakun/tools/bin on Unix
         #[cfg(unix)]
-        if let Some(found) = resolve_tool(tool) {
-            let _ = run_cmd_capture("chmod", &["+x", &found]);
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin_dir = dakun_bin_dir();
+            let _ = std::fs::create_dir_all(&bin_dir);
+            let link_names: &[&str] = if cache_name == "ffmpeg" { &["ffmpeg", "ffprobe"] } else { &[tool] };
+            for &ln in link_names {
+                if let Some(found) = find_exe_recursive(&dest, &[ln.to_string()], 5) {
+                    if let Ok(m) = std::fs::metadata(&found) {
+                        let mut perms = m.permissions();
+                        perms.set_mode(perms.mode() | 0o755);
+                        let _ = std::fs::set_permissions(&found, perms);
+                    }
+                    let link_path = bin_dir.join(ln);
+                    let _ = std::fs::remove_file(&link_path);
+                    let _ = std::os::unix::fs::symlink(&found, &link_path);
+                }
+            }
         }
         let resolved = resolve_tool(tool).unwrap_or_else(|| dest.to_string_lossy().into_owned());
         print_json(
@@ -457,7 +539,7 @@ fn cmd_ensure(args: &Args) -> Result<(), String> {
         return Ok(());
     }
 
-    // Fallback to OS package manager (Homebrew on macOS, WinGet on Windows)
+    // Fallback to OS package manager (Homebrew on macOS, WinGet on Windows, apt/dnf/apk/pacman on Linux)
     #[cfg(target_os = "macos")]
     {
         let brew_pkg = match tool {
@@ -508,8 +590,123 @@ fn cmd_ensure(args: &Args) -> Result<(), String> {
         );
         return Ok(());
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        return ensure_linux_pkgmgr(tool, args);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     Err(format!("no portable recipe configured for '{tool}' on {os}/{arch}"))
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_linux_pkgmgr(tool: &str, args: &Args) -> Result<(), String> {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    let is_root = unsafe { geteuid() } == 0;
+    let sudo_bin = if is_root { None } else { resolve_tool("sudo") };
+    let can_sudo = is_root
+        || sudo_bin
+            .as_deref()
+            .and_then(|s| run_cmd_capture(s, &["-n", "true"]).ok())
+            .is_some_and(|(c, _, _)| c == 0);
+
+    let (mgr, action, pkg, install_args, hint_cmd): (&str, &str, &str, Vec<&str>, String) =
+        if let Some(apt) = resolve_tool("apt-get") {
+            let pkg = match tool {
+                "rg" => "ripgrep",
+                "7z" => "p7zip-full",
+                "ffmpeg" | "ffprobe" => "ffmpeg",
+                "sqlite3" => "sqlite3",
+                "rsvg-convert" => "librsvg2-bin",
+                "docker" => "docker.io",
+                other => other,
+            };
+            let hint = if is_root {
+                format!("apt-get update && apt-get install -y {pkg}")
+            } else {
+                format!("sudo apt-get update && sudo apt-get install -y {pkg}")
+            };
+            // Store leaked or static? Keep owned strings cleanly below.
+            let _ = apt;
+            ("apt-get", "installed_apt", pkg, vec!["install", "-y", pkg], hint)
+        } else if resolve_tool("dnf").is_some() {
+            let pkg = match tool {
+                "rg" => "ripgrep",
+                "7z" => "p7zip-plugins",
+                "ffmpeg" | "ffprobe" => "ffmpeg",
+                "sqlite3" => "sqlite",
+                "rsvg-convert" => "librsvg2-tools",
+                other => other,
+            };
+            let hint = if is_root { format!("dnf install -y {pkg}") } else { format!("sudo dnf install -y {pkg}") };
+            ("dnf", "installed_dnf", pkg, vec!["install", "-y", pkg], hint)
+        } else if resolve_tool("apk").is_some() {
+            let pkg = match tool {
+                "rg" => "ripgrep",
+                "7z" => "7zip",
+                "ffmpeg" | "ffprobe" => "ffmpeg",
+                "sqlite3" => "sqlite",
+                other => other,
+            };
+            let hint = if is_root { format!("apk add {pkg}") } else { format!("sudo apk add {pkg}") };
+            ("apk", "installed_apk", pkg, vec!["add", pkg], hint)
+        } else if resolve_tool("pacman").is_some() {
+            let pkg = match tool {
+                "rg" => "ripgrep",
+                "7z" => "p7zip",
+                "ffmpeg" | "ffprobe" => "ffmpeg",
+                "sqlite3" => "sqlite",
+                "rsvg-convert" => "librsvg",
+                other => other,
+            };
+            let hint = if is_root {
+                format!("pacman -S --noconfirm {pkg}")
+            } else {
+                format!("sudo pacman -S --noconfirm {pkg}")
+            };
+            ("pacman", "installed_pacman", pkg, vec!["-S", "--noconfirm", pkg], hint)
+        } else {
+            return Err(format!(
+                "no portable recipe for '{tool}' on linux/{} and no supported package manager (apt-get, dnf, apk, pacman) found",
+                std::env::consts::ARCH
+            ));
+        };
+
+    if !can_sudo {
+        return Err(format!(
+            "cannot auto-install '{tool}' without non-interactive sudo; install it with: {hint_cmd}"
+        ));
+    }
+
+    let mgr_path = resolve_tool(mgr).unwrap_or_else(|| mgr.to_string());
+    let run_priv = |argv: &[&str]| -> Result<(i32, String, String), String> {
+        if is_root {
+            run_cmd_capture(&mgr_path, argv)
+        } else {
+            let mut full = vec!["-n", &mgr_path];
+            full.extend_from_slice(argv);
+            run_cmd_capture(sudo_bin.as_deref().unwrap_or("sudo"), &full)
+        }
+    };
+
+    if mgr == "apt-get" {
+        let _ = run_priv(&["update", "-qq"]);
+    }
+    let (code, _, stderr) = run_priv(&install_args)?;
+    if code != 0 {
+        return Err(format!("{mgr} failed installing '{pkg}': {} (try: {hint_cmd})", stderr.trim()));
+    }
+    print_json(
+        &Value::obj(vec![
+            ("ok", Value::Bool(true)),
+            ("tool", Value::str_val(tool)),
+            ("action", Value::str_val(action)),
+            ("path", resolve_tool(tool).map(Value::String).unwrap_or(Value::Null)),
+        ]),
+        !args.has("minify"),
+    );
+    Ok(())
 }
 
 pub fn cmd_doctor(args: &Args) -> Result<(), String> {
@@ -659,11 +856,19 @@ mod tests {
         std::fs::write(dir.join("z.cmd"), b"@echo off\r\n").unwrap();
         std::fs::write(dir.join("z.exe"), b"MZ").unwrap();
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for f in ["x", "y", "z"] {
+                std::fs::set_permissions(dir.join(f), std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
         let pv = dir.to_string_lossy().into_owned();
         let many = resolve_many_tools(&["x", "y", "z"], Some(&pv));
-        let wx = resolve_tool_with_path("x", Some(&pv));
-        let wy = resolve_tool_with_path("y", Some(&pv));
-        let wz = resolve_tool_with_path("z", Some(&pv));
+        let wx = resolve_tool_with_path("x", Some(&pv), false);
+        let wy = resolve_tool_with_path("y", Some(&pv), false);
+        let wz = resolve_tool_with_path("z", Some(&pv), false);
 
         let _ = std::fs::remove_dir_all(&dir);
 

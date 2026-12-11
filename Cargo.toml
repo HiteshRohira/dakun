@@ -6,14 +6,10 @@ description = "Ultra-small, ultra-fast cross-platform utility CLI built for AI a
 
 [dependencies]
 
-[target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dependencies]
+[target.'cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))'.dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 miniz_oxide = "0.9"
 native-tls = "0.2"
-
-# Static OpenSSL on Linux so one binary runs on any distro (glibc or musl, no libssl.so needed).
-[target.'cfg(target_os = "linux")'.dependencies]
-native-tls = { version = "0.2", features = ["vendored"] }
 
 [profile.release]
 opt-level = "z"

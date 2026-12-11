@@ -666,15 +666,34 @@ fn decode_wait_status(status: i32) -> i32 {
 }
 
 #[cfg(unix)]
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+#[cfg(unix)]
+#[cfg(target_os = "linux")]
+type Nfds = std::ffi::c_ulong;
+#[cfg(unix)]
+#[cfg(not(target_os = "linux"))]
+type Nfds = u32;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn poll(fds: *mut PollFd, nfds: Nfds, timeout: i32) -> i32;
+}
+
+#[cfg(target_os = "linux")]
+pub fn unix_poll_fd(fd: i32, events: i16, timeout_ms: i32) -> i32 {
+    let mut pfd = PollFd { fd, events, revents: 0 };
+    unsafe { poll(&mut pfd, 1, timeout_ms) }
+}
+
+#[cfg(unix)]
 pub fn unix_drain_pipes(out_fd: &mut i32, err_fd: &mut i32, timeout_ms: i32, out: &mut Vec<u8>, err: &mut Vec<u8>) {
-    #[repr(C)]
-    struct PollFd {
-        fd: i32,
-        events: i16,
-        revents: i16,
-    }
     unsafe extern "C" {
-        fn poll(fds: *mut PollFd, nfds: u32, timeout: i32) -> i32;
         #[link_name = "read"]
         fn posix_read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
         fn close(fd: i32) -> i32;

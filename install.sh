@@ -4,6 +4,7 @@
 # Options (environment variables):
 #   DAKUN_VERSION=v0.2.0      install a specific release (default: latest)
 #   DAKUN_INSTALL_DIR=/path   install location (default: ~/.local/bin)
+#   DAKUN_LIBC=gnu|musl       override Linux libc detection
 set -eu
 
 REPO="HiteshRohira/dakun"
@@ -12,9 +13,61 @@ DIR="${DAKUN_INSTALL_DIR:-$HOME/.local/bin}"
 
 err() { echo "dakun install: $*" >&2; exit 1; }
 
+detect_linux_libc() {
+  if [ -n "${DAKUN_LIBC:-}" ]; then
+    echo "$DAKUN_LIBC"
+    return
+  fi
+  if command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl; then
+    echo "musl"
+    return
+  fi
+  for p in /lib64/ld-linux-*.so.2 /lib/*/ld-linux-*.so.2 /lib/ld-linux-*.so.1; do
+    if [ -e "$p" ]; then
+      echo "gnu"
+      return
+    fi
+  done
+  for p in /lib/ld-musl-*.so.1; do
+    if [ -e "$p" ]; then
+      echo "musl"
+      return
+    fi
+  done
+  echo "gnu"
+}
+
+check_glibc_version() {
+  ver=""
+  if command -v getconf >/dev/null 2>&1; then
+    ver="$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}' || true)"
+  fi
+  if [ -z "$ver" ]; then
+    return 0
+  fi
+  major="$(echo "$ver" | cut -d. -f1)"
+  minor="$(echo "$ver" | cut -d. -f2)"
+  case "$major$minor" in
+    *[!0-9]*|"") return 0 ;;
+  esac
+  if [ "$major" -lt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -lt 17 ]; }; then
+    err "dakun requires glibc 2.17 or newer (found glibc $ver); upgrade your OS or build from source"
+  fi
+}
+
 case "$(uname -s)" in
   Darwin) os=apple-darwin ;;
-  Linux)  os=unknown-linux-musl ;;
+  Linux)
+    libc="$(detect_linux_libc)"
+    case "$libc" in
+      gnu)
+        check_glibc_version
+        os="unknown-linux-gnu"
+        ;;
+      musl) os="unknown-linux-musl" ;;
+      *) err "unsupported DAKUN_LIBC '$libc' (expected gnu or musl)" ;;
+    esac
+    ;;
   *) err "unsupported OS '$(uname -s)'. On Windows run: irm https://raw.githubusercontent.com/$REPO/main/install.ps1 | iex" ;;
 esac
 case "$(uname -m)" in

@@ -153,22 +153,48 @@ fn cmd_frames(args: &Args) -> Result<(), String> {
     let mut labels: Vec<String> = Vec::new();
 
     if let Some(at_list) = args.opt("at") {
-        for (idx, ts) in at_list.split(',').enumerate() {
-            let ts = ts.trim();
-            if ts.is_empty() {
-                continue;
+        let timestamps: Vec<&str> = at_list
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !timestamps.is_empty() {
+            // Extract all requested timestamps in a single ffmpeg process (avoids N process startups).
+            let mut ff_args: Vec<String> = vec!["-v".into(), "error".into(), "-y".into()];
+            for ts in &timestamps {
+                ff_args.push("-ss".into());
+                ff_args.push((*ts).to_string());
+                ff_args.push("-i".into());
+                ff_args.push(path.to_string());
             }
-            let frame_path = out_dir.join(format!("frame_{idx:03}.png"));
-            let frame_str = frame_path.to_string_lossy().into_owned();
-            let (code, _, stderr) = run_cmd_capture(
-                &ffmpeg,
-                &["-y", "-ss", ts, "-i", path, "-frames:v", "1", "-q:v", "2", &frame_str],
-            )?;
-            if code == 0 && frame_path.exists() {
-                extracted.push(frame_str);
-                labels.push(format!("T={ts}S"));
-            } else {
-                return Err(format!("ffmpeg frame extract failed at {ts}: {}", stderr.trim()));
+            let mut out_paths: Vec<(PathBuf, String, &str)> = Vec::with_capacity(timestamps.len());
+            for (idx, ts) in timestamps.iter().enumerate() {
+                let frame_path = out_dir.join(format!("frame_{idx:03}.png"));
+                let frame_str = frame_path.to_string_lossy().into_owned();
+                ff_args.push("-map".into());
+                ff_args.push(format!("{idx}:v:0"));
+                ff_args.push("-an".into());
+                ff_args.push("-sn".into());
+                ff_args.push("-dn".into());
+                ff_args.push("-frames:v".into());
+                ff_args.push("1".into());
+                ff_args.push("-q:v".into());
+                ff_args.push("2".into());
+                ff_args.push(frame_str.clone());
+                out_paths.push((frame_path, frame_str, *ts));
+            }
+            let refs: Vec<&str> = ff_args.iter().map(String::as_str).collect();
+            let (code, _, stderr) = run_cmd_capture(&ffmpeg, &refs)?;
+            if code != 0 {
+                return Err(format!("ffmpeg frame extract failed: {}", stderr.trim()));
+            }
+            for (frame_path, frame_str, ts) in out_paths {
+                if frame_path.exists() {
+                    extracted.push(frame_str);
+                    labels.push(format!("T={ts}S"));
+                } else {
+                    return Err(format!("ffmpeg frame extract produced no output at {ts}"));
+                }
             }
         }
     } else {
@@ -179,7 +205,7 @@ fn cmd_frames(args: &Args) -> Result<(), String> {
         let max_s = count.to_string();
         let (code, _, stderr) = run_cmd_capture(
             &ffmpeg,
-            &["-y", "-i", path, "-vf", &vf, "-frames:v", &max_s, &pattern],
+            &["-v", "error", "-y", "-i", path, "-an", "-sn", "-dn", "-vf", &vf, "-frames:v", &max_s, &pattern],
         )?;
         if code != 0 {
             return Err(format!("ffmpeg frames failed: {}", stderr.trim()));
@@ -229,19 +255,19 @@ fn cmd_fixture(args: &Args) -> Result<(), String> {
             run_cmd_capture(
                 &ffmpeg,
                 &[
-                    "-y", "-f", "lavfi", "-i", &src_v, "-f", "lavfi", "-i", &src_a,
-                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", out_path,
+                    "-v", "error", "-y", "-f", "lavfi", "-i", &src_v, "-f", "lavfi", "-i", &src_a,
+                    "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", out_path,
                 ],
             )?
         }
         "audio" => {
             let freq = args.opt("freq").unwrap_or("440");
             let src_a = format!("sine=frequency={freq}:sample_rate=48000:duration={dur}");
-            run_cmd_capture(&ffmpeg, &["-y", "-f", "lavfi", "-i", &src_a, out_path])?
+            run_cmd_capture(&ffmpeg, &["-v", "error", "-y", "-f", "lavfi", "-i", &src_a, out_path])?
         }
         "silence" => {
             let src_a = format!("anullsrc=r=48000:cl=stereo");
-            run_cmd_capture(&ffmpeg, &["-y", "-f", "lavfi", "-i", &src_a, "-t", dur, out_path])?
+            run_cmd_capture(&ffmpeg, &["-v", "error", "-y", "-f", "lavfi", "-i", &src_a, "-t", dur, out_path])?
         }
         other => return Err(format!("unknown fixture kind '{other}' (use video, audio, silence)")),
     };
@@ -364,7 +390,7 @@ fn cmd_trim(args: &Args) -> Result<(), String> {
     let ffmpeg = require_ffmpeg()?;
     let (code, _, stderr) = run_cmd_capture(
         &ffmpeg,
-        &["-y", "-ss", start, "-i", inp, "-t", dur, "-c", "copy", out_path],
+        &["-v", "error", "-y", "-ss", start, "-i", inp, "-t", dur, "-c", "copy", out_path],
     )?;
     if code != 0 {
         return Err(format!("ffmpeg trim failed: {}", stderr.trim()));
@@ -387,10 +413,14 @@ fn cmd_transcode(args: &Args) -> Result<(), String> {
         let vf = format!(
             "fps={fps},scale={width}:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse"
         );
-        run_cmd_capture(&ffmpeg, &["-y", "-i", inp, "-vf", &vf, out_path])?
+        run_cmd_capture(&ffmpeg, &["-v", "error", "-y", "-i", inp, "-vf", &vf, out_path])?
     } else {
         let crf = args.opt("crf").unwrap_or("26");
-        let mut ff_args = vec!["-y", "-i", inp, "-c:v", "libx264", "-crf", crf, "-pix_fmt", "yuv420p", "-c:a", "aac"];
+        let preset = args.opt("preset").unwrap_or("fast");
+        let mut ff_args = vec![
+            "-v", "error", "-y", "-i", inp, "-c:v", "libx264", "-preset", preset, "-crf", crf,
+            "-pix_fmt", "yuv420p", "-c:a", "aac",
+        ];
         let scale_vf;
         if let Some(w) = args.opt("width") {
             scale_vf = format!("scale={w}:-2");

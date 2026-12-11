@@ -32,7 +32,7 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
     }
 }
 
-// --- Raw Deflate / Inflate Backend (lazy libz on macOS, miniz_oxide elsewhere) ---
+// --- Raw Deflate / Inflate Backend (lazy libz on macOS/Linux, miniz_oxide elsewhere) ---
 
 fn raw_inflate(raw: &[u8]) -> Result<Vec<u8>, String> {
     #[cfg(target_os = "macos")]
@@ -43,7 +43,11 @@ fn raw_inflate(raw: &[u8]) -> Result<Vec<u8>, String> {
     {
         crate::winapi::raw_inflate(raw)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_dylib::zlib_inflate(raw, -15)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         miniz_oxide::inflate::decompress_to_vec(raw).map_err(|e| format!("inflate failed: {e:?}"))
     }
@@ -58,7 +62,11 @@ fn raw_deflate(content: &[u8]) -> Vec<u8> {
     {
         crate::winapi::raw_deflate(content)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_dylib::zlib_deflate(content, 6, -15).unwrap_or_else(|_| content.to_vec())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         miniz_oxide::deflate::compress_to_vec(content, 6)
     }
@@ -659,6 +667,10 @@ fn cmd_binary_info(args: &Args) -> Result<(), String> {
         pairs.push(("format", Value::str_val("ELF")));
         pairs.push(("bits", Value::int(bits)));
         pairs.push(("arch", Value::str_val(arch)));
+        let libs = parse_elf_needed(&data);
+        if !libs.is_empty() {
+            pairs.push(("linked_libs", Value::Array(libs.into_iter().map(Value::String).collect())));
+        }
     } else if data.starts_with(b"PK\x03\x04") {
         let entries = zip_list_entries(&data).unwrap_or_default();
         let is_apk = entries.iter().any(|e| e.name == "AndroidManifest.xml");
@@ -904,6 +916,64 @@ fn parse_macho_dylibs(data: &[u8]) -> Vec<String> {
     libs
 }
 
+/// Zero-subprocess in-memory ELF64 little-endian DT_NEEDED parser (via section headers).
+fn parse_elf_needed(data: &[u8]) -> Vec<String> {
+    // ELF64 little-endian only (covers x86_64 and aarch64 Linux binaries)
+    if data.len() < 64 || !data.starts_with(b"\x7fELF") || data[4] != 2 || data[5] != 1 {
+        return Vec::new();
+    }
+    let shoff = u64::from_le_bytes(data[40..48].try_into().unwrap()) as usize;
+    let shentsize = u16::from_le_bytes([data[58], data[59]]) as usize;
+    let shnum = u16::from_le_bytes([data[60], data[61]]) as usize;
+    if shoff == 0 || shentsize < 64 || shnum == 0 {
+        return Vec::new();
+    }
+    let read_sh = |idx: usize| -> Option<(u32, usize, usize, usize)> {
+        let o = shoff.checked_add(idx.checked_mul(shentsize)?)?;
+        if o.checked_add(64).is_none_or(|e| e > data.len()) {
+            return None;
+        }
+        let sh_type = u32::from_le_bytes(data[o + 4..o + 8].try_into().unwrap());
+        let sh_offset = u64::from_le_bytes(data[o + 24..o + 32].try_into().unwrap()) as usize;
+        let sh_size = u64::from_le_bytes(data[o + 32..o + 40].try_into().unwrap()) as usize;
+        let sh_link = u32::from_le_bytes(data[o + 40..o + 44].try_into().unwrap()) as usize;
+        Some((sh_type, sh_offset, sh_size, sh_link))
+    };
+    let mut libs = Vec::new();
+    for i in 0..shnum {
+        let Some((sh_type, dyn_off, dyn_sz, str_idx)) = read_sh(i) else { break };
+        if sh_type != 6 {
+            continue; // SHT_DYNAMIC = 6
+        }
+        let Some((_, str_off, str_sz, _)) = read_sh(str_idx) else { break };
+        if dyn_off.checked_add(dyn_sz).is_none_or(|e| e > data.len())
+            || str_off.checked_add(str_sz).is_none_or(|e| e > data.len())
+        {
+            break;
+        }
+        let dynstr = &data[str_off..str_off + str_sz];
+        let mut pos = dyn_off;
+        while pos + 16 <= dyn_off + dyn_sz {
+            let tag = i64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+            let val = u64::from_le_bytes(data[pos + 8..pos + 16].try_into().unwrap()) as usize;
+            pos += 16;
+            if tag == 0 {
+                break; // DT_NULL
+            }
+            if tag == 1 && val < dynstr.len() {
+                // DT_NEEDED = 1
+                let rest = &dynstr[val..];
+                let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+                if end > 0 {
+                    libs.push(String::from_utf8_lossy(&rest[..end]).into_owned());
+                }
+            }
+        }
+        break;
+    }
+    libs
+}
+
 // --- Hashing & Checksum Verification ---
 
 fn cmd_hash(args: &Args) -> Result<(), String> {
@@ -988,13 +1058,18 @@ fn cmd_sign(args: &Args) -> Result<(), String> {
         );
         return Ok(());
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        return cmd_sign_linux(path, args);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         print_json(
             &Value::obj(vec![
                 ("path", Value::str_val(path)),
                 ("os", Value::str_val(std::env::consts::OS)),
-                ("note", Value::str_val("signature check is macOS/Windows specific")),
+                ("signed", Value::Bool(false)),
+                ("details", Value::str_val("signature check is not supported on this OS")),
             ]),
             !args.has("minify"),
         );
@@ -1002,9 +1077,325 @@ fn cmd_sign(args: &Args) -> Result<(), String> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn linux_read_xattr(path: &str, attr: &str) -> Option<Vec<u8>> {
+    use std::ffi::{CString, c_char, c_void};
+    unsafe extern "C" {
+        fn getxattr(path: *const c_char, name: *const c_char, value: *mut c_void, size: usize) -> isize;
+    }
+    let cp = CString::new(path).ok()?;
+    let ca = CString::new(attr).ok()?;
+    let sz = unsafe { getxattr(cp.as_ptr(), ca.as_ptr(), std::ptr::null_mut(), 0) };
+    if sz <= 0 || sz > 65536 {
+        return None;
+    }
+    let mut buf = vec![0u8; sz as usize];
+    let n = unsafe { getxattr(cp.as_ptr(), ca.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    if n <= 0 {
+        return None;
+    }
+    buf.truncate(n as usize);
+    Some(buf)
+}
+
+#[cfg(target_os = "linux")]
+fn check_kernel_module_sig(path: &str) -> Option<Value> {
+    use std::io::{Read, Seek, SeekFrom};
+    const MAGIC: &[u8] = b"~Module signature appended~\n";
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len < (MAGIC.len() + 12) as u64 {
+        return None;
+    }
+    let tail_len = (MAGIC.len() + 12) as usize;
+    f.seek(SeekFrom::End(-(tail_len as i64))).ok()?;
+    let mut tail = vec![0u8; tail_len];
+    f.read_exact(&mut tail).ok()?;
+    if &tail[12..] != MAGIC {
+        return None;
+    }
+    let id_type = match tail[2] {
+        0 => "PGP",
+        1 => "X509",
+        2 => "PKCS7",
+        _ => "unknown",
+    };
+    let signer_len = tail[3] as u64;
+    let key_id_len = tail[4] as u64;
+    let sig_len = u32::from_be_bytes([tail[8], tail[9], tail[10], tail[11]]) as u64;
+    Some(Value::obj(vec![
+        ("present", Value::Bool(true)),
+        ("id_type", Value::str_val(id_type)),
+        ("signer_len", Value::uint(signer_len)),
+        ("key_id_len", Value::uint(key_id_len)),
+        ("sig_len", Value::uint(sig_len)),
+    ]))
+}
+
+#[cfg(target_os = "linux")]
+fn cmd_sign_linux(path: &str, args: &Args) -> Result<(), String> {
+    if !std::path::Path::new(path).exists() {
+        return Err(format!("file not found: '{path}'"));
+    }
+    let mut detail_parts: Vec<String> = Vec::new();
+    let mut signed = false;
+
+    // 1. Appended kernel module signature
+    let kmod = check_kernel_module_sig(path);
+    if let Some(ref km) = kmod {
+        signed = true;
+        let idt = km.get("id_type").and_then(|v| v.as_str()).unwrap_or("unknown");
+        let slen = km.get("sig_len").and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
+        detail_parts.push(format!("kernel module signature ({idt}, {slen}B)"));
+    }
+
+    // 2. IMA / EVM xattrs
+    let mut xattr_lines: Vec<String> = Vec::new();
+    let mut ima_evm = Vec::new();
+    for attr in ["security.ima", "security.evm"] {
+        if let Some(raw) = linux_read_xattr(path, attr) {
+            let hex = to_hex(&raw);
+            xattr_lines.push(format!("{attr}: {hex}"));
+            ima_evm.push((attr.to_string(), Value::str_val(&hex)));
+            signed = true;
+            detail_parts.push(format!("{attr} xattr ({}B)", raw.len()));
+        }
+    }
+
+    // 3. Detached signature (.sig, .asc, .minisig)
+    let mut detached = Value::Null;
+    for (ext, kind) in [(".sig", "gpg"), (".asc", "gpg"), (".minisig", "minisign")] {
+        let sig_path = format!("{path}{ext}");
+        if std::path::Path::new(&sig_path).is_file() {
+            let (verified, tool_msg) = if kind == "gpg" {
+                if let Some(gpg) = crate::envmgr::resolve_tool("gpg") {
+                    match run_cmd_capture(&gpg, &["--batch", "--verify", &sig_path, path]) {
+                        Ok((code, out, err)) => {
+                            let msg = format!("{out}{err}").trim().to_string();
+                            (code == 0, msg)
+                        }
+                        Err(e) => (false, e),
+                    }
+                } else {
+                    (false, "gpg not installed".to_string())
+                }
+            } else if let Some(ms) = crate::envmgr::resolve_tool("minisign") {
+                match run_cmd_capture(&ms, &["-V", "-m", path, "-x", &sig_path]) {
+                    Ok((code, out, err)) => {
+                        let msg = format!("{out}{err}").trim().to_string();
+                        (code == 0, msg)
+                    }
+                    Err(e) => (false, e),
+                }
+            } else {
+                (false, "minisign not installed".to_string())
+            };
+            if verified {
+                signed = true;
+            }
+            detail_parts.push(format!(
+                "detached {kind} signature {sig_path}: {}",
+                if verified { "verified" } else { "unverified" }
+            ));
+            detached = Value::obj(vec![
+                ("file", Value::str_val(&sig_path)),
+                ("tool", Value::str_val(kind)),
+                ("verified", Value::Bool(verified)),
+                ("details", Value::str_val(tool_msg)),
+            ]);
+            break;
+        }
+    }
+
+    // 4. Owning system package + verification (dpkg or rpm)
+    let canon = std::fs::canonicalize(path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_string());
+    let mut pkg_val = Value::Null;
+    // Absolute paths only: dpkg treats a relative argument as a substring pattern.
+    let abs = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        std::env::current_dir()
+            .map(|d| d.join(path).to_string_lossy().into_owned())
+            .unwrap_or_else(|_| canon.clone())
+    };
+    let mut candidates: Vec<String> = vec![canon.clone()];
+    if abs != canon {
+        candidates.push(abs);
+    }
+    // usrmerge: packages may list /lib/... while the file resolves to /usr/lib/...
+    if let Some(rest) = canon.strip_prefix("/usr") {
+        if rest.starts_with('/') {
+            candidates.push(rest.to_string());
+        }
+    }
+    if let Some(dpkg) = crate::envmgr::resolve_tool("dpkg") {
+        // `dpkg -S` prints `pkg[:arch][, pkg2[:arch]]: /path`; the owner must name exactly our file.
+        let owner = candidates.iter().find_map(|cand| {
+            let (code, stdout, _) = run_cmd_capture(&dpkg, &["-S", cand]).ok()?;
+            if code != 0 {
+                return None;
+            }
+            stdout.lines().find_map(|line| {
+                if line.starts_with("diversion ") {
+                    return None;
+                }
+                let (pkgs, file) = line.split_once(": ")?;
+                (file.trim() == cand).then(|| {
+                    let first = pkgs.split(',').next().unwrap_or(pkgs).trim().to_string();
+                    (first, cand.clone())
+                })
+            })
+        });
+        if let Some((pkg_raw, owned_file)) = owner {
+            let pkg = pkg_raw.split(':').next().unwrap_or(&pkg_raw).to_string();
+            let rel = owned_file.trim_start_matches('/');
+            // Fast path: check this one file against /var/lib/dpkg/info/<pkg[:arch]>.md5sums instead of
+            // hashing every file in the package via `dpkg --verify` (which can take >1.5s on large pkgs).
+            let md5_direct = [
+                format!("/var/lib/dpkg/info/{pkg_raw}.md5sums"),
+                format!("/var/lib/dpkg/info/{pkg}.md5sums"),
+            ]
+            .into_iter()
+            .find_map(|mp| std::fs::read_to_string(mp).ok())
+            .and_then(|txt| {
+                txt.lines().find_map(|l| {
+                    let (h, p) = l.split_once("  ")?;
+                    (p.trim() == rel).then(|| h.trim().to_ascii_lowercase())
+                })
+            });
+            let (verified, verify_detail) = if let Some(expected_md5) = md5_direct {
+                match std::fs::read(&canon) {
+                    Ok(bytes) => {
+                        let actual = to_hex(&md5(&bytes));
+                        if actual == expected_md5 {
+                            (true, String::new())
+                        } else {
+                            (false, format!("md5 mismatch: expected {expected_md5}, got {actual}"))
+                        }
+                    }
+                    Err(e) => (false, format!("cannot read '{canon}': {e}")),
+                }
+            } else {
+                match run_cmd_capture(&dpkg, &["--verify", &pkg_raw]) {
+                    Ok((vcode, vout, verr)) => {
+                        let mismatch: Vec<&str> =
+                            vout.lines().filter(|l| l.ends_with(owned_file.as_str())).collect();
+                        let ok = vcode == 0 && mismatch.is_empty();
+                        let det = if mismatch.is_empty() { verr.trim().to_string() } else { mismatch.join("\n") };
+                        (ok, det)
+                    }
+                    Err(e) => (false, e),
+                }
+            };
+            if verified {
+                signed = true;
+            }
+            detail_parts.push(format!(
+                "dpkg package '{pkg}' ({})",
+                if verified { "verified" } else { "modified or unverifiable" }
+            ));
+            pkg_val = Value::obj(vec![
+                ("manager", Value::str_val("dpkg")),
+                ("package", Value::str_val(&pkg)),
+                ("verified", Value::Bool(verified)),
+                ("details", Value::str_val(verify_detail)),
+            ]);
+        }
+    } else if let Some(rpm) = crate::envmgr::resolve_tool("rpm") {
+        let owner = candidates.iter().find_map(|cand| {
+            let (code, stdout, _) = run_cmd_capture(&rpm, &["-qf", cand]).ok()?;
+            let pkgs: Vec<String> = stdout
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty() && !l.contains(' '))
+                .collect();
+            (code == 0 && !pkgs.is_empty()).then(|| (pkgs, cand.clone()))
+        });
+        if let Some((pkgs, owned_file)) = owner {
+            // `rpm -V` exits non-zero when any file in the package differs, and also when it cannot run.
+            // Count a package as verified only if it ran cleanly (no stderr) and nothing names our file.
+            let mut verified = true;
+            let mut details: Vec<String> = Vec::new();
+            for pkg in &pkgs {
+                match run_cmd_capture(&rpm, &["-V", pkg]) {
+                    Ok((vcode, vout, verr)) => {
+                        let hits: Vec<&str> = vout
+                            .lines()
+                            .filter(|l| l.ends_with(owned_file.as_str()) || l.ends_with(canon.as_str()))
+                            .collect();
+                        let ran_cleanly = verr.trim().is_empty() && (vcode == 0 || !vout.trim().is_empty());
+                        if !ran_cleanly || !hits.is_empty() {
+                            verified = false;
+                        }
+                        details.extend(hits.iter().map(|h| h.to_string()));
+                        if !ran_cleanly && !verr.trim().is_empty() {
+                            details.push(verr.trim().to_string());
+                        }
+                    }
+                    Err(e) => {
+                        verified = false;
+                        details.push(e);
+                    }
+                }
+            }
+            if verified {
+                signed = true;
+            }
+            let pkg_list = pkgs.join(", ");
+            detail_parts.push(format!(
+                "rpm package '{pkg_list}' ({})",
+                if verified { "verified" } else { "modified or unverifiable" }
+            ));
+            pkg_val = Value::obj(vec![
+                ("manager", Value::str_val("rpm")),
+                ("package", Value::str_val(&pkg_list)),
+                ("verified", Value::Bool(verified)),
+                ("details", Value::str_val(details.join("\n"))),
+            ]);
+        }
+    }
+
+    let details = if detail_parts.is_empty() {
+        "no kernel module signature, IMA/EVM xattrs, detached signature, or owning package found".to_string()
+    } else {
+        detail_parts.join("; ")
+    };
+
+    print_json(
+        &Value::obj(vec![
+            ("path", Value::str_val(path)),
+            ("os", Value::str_val("linux")),
+            ("signed", Value::Bool(signed)),
+            ("details", Value::str_val(details)),
+            ("xattrs", Value::str_val(xattr_lines.join("\n"))),
+            ("ima_evm", if ima_evm.is_empty() { Value::Null } else { Value::Object(ima_evm) }),
+            ("kernel_module_sig", kmod.unwrap_or(Value::Null)),
+            ("detached_sig", detached),
+            ("package", pkg_val),
+        ]),
+        !args.has("minify"),
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_elf_needed_rejects_wrapping_section_offset() {
+        // ELF64 LE header with e_shoff near usize::MAX: bounds math must not wrap and index out of range.
+        let mut elf = vec![0u8; 128];
+        elf[..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // ELFCLASS64
+        elf[5] = 1; // little-endian
+        elf[40..48].copy_from_slice(&0xFFFF_FFFF_FFFF_FFF0u64.to_le_bytes());
+        elf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        elf[60..62].copy_from_slice(&1u16.to_le_bytes());
+        assert!(parse_elf_needed(&elf).is_empty());
+    }
 
     #[test]
     fn parse_pe_imports_ignores_virtual_tail_rvas() {

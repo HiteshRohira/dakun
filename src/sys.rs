@@ -1,6 +1,6 @@
 //! Domain 5: Cross-Platform Processes, Ports, System Hardware Info, OS Settings & Doctor.
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::cli::run_cmd_capture;
 use crate::cli::{Args, print_json};
 use crate::envmgr;
@@ -27,7 +27,7 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
   kill <pid|:port|name>        Cleanly terminate process(es) by PID, port, or name (--force)
   du [dir] [--top 20]          Fast cross-OS disk & build-artifact size breakdown as JSON
   info                         Hardware, OS, CPU, memory, and host summary as JSON
-  settings <domain> [key]      Read macOS defaults/plist or Windows Registry key
+  settings <domain> [key]      Read macOS defaults, Linux gsettings/dconf, or Windows Registry key
   doctor                       Check PATH, runtimes, Windows policy traps, and managed tools",
             );
             Ok(())
@@ -52,11 +52,10 @@ fn cmd_free_port(args: &Args) -> Result<(), String> {
 }
 
 pub fn list_ports(filter_port: Option<u16>) -> Result<Vec<Value>, String> {
-    let mut rows = Vec::new();
     #[cfg(target_os = "linux")]
-    {
-        rows = linux_listeners(filter_port);
-    }
+    let rows = linux_listeners(filter_port);
+    #[cfg(not(target_os = "linux"))]
+    let mut rows = Vec::new();
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let (code, stdout, _) = run_cmd_capture("lsof", &["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"])?;
@@ -145,18 +144,26 @@ fn linux_listeners(filter_port: Option<u16>) -> Vec<Value> {
     }
     let mut owners: HashMap<u64, (u64, String)> = HashMap::new();
     if !socks.is_empty() {
+        let wanted: std::collections::HashSet<u64> = socks.iter().map(|(i, ..)| *i).collect();
         if let Ok(procs) = std::fs::read_dir("/proc") {
-            for e in procs.flatten() {
+            'outer: for e in procs.flatten() {
                 let Ok(pid) = e.file_name().to_string_lossy().parse::<u64>() else { continue };
-                let Ok(fds) = std::fs::read_dir(e.path().join("fd")) else { continue };
+                let pdir = e.path();
+                let Ok(fds) = std::fs::read_dir(pdir.join("fd")) else { continue };
+                let mut comm_cache: Option<String> = None;
                 for fd in fds.flatten() {
                     let Ok(target) = std::fs::read_link(fd.path()) else { continue };
                     let t = target.to_string_lossy();
                     let Some(ino) = t.strip_prefix("socket:[").and_then(|r| r.strip_suffix(']')) else { continue };
                     let Ok(ino) = ino.parse::<u64>() else { continue };
-                    if socks.iter().any(|(i, ..)| *i == ino) && !owners.contains_key(&ino) {
-                        let comm = std::fs::read_to_string(e.path().join("comm")).unwrap_or_default();
-                        owners.insert(ino, (pid, comm.trim().to_string()));
+                    if wanted.contains(&ino) && !owners.contains_key(&ino) {
+                        let comm = comm_cache.get_or_insert_with(|| {
+                            std::fs::read_to_string(pdir.join("comm")).unwrap_or_default().trim().to_string()
+                        });
+                        owners.insert(ino, (pid, comm.clone()));
+                        if owners.len() == wanted.len() {
+                            break 'outer;
+                        }
                     }
                 }
             }
@@ -668,9 +675,74 @@ fn cmd_settings(args: &Args) -> Result<(), String> {
         );
         return Ok(());
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
     {
-        Err("settings reader is supported on macOS (defaults) and Windows (Registry)".to_string())
+        if domain.starts_with('/') {
+            let dconf = crate::envmgr::resolve_tool("dconf")
+                .ok_or_else(|| "dconf not found on PATH (install dconf-cli)".to_string())?;
+            let full = match key {
+                Some(k) => format!("{}/{}", domain.trim_end_matches('/'), k.trim_start_matches('/')),
+                None => domain.to_string(),
+            };
+            let sub = if key.is_none() && full.ends_with('/') { "dump" } else { "read" };
+            let (code, stdout, stderr) = run_cmd_capture(&dconf, &[sub, &full])?;
+            if code != 0 {
+                return Err(format!("dconf {sub} failed: {}", stderr.trim()));
+            }
+            print_json(
+                &Value::obj(vec![
+                    ("domain", Value::str_val(domain)),
+                    ("key", key.map(Value::str_val).unwrap_or(Value::Null)),
+                    ("value", Value::str_val(stdout.trim())),
+                ]),
+                !args.has("minify"),
+            );
+            return Ok(());
+        }
+        let gsettings = crate::envmgr::resolve_tool("gsettings").ok_or_else(|| {
+            "gsettings not found on PATH (install libglib2.0-bin on Debian/Ubuntu or glib2 on Fedora/Arch/Alpine)".to_string()
+        })?;
+        if let Some(k) = key {
+            let (code, stdout, stderr) = run_cmd_capture(&gsettings, &["get", domain, k])?;
+            if code != 0 {
+                return Err(format!("gsettings get failed: {}", stderr.trim()));
+            }
+            print_json(
+                &Value::obj(vec![
+                    ("domain", Value::str_val(domain)),
+                    ("key", Value::str_val(k)),
+                    ("value", Value::str_val(stdout.trim())),
+                ]),
+                !args.has("minify"),
+            );
+            return Ok(());
+        }
+        let (code, stdout, stderr) = run_cmd_capture(&gsettings, &["list-recursively", domain])?;
+        if code != 0 {
+            return Err(format!("gsettings list-recursively failed: {}", stderr.trim()));
+        }
+        let mut entries = Vec::new();
+        for line in stdout.lines() {
+            let mut parts = line.splitn(3, ' ');
+            let _schema = parts.next();
+            if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
+                entries.push((k.to_string(), Value::str_val(v.trim())));
+            }
+        }
+        print_json(
+            &Value::obj(vec![
+                ("domain", Value::str_val(domain)),
+                ("key", Value::Null),
+                ("value", Value::str_val(stdout.trim())),
+                ("entries", Value::Object(entries)),
+            ]),
+            !args.has("minify"),
+        );
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        Err("settings reader is not supported on this OS".to_string())
     }
 }
 

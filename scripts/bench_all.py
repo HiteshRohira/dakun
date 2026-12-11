@@ -409,11 +409,12 @@ def main():
     add("media", "media transcode", "media transcode", [b, "media", "transcode", str(FIX / "clip.mp4"), "-o", str(OUT / "trans.mp4"), "--width", "80", "--minify"])
 
     # screen (6)
+    screen_focus_target = "Program Manager" if IS_WIN else ("System Events" if sys.platform == "darwin" else "xeyes")
+    screen_move_target = "__dakun_nonexistent_app__"
     add("screen", "screen displays", "screen displays", [b, "screen", "displays", "--minify"])
     add("screen", "screen windows", "screen windows", [b, "screen", "windows", "--minify"])
-    focus_target = "Program Manager" if IS_WIN else "System Events"
-    add("screen", "screen focus", "screen focus", [b, "screen", "focus", focus_target, "--minify"])
-    add("screen", "screen move", "screen move", [b, "screen", "move", "__dakun_nonexistent_app__", "--box", "0,0,100,100", "--minify"], expect_ok=False, note="safe non-destructive target")
+    add("screen", "screen focus", "screen focus", [b, "screen", "focus", screen_focus_target, "--minify"])
+    add("screen", "screen move", "screen move", [b, "screen", "move", screen_move_target, "--box", "0,0,100,100", "--minify"], expect_ok=False, note="safe non-destructive target")
     add("screen", "screen capture", "screen capture", [b, "screen", "capture", "-o", str(OUT / "cap.png"), "--box", "0,0,64,64", "--minify"])
     add("screen", "screen record", "screen record", [b, "screen", "record", "--help"], note="safe non-recording dispatch check")
 
@@ -435,9 +436,12 @@ def main():
     add("sys", "sys du", "sys du", [b, "sys", "du", str(FIX), "--minify"])
     add("sys", "sys info", "sys info", [b, "sys", "info", "--minify"])
     if IS_WIN:
-        add("sys", "sys settings", "sys settings", [b, "sys", "settings", r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "ProductName", "--minify"])
+        settings_args = [r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "ProductName"]
+    elif sys.platform == "darwin":
+        settings_args = ["NSGlobalDomain", "AppleLanguages"]
     else:
-        add("sys", "sys settings", "sys settings", [b, "sys", "settings", "NSGlobalDomain", "AppleLanguages", "--minify"])
+        settings_args = ["org.gnome.desktop.a11y", "always-show-universal-access-status"]
+    add("sys", "sys settings", "sys settings", [b, "sys", "settings", *settings_args, "--minify"])
     add("sys", "sys doctor", "sys doctor", [b, "sys", "doctor", "--minify"])
 
     # net (6)
