@@ -349,11 +349,10 @@ pub fn run_with_timeout(
         None
     };
     #[cfg(not(unix))]
-    if let Some(dir) = cwd {
-        if !std::path::Path::new(dir).is_dir() {
+    if let Some(dir) = cwd
+        && !std::path::Path::new(dir).is_dir() {
             return Err("cannot set cwd".to_string());
         }
-    }
 
     let mut prev_env: Vec<(&str, Option<String>)> = Vec::with_capacity(extra_env.len());
     for (k, v) in extra_env {

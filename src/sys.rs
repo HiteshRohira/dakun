@@ -513,11 +513,10 @@ fn cmd_kill(args: &Args) -> Result<(), String> {
             }
             let (_, stdout, _) = run_cmd_capture("pgrep", &["-f", target])?;
             for l in stdout.lines() {
-                if let Ok(pid) = l.trim().parse::<u64>() {
-                    if !excluded.contains(&pid) {
+                if let Ok(pid) = l.trim().parse::<u64>()
+                    && !excluded.contains(&pid) {
                         pids.push(pid);
                     }
-                }
             }
         }
         #[cfg(target_os = "windows")]
@@ -660,7 +659,7 @@ fn cmd_settings(args: &Args) -> Result<(), String> {
             ]),
             !args.has("minify"),
         );
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "windows")]
     {
@@ -673,7 +672,7 @@ fn cmd_settings(args: &Args) -> Result<(), String> {
             ]),
             !args.has("minify"),
         );
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "linux")]
     {
@@ -738,7 +737,7 @@ fn cmd_settings(args: &Args) -> Result<(), String> {
             ]),
             !args.has("minify"),
         );
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {

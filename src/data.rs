@@ -80,12 +80,11 @@ fn cmd_json(args: &Args) -> Result<(), String> {
 }
 
 fn emit_value(val: &Value, raw: bool, pretty: bool) {
-    if raw {
-        if let Value::String(s) = val {
+    if raw
+        && let Value::String(s) = val {
             crate::cli::write_stdout_line(s);
             return;
         }
-    }
     print_json(val, pretty);
 }
 
@@ -288,25 +287,23 @@ fn infer_scalar(s: &str) -> Value {
     if t == "false" {
         return Value::Bool(false);
     }
-    if let Ok(n) = t.parse::<f64>() {
-        if n.is_finite() {
+    if let Ok(n) = t.parse::<f64>()
+        && n.is_finite() {
             return Value::Number(n);
         }
-    }
     Value::String(unquote(t))
 }
 
 fn unquote(s: &str) -> String {
     let t = s.trim();
-    if (t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')) {
-        if t.len() >= 2 {
+    if ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+        && t.len() >= 2 {
             return t[1..t.len() - 1]
                 .replace("\\n", "\n")
                 .replace("\\t", "\t")
                 .replace("\\\"", "\"")
                 .replace("\\\\", "\\");
         }
-    }
     t.to_string()
 }
 
@@ -416,11 +413,10 @@ fn split_kv(line: &str) -> Option<(&str, &str)> {
 
 fn parse_yaml_inline(s: &str) -> Value {
     let t = s.trim();
-    if (t.starts_with('[') && t.ends_with(']')) || (t.starts_with('{') && t.ends_with('}')) {
-        if let Ok(v) = json::parse(t) {
+    if ((t.starts_with('[') && t.ends_with(']')) || (t.starts_with('{') && t.ends_with('}')))
+        && let Ok(v) = json::parse(t) {
             return v;
         }
-    }
     if t.starts_with('"') || t.starts_with('\'') {
         return Value::String(unquote(t));
     }
@@ -560,12 +556,11 @@ fn insert_nested(obj: &mut Vec<(String, Value)>, path: &[String], key: String, v
         return;
     }
     let head = &path[0];
-    if let Some(pos) = obj.iter().position(|(k, _)| k == head) {
-        if let Value::Object(ref mut inner) = obj[pos].1 {
+    if let Some(pos) = obj.iter().position(|(k, _)| k == head)
+        && let Value::Object(ref mut inner) = obj[pos].1 {
             insert_nested(inner, &path[1..], key, val);
             return;
         }
-    }
     let mut inner = Vec::new();
     insert_nested(&mut inner, &path[1..], key, val);
     obj.push((head.clone(), Value::Object(inner)));
@@ -687,18 +682,16 @@ fn parse_plist_node(s: &str, pos: &mut usize) -> Result<Value, String> {
 fn skip_xml_ws(s: &str, pos: &mut usize) {
     while *pos < s.len() {
         let rest = &s[*pos..];
-        if rest.starts_with("<!--") {
-            if let Some(end) = rest.find("-->") {
+        if rest.starts_with("<!--")
+            && let Some(end) = rest.find("-->") {
                 *pos += end + 3;
                 continue;
             }
-        }
-        if let Some(b) = rest.bytes().next() {
-            if b.is_ascii_whitespace() {
+        if let Some(b) = rest.bytes().next()
+            && b.is_ascii_whitespace() {
                 *pos += 1;
                 continue;
             }
-        }
         break;
     }
 }
@@ -849,11 +842,10 @@ fn cmd_sqlite(args: &Args) -> Result<(), String> {
                 "SELECT type, name, sql FROM sqlite_master WHERE type IN ('table','view') ORDER BY name;",
             ],
         )?;
-        if code == 0 && !stdout.trim().is_empty() {
-            if let Ok(v) = json::parse(stdout.trim()) {
+        if code == 0 && !stdout.trim().is_empty()
+            && let Ok(v) = json::parse(stdout.trim()) {
                 tables = v;
             }
-        }
     }
 
     let mut pairs = vec![
@@ -957,7 +949,7 @@ pub fn detect_and_decode(bytes: &[u8]) -> (&'static str, bool, String) {
 
 fn decode_utf16_le(bytes: &[u8]) -> String {
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>().0.iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     String::from_utf16_lossy(&units)
@@ -965,7 +957,7 @@ fn decode_utf16_le(bytes: &[u8]) -> String {
 
 fn decode_utf16_be(bytes: &[u8]) -> String {
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>().0.iter()
         .map(|c| u16::from_be_bytes([c[0], c[1]]))
         .collect();
     String::from_utf16_lossy(&units)

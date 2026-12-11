@@ -552,7 +552,7 @@ impl UnixChild {
 
         let mut out_fds = [-1i32; 2];
         let mut err_fds = [-1i32; 2];
-        let devnull = b"/dev/null\0".as_ptr() as *const c_char;
+        let devnull = c"/dev/null".as_ptr();
         if new_pgrp && unsafe { isatty(0) != 0 } {
             // Child runs in a background process group; detach tty stdin to avoid SIGTTIN hangs.
             unsafe { posix_spawn_file_actions_addopen(actions, 0, devnull, 0, 0) };
