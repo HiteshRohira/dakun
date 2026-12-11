@@ -5,7 +5,7 @@
 use crate::cli::{Args, print_json, write_stdout_bytes};
 use crate::crypto::base64_encode;
 use crate::json::{self, Value};
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 use native_tls::TlsConnector;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
@@ -73,7 +73,18 @@ fn parse_url(url: &str) -> Result<(bool, String, u16, String), String> {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
-    let (host, port) = if let Some((h, p)) = host_port.rsplit_once(':') {
+    let (host, port) = if host_port.starts_with('[') {
+        if let Some(end) = host_port.find(']') {
+            let h = &host_port[..=end];
+            let port = host_port[end + 1..]
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .unwrap_or(if https { 443 } else { 80 });
+            (h.to_string(), port)
+        } else {
+            (host_port.to_string(), if https { 443 } else { 80 })
+        }
+    } else if let Some((h, p)) = host_port.rsplit_once(':') {
         if let Ok(pn) = p.parse::<u16>() {
             (h.to_string(), pn)
         } else {
@@ -109,6 +120,17 @@ pub fn http_request(
         #[cfg(target_os = "windows")]
         if current_url.starts_with("https://") {
             return crate::winapi::winhttp_request(
+                method,
+                &current_url,
+                extra_headers,
+                body,
+                timeout_sec,
+                follow_redirects,
+            );
+        }
+        #[cfg(target_os = "linux")]
+        if current_url.starts_with("https://") && !crate::linux_dylib::has_openssl() {
+            return crate::linux_dylib::curl_https_request(
                 method,
                 &current_url,
                 extra_headers,
@@ -153,16 +175,39 @@ fn http_request_once(
     let timeout = Duration::from_secs(timeout_sec.max(1));
 
     let t_dns = Instant::now();
-    let addr = format!("{host}:{port}")
+    let addrs: Vec<std::net::SocketAddr> = format!("{host}:{port}")
         .to_socket_addrs()
         .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?
-        .next()
-        .ok_or_else(|| format!("no IP addresses resolved for {host}"))?;
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("no IP addresses resolved for {host}"));
+    }
     let dns_ms = t_dns.elapsed().as_secs_f64() * 1000.0;
 
+    // Try every resolved address (e.g. IPv6 first, then IPv4) within the overall timeout.
     let t_conn = Instant::now();
-    let stream = TcpStream::connect_timeout(&addr, timeout)
-        .map_err(|e| format!("TCP connect failed to {host}:{port}: {e}"))?;
+    let mut last_err = None;
+    let mut connected = None;
+    for (i, addr) in addrs.iter().enumerate() {
+        let left = timeout.saturating_sub(t_conn.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        // While other addresses remain, give each one at most 3 s so a blackholed address
+        // cannot use up the whole budget (curl-style fallback); the last one gets what is left.
+        let per = if i + 1 < addrs.len() { left.min(Duration::from_secs(3)) } else { left };
+        match TcpStream::connect_timeout(addr, per) {
+            Ok(st) => {
+                connected = Some(st);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let stream = connected.ok_or_else(|| match last_err {
+        Some(e) => format!("TCP connect failed to {host}:{port}: {e}"),
+        None => format!("TCP connect to {host}:{port} timed out"),
+    })?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let connect_ms = t_conn.elapsed().as_secs_f64() * 1000.0;
@@ -183,7 +228,7 @@ fn http_request_once(
     let ttfb_ms;
 
     if https {
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
             let t_tls = Instant::now();
             let connector = TlsConnector::new().map_err(|e| format!("TLS init error: {e}"))?;
@@ -204,6 +249,19 @@ fn http_request_once(
                 raw_resp.push(first[0]);
                 let _ = tls.read_to_end(&mut raw_resp);
             }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let (resp_bytes, t_tls_ms, t_ttfb_ms) = crate::linux_dylib::openssl_https_exchange(
+                stream,
+                &host,
+                req.as_bytes(),
+                body,
+                timeout_sec,
+            )?;
+            raw_resp = resp_bytes;
+            tls_ms = t_tls_ms;
+            ttfb_ms = t_ttfb_ms;
         }
         #[cfg(target_os = "macos")]
         {
@@ -709,11 +767,10 @@ pub fn probe_ready_once(target: &str) -> bool {
         } else {
             format!("127.0.0.1:{target}")
         };
+        // `localhost` resolves to ::1 and 127.0.0.1; servers often listen on only one of them.
         addr.to_socket_addrs()
-            .ok()
-            .and_then(|mut it| it.next())
-            .and_then(|sa| TcpStream::connect_timeout(&sa, Duration::from_millis(500)).ok())
-            .is_some()
+            .map(|mut it| it.any(|sa| TcpStream::connect_timeout(&sa, Duration::from_millis(500)).is_ok()))
+            .unwrap_or(false)
     }
 }
 

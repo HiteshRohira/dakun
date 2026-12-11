@@ -1,5 +1,105 @@
 # Performance baseline
 
+## v0.2.0 Linux binary size, launch time, and per-command results
+
+Measured 2026-12-10 on an AMD Ryzen 5 5600 (12 logical cores, 17 GB RAM host, Ubuntu 26.04.1 LTS on WSL2, Rust 1.100.1, `zig cc` targeting `glibc 2.17` for gnu and `lld` on Alpine for musl) using `scripts/build-tiny.sh` (`build-std=std,panic_abort`, `optimize_for_size`, `panic=immediate-abort`, `opt-level=z`, fat LTO, `strip=symbols`).
+
+### Linux binary sizes (before vs after)
+
+"After" sizes are the release CI artifacts (GitHub Actions `ubuntu-latest` and `ubuntu-24.04-arm`, same `scripts/build-tiny.sh`) and include the saved scripts domain.
+
+| Target | Before (static musl + vendored OpenSSL + image) | After (dynamic libc + lazy dlopen + full-parity codecs/X11) | `.tar.gz` | Dynamic deps (`readelf -d` / `readelf -V`) |
+| :--- | ---: | ---: | ---: | :--- |
+| `x86_64-unknown-linux-gnu` | 6,504,928 B (6.20 MiB) | 527,360 B (515.0 KiB) | 284,632 B (278 KiB) | `libm.so.6`, `libpthread.so.0`, `libc.so.6`, `libdl.so.2` (`<= GLIBC_2.17`) |
+| `aarch64-unknown-linux-gnu` | — | 437,920 B (427.7 KiB) | 277,649 B (271 KiB) | `libm.so.6`, `libpthread.so.0`, `libc.so.6`, `libdl.so.2` (`<= GLIBC_2.17`) |
+| `x86_64-unknown-linux-musl` | 6,493,192 B (6.19 MiB) | 522,256 B (510.0 KiB) | 282,615 B (276 KiB) | `libc.musl-x86_64.so.1` |
+| `aarch64-unknown-linux-musl` | — | 433,600 B (423.4 KiB) | 275,987 B (270 KiB) | `libc.musl-aarch64.so.1` |
+
+### Linux launch time
+
+Measured 2026-12-10 on the same Ubuntu 26.04.1 LTS WSL2 machine with `dakun bench --runs 100 --warmup 5` on the `x86_64-unknown-linux-gnu` binary.
+
+| Command | Mean (ms) | p50 (ms) | p95 (ms) | Max (ms) |
+| :--- | ---: | ---: | ---: | ---: |
+| `dakun --version` | 0.63 | 0.62 | 0.76 | 0.92 |
+| `dakun --help` | 0.63 | 0.61 | 0.75 | 0.85 |
+| `dakun list --minify` | 0.62 | 0.59 | 0.77 | 0.92 |
+| `python3 -c pass` (comparison) | 11.93 | 11.92 | 13.44 | 13.69 |
+
+### Linux per-command results (50 runs)
+
+Measured 2026-12-10 on the same Ubuntu 26.04.1 LTS WSL2 machine with `scripts/bench_all.py`: 50 measured runs plus 3 warmup per command against an earlier 486,152-byte `x86_64-unknown-linux-gnu` (`GLIBC_2.17`) build that predates the saved scripts domain, local fixtures, local HTTP and mock CDP servers, and headless `Xvfb` + `openbox` + `xeyes` (`DISPLAY=:97`) for `screen`. "Before mean" is the first Linux 50-run pass before fixing WSL2 9P PATH scanning (`env list`, `env doctor`, `sys doctor`, `img raster`), multi-process `media frames`, and full-package `dpkg --verify` in `bin sign`.
+
+Spread columns: **CV** is stddev / mean. **max/p50** shows the worst single run against the typical run. Anything with CV above 10% or max/p50 above 1.5 is flagged.
+
+| Domain | Command | Before mean | Mean | p50 | p95 | Max | CV | max/p50 | Fail | Flag |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| meta | `--version` | 0.69 | 0.73 | 0.70 | 0.87 | 1.01 | 11.2% | 1.44 | 0 | jitter |
+| meta | `--help` | 0.72 | 0.71 | 0.68 | 0.85 | 0.95 | 10.3% | 1.41 | 0 | jitter |
+| meta | `list` | 0.70 | 0.70 | 0.67 | 0.81 | 0.83 | 8.1% | 1.24 | 0 | |
+| top | `bench` | 1.25 | 1.25 | 1.22 | 1.40 | 1.58 | 7.4% | 1.30 | 0 | |
+| top | `run` | 1.25 | 1.29 | 1.27 | 1.50 | 1.56 | 7.7% | 1.23 | 0 | |
+| top | `log` | 0.76 | 0.80 | 0.75 | 1.01 | 1.03 | 11.2% | 1.37 | 0 | jitter |
+| img | `info` | 1.18 | 1.19 | 1.16 | 1.41 | 1.43 | 9.5% | 1.23 | 0 | |
+| img | `resize` | 1.50 | 1.58 | 1.60 | 1.84 | 2.24 | 11.5% | 1.40 | 0 | jitter |
+| img | `crop` | 1.28 | 1.36 | 1.35 | 1.56 | 1.61 | 9.1% | 1.19 | 0 | |
+| img | `diff` | 1.96 | 2.04 | 2.02 | 2.32 | 2.47 | 8.6% | 1.23 | 0 | |
+| img | `blank` | 1.04 | 1.01 | 0.97 | 1.19 | 1.22 | 7.8% | 1.26 | 0 | |
+| img | `grid` | 2.13 | 2.09 | 2.08 | 2.23 | 2.52 | 4.5% | 1.21 | 0 | |
+| img | `annotate` | 1.59 | 1.62 | 1.56 | 1.85 | 2.06 | 8.5% | 1.32 | 0 | |
+| img | `raster` | 71.03 | 12.41 | 10.61 | 20.83 | 41.27 | 53.9% | 3.89 | 0 | **spiky**, ext |
+| media | `probe` | 35.26 | 38.59 | 37.17 | 46.05 | 56.66 | 10.9% | 1.52 | 0 | **spiky**, ext |
+| media | `frames` | 106.55 | 67.70 | 66.58 | 80.04 | 86.62 | 8.2% | 1.30 | 0 | ext |
+| media | `fixture` | 34.80 | 34.26 | 33.94 | 36.98 | 38.38 | 4.0% | 1.13 | 0 | ext |
+| media | `analyze` | 36.33 | 36.72 | 36.62 | 39.42 | 41.45 | 3.6% | 1.13 | 0 | ext |
+| media | `trim` | 37.19 | 36.03 | 35.40 | 40.88 | 45.08 | 6.3% | 1.27 | 0 | ext |
+| media | `transcode` | 62.10 | 56.97 | 56.23 | 61.34 | 75.58 | 6.1% | 1.34 | 0 | ext |
+| screen | `displays` | — | 2.20 | 2.24 | 2.36 | 2.40 | 5.4% | 1.07 | 0 | |
+| screen | `windows` | — | 2.75 | 2.75 | 2.96 | 3.05 | 4.6% | 1.11 | 0 | |
+| screen | `focus` | — | 2.80 | 2.72 | 3.36 | 3.56 | 7.5% | 1.31 | 0 | |
+| screen | `move` | — | 2.58 | 2.57 | 2.76 | 2.89 | 3.4% | 1.13 | 0 | |
+| screen | `capture` | — | 2.23 | 2.22 | 2.42 | 2.53 | 4.5% | 1.14 | 0 | |
+| screen | `record (help only)` | — | 0.75 | 0.73 | 0.88 | 0.89 | 7.1% | 1.23 | 0 | |
+| data | `json` | 0.78 | 0.81 | 0.78 | 1.01 | 1.07 | 10.6% | 1.37 | 0 | jitter |
+| data | `diff` | 0.75 | 0.91 | 0.88 | 1.14 | 1.73 | 18.2% | 1.97 | 0 | jitter |
+| data | `convert` | 0.71 | 0.79 | 0.77 | 0.97 | 0.99 | 10.2% | 1.29 | 0 | jitter |
+| data | `sqlite` | 2.35 | 2.14 | 2.12 | 2.36 | 2.80 | 7.3% | 1.32 | 0 | ext |
+| data | `utf8` | 0.89 | 0.84 | 0.81 | 0.99 | 1.06 | 10.4% | 1.31 | 0 | jitter |
+| data | `calc` | 0.83 | 0.76 | 0.75 | 0.90 | 0.98 | 10.1% | 1.31 | 0 | jitter |
+| sys | `ports` | 3.52 | 3.32 | 3.38 | 3.76 | 4.32 | 9.8% | 1.28 | 0 | |
+| sys | `free-port` | 0.75 | 0.79 | 0.80 | 0.93 | 1.03 | 10.4% | 1.30 | 0 | jitter |
+| sys | `ps` | 1.39 | 1.59 | 1.59 | 1.85 | 1.95 | 10.4% | 1.23 | 0 | jitter |
+| sys | `kill` | 0.73 | 0.74 | 0.71 | 0.84 | 0.87 | 7.8% | 1.23 | 0 | |
+| sys | `du` | 0.84 | 0.91 | 0.83 | 1.10 | 1.21 | 14.2% | 1.46 | 0 | jitter |
+| sys | `info` | 0.92 | 0.96 | 0.92 | 1.11 | 1.20 | 8.2% | 1.31 | 0 | |
+| sys | `settings` | — | 3.41 | 3.37 | 3.71 | 4.05 | 5.2% | 1.20 | 0 | ext |
+| sys | `doctor` | 561.10 | 1.04 | 1.02 | 1.19 | 1.24 | 8.3% | 1.21 | 0 | |
+| net | `fetch` | 1.42 | 1.10 | 1.08 | 1.24 | 1.28 | 6.7% | 1.18 | 0 | |
+| net | `probe` | 1.31 | 1.13 | 1.04 | 1.43 | 3.39 | 30.3% | 3.26 | 0 | jitter |
+| net | `extract` | 1.37 | 1.20 | 1.14 | 1.46 | 1.48 | 12.1% | 1.30 | 0 | jitter |
+| net | `serve (to ready)` | 0.82 | 0.80 | 0.81 | 0.93 | 0.98 | 9.4% | 1.21 | 0 | |
+| net | `wait` | 0.86 | 0.81 | 0.78 | 0.90 | 1.11 | 7.9% | 1.42 | 0 | |
+| net | `cdp eval` | 1.68 | 1.61 | 1.59 | 1.75 | 1.89 | 5.0% | 1.18 | 0 | |
+| bin | `list` | 0.78 | 0.73 | 0.71 | 0.84 | 0.88 | 5.7% | 1.23 | 0 | |
+| bin | `unpack` | 0.98 | 1.01 | 0.99 | 1.16 | 1.37 | 9.6% | 1.39 | 0 | |
+| bin | `pack` | 1.00 | 1.03 | 1.00 | 1.19 | 1.30 | 8.5% | 1.30 | 0 | |
+| bin | `info` | 3.21 | 3.68 | 3.50 | 4.30 | 5.25 | 11.1% | 1.50 | 0 | jitter |
+| bin | `strings` | 0.74 | 0.78 | 0.77 | 0.91 | 0.96 | 8.5% | 1.25 | 0 | |
+| bin | `hash` | 1.16 | 1.29 | 1.28 | 1.46 | 1.56 | 8.8% | 1.22 | 0 | |
+| bin | `sign` | — | 54.45 | 53.92 | 58.57 | 62.23 | 4.1% | 1.15 | 0 | ext |
+| env | `list` | 557.37 | 1.05 | 1.04 | 1.18 | 1.25 | 8.4% | 1.20 | 0 | |
+| env | `which` | 0.79 | 0.76 | 0.73 | 0.90 | 1.00 | 9.6% | 1.36 | 0 | |
+| env | `ensure (present)` | 0.77 | 0.78 | 0.77 | 0.94 | 0.97 | 9.9% | 1.26 | 0 | |
+| env | `dotenv` | 0.76 | 0.78 | 0.77 | 0.87 | 0.88 | 8.1% | 1.15 | 0 | |
+| env | `path` | 0.77 | 0.76 | 0.74 | 0.91 | 0.96 | 9.7% | 1.30 | 0 | |
+| env | `doctor` | 563.11 | 1.03 | 1.02 | 1.20 | 1.26 | 9.7% | 1.23 | 0 | |
+
+Linux notes:
+- Skipping WSL2 Windows `/mnt/[a-z]/` 9P PATH directories during native Linux tool scans cut `env list`, `env doctor`, and `sys doctor` from ~560 ms to ~1.04 ms (540x faster), and cut `img raster` (which checks for `resvg` before `rsvg-convert`) from 71.03 ms to 12.41 ms (p50 10.61 ms).
+- Extracting all `--at` timestamps in a single `ffmpeg` invocation cut `media frames` from 106.55 ms to 67.70 ms.
+- Verifying a single file against `/var/lib/dpkg/info/<pkg>.md5sums` with built-in MD5 instead of running `dpkg --verify <pkg>` across all files in `rust-coreutils` cut `bin sign /bin/ls` from 1,758.96 ms to 54.45 ms (28 ms `dpkg -S` + 25 ms MD5 over the 10 MB multicall binary).
+- All sub-2 ms commands flagged `jitter` have under 0.3 ms of absolute stddev from process spawn and WSL2 scheduling; `img raster` (`rsvg-convert`) and `media probe` (`ffprobe`) reflect external tool startup variance.
+
 ## v0.2.0 launch time
 
 Measured 2026-12-10 on the same Apple M1 Pro (16 GB, macOS 27.2) with `dakun bench --runs 100 --warmup 5`, which spawns each command directly (no Python harness). Binary: `scripts/build-tiny.sh` for aarch64-apple-darwin, 320,288 bytes (313 KiB).
@@ -31,6 +131,7 @@ Measured 2026-12-11 on Windows 10.0.26300 (AMD Ryzen 5 5600 6-Core / 12 logical 
 - Baseline (`cargo build --release --target x86_64-pc-windows-msvc` with `RUSTFLAGS="-C target-feature=+crt-static"`): **1,281,536 bytes** (1,251.5 KiB; 1,282,560 bytes in CI).
 - Initial tiny build (`TARGET=x86_64-pc-windows-msvc ./scripts/build-tiny.sh`, zero external crate dependencies, lazy WinHTTP + WIC, pure-Rust RFC 1951 deflate/inflate, direct Win32 process/thread/stdio/entry, `build-std` with `optimize_for_size,compiler-builtins-mem`): **362,496 bytes** (354.0 KiB).
 - After replacing PowerShell/netstat/reg/taskkill subprocesses with native Win32/NT APIs (`NtQuerySystemInformation`, `NtQueryInformationProcess`, `GetExtendedTcpTable`, `RegOpenKeyExW`/`RegQueryValueExW`, `WinVerifyTrust`, `TerminateProcess`), fast pure-Rust PNG codec, blocking pipe capture, and single-pass PATH scanning: **395,264 bytes** (386.0 KiB), **214,800 bytes** zipped (-69.2% vs baseline).
+- Current release CI artifacts, which add the saved scripts domain and a built-in lossless WebP decoder: x86_64 **448,512 bytes** (438.0 KiB), **236,355 bytes** zipped; aarch64 **395,776 bytes** (386.5 KiB), **221,788 bytes** zipped.
 
 Cold launch measured with `dakun bench --runs 100 --warmup 5` on the 395,264-byte binary:
 

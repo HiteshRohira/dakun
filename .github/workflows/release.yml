@@ -20,12 +20,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: aarch64-apple-darwin,      os: macos-latest,     kind: mac,     test: true }
-          - { target: x86_64-apple-darwin,       os: macos-latest,     kind: mac,     test: false }
-          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest,    kind: linux,   test: true }
-          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, kind: linux,  test: true }
-          - { target: x86_64-pc-windows-msvc,    os: windows-latest,   kind: windows, test: true }
-          - { target: aarch64-pc-windows-msvc,   os: windows-11-arm,   kind: windows, test: true }
+          - { target: aarch64-apple-darwin,       os: macos-latest,     kind: mac,        test: true }
+          - { target: x86_64-apple-darwin,        os: macos-latest,     kind: mac,        test: false }
+          - { target: x86_64-unknown-linux-gnu,   os: ubuntu-latest,    kind: linux-gnu,  test: true }
+          - { target: aarch64-unknown-linux-gnu,  os: ubuntu-24.04-arm, kind: linux-gnu,  test: true }
+          - { target: x86_64-unknown-linux-musl,  os: ubuntu-latest,    kind: linux-musl, test: false }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, kind: linux-musl, test: false }
+          - { target: x86_64-pc-windows-msvc,     os: windows-latest,   kind: windows,    test: true }
+          - { target: aarch64-pc-windows-msvc,    os: windows-11-arm,   kind: windows,    test: true }
     steps:
       - uses: actions/checkout@v4
 
@@ -38,15 +40,41 @@ jobs:
           TARGET=${{ matrix.target }} ./scripts/build-tiny.sh
           mkdir -p out && cp target/${{ matrix.target }}/release/dakun out/dakun
 
-      # Linux: fully static musl binary (OpenSSL vendored), built in Alpine so it runs on any distro.
-      - name: Build (Linux)
-        if: matrix.kind == 'linux'
+      # Linux (glibc): dynamic build targeting glibc 2.17 via zig cc; dlopens libssl/libcurl/libz/libX11 on demand.
+      - name: Build (Linux glibc)
+        if: matrix.kind == 'linux-gnu'
+        run: |
+          ZIG_VER=0.14.1
+          ZIG_ARCH="$(uname -m)"
+          curl -fsSL "https://ziglang.org/download/${ZIG_VER}/zig-${ZIG_ARCH}-linux-${ZIG_VER}.tar.xz" -o /tmp/zig.tar.xz
+          tar -xf /tmp/zig.tar.xz -C /tmp
+          export PATH="/tmp/zig-${ZIG_ARCH}-linux-${ZIG_VER}:$PATH"
+          zig version
+          rustup component add rust-src
+          REQUIRE_GLIBC_BASELINE=1 TARGET=${{ matrix.target }} ./scripts/build-tiny.sh
+          mkdir -p out && cp target/${{ matrix.target }}/release/dakun out/dakun
+          ls -l out/dakun && readelf -d out/dakun | grep NEEDED
+          readelf -V out/dakun | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -uV | tee /tmp/glibc_vers.txt
+          # Verify no symbol version exceeds glibc 2.17
+          python3 -c '
+          import sys
+          for line in open("/tmp/glibc_vers.txt"):
+              v = tuple(int(x) for x in line.strip().split("_")[1].split("."))
+              if v > (2, 17, 0):
+                  sys.exit(f"ERROR: binary requires {line.strip()} > GLIBC_2.17")
+          print("OK: all GLIBC symbol versions <= 2.17")
+          '
+
+      # Linux (musl): dynamic musl build (~310-360 KiB) for Alpine/musl linking only libc.musl; dlopens libssl/libz on demand.
+      - name: Build (Linux musl)
+        if: matrix.kind == 'linux-musl'
         run: |
           docker run --rm -v "$PWD":/src -w /src rust:1-alpine sh -c '
-            apk add -q bash musl-dev perl make linux-headers &&
+            apk add -q bash musl-dev lld &&
             rustup component add rust-src &&
             TARGET=${{ matrix.target }} ./scripts/build-tiny.sh &&
-            mkdir -p out && cp target/${{ matrix.target }}/release/dakun out/dakun'
+            mkdir -p out && cp target/${{ matrix.target }}/release/dakun out/dakun &&
+            ls -l out/dakun && readelf -d out/dakun | grep NEEDED'
           sudo chown -R "$(id -u)" out target
 
       # Windows: ultra-compact build (build-std + optimize_for_size, zero VC++ redist dependency, links OS UCRT math only).
@@ -63,15 +91,20 @@ jobs:
         if: matrix.test
         shell: bash
         run: |
+          if [ "${{ matrix.kind }}" = "linux-gnu" ]; then
+            sudo add-apt-repository -y universe >/dev/null 2>&1 || true
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq xvfb openbox x11-apps >/dev/null || sudo apt-get install -y -qq xvfb fluxbox xterm >/dev/null || sudo apt-get install -y -qq xvfb >/dev/null
+          fi
           BIN=out/dakun; [ -f out/dakun.exe ] && BIN=out/dakun.exe
           ls -l "$BIN"
           sh scripts/smoke.sh "$BIN"
 
-      # The static Linux binary must run on any distro, not just the Ubuntu runner.
-      - name: Smoke test on Alpine, Debian, Fedora
-        if: matrix.target == 'x86_64-unknown-linux-musl'
+      # Verify the dynamic glibc build on old glibc (Ubuntu 20.04), Debian and Fedora containers.
+      - name: Smoke test on Ubuntu 20.04, Debian and Fedora
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: |
-          for img in alpine:latest debian:stable-slim fedora:latest; do
+          for img in ubuntu:20.04 debian:stable-slim fedora:latest; do
             echo "== $img"
             docker run --rm -v "$PWD/out:/d" -v "$PWD/scripts:/s" "$img" sh -c '
               if command -v apt-get >/dev/null; then
@@ -79,6 +112,14 @@ jobs:
               fi
               sh /s/smoke.sh /d/dakun'
           done
+
+      # Verify the dynamic musl builds natively on Alpine (x86_64 and aarch64).
+      - name: Smoke test on Alpine
+        if: matrix.kind == 'linux-musl'
+        run: |
+          docker run --rm -v "$PWD/out:/d" -v "$PWD/scripts:/s" alpine:latest sh -c '
+            ldd /d/dakun
+            sh /s/smoke.sh /d/dakun'
 
       - name: Package
         shell: bash

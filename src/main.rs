@@ -11,6 +11,12 @@ mod data;
 mod dylib;
 #[cfg(target_os = "windows")]
 mod winapi;
+#[cfg(target_os = "linux")]
+mod linux_dylib;
+#[cfg(target_os = "linux")]
+mod linux_img;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod vp8l;
 mod envmgr;
 mod img;
 mod json;

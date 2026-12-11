@@ -625,7 +625,7 @@ for pid in out:
         <div class="kicker">05 <i>/ everywhere your agent runs</i></div>
         <h2>macOS. Linux.<br>Windows.</h2>
       </div>
-      <p>Native x86_64 and ARM64 builds for all three. CI smoke-tests every build on macOS, Windows and Ubuntu, and runs the static Linux binary on Debian, Fedora and Alpine too.</p>
+      <p>Native x86_64 and ARM64 builds for all three. CI smoke-tests every build on macOS, Windows and Ubuntu (including Xvfb screen checks), runs the glibc Linux build on Ubuntu 20.04, Debian and Fedora, and runs the musl Linux builds on Alpine.</p>
     </div>
 
     <div class="plat-grid reveal">
@@ -633,19 +633,19 @@ for pid in out:
         <h3><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M16.37 12.6c-.03-2.6 2.12-3.85 2.22-3.91-1.21-1.77-3.09-2.01-3.76-2.04-1.6-.16-3.12.94-3.93.94-.81 0-2.06-.92-3.39-.89-1.74.03-3.35 1.01-4.25 2.57-1.81 3.14-.46 7.79 1.3 10.34.86 1.25 1.89 2.65 3.24 2.6 1.3-.05 1.79-.84 3.36-.84 1.57 0 2.01.84 3.38.81 1.4-.02 2.29-1.27 3.14-2.52.99-1.45 1.4-2.85 1.42-2.92-.03-.01-2.72-1.05-2.75-4.14zM13.79 4.98c.72-.87 1.2-2.07 1.07-3.27-1.03.04-2.28.69-3.02 1.56-.66.77-1.24 2-1.09 3.18 1.15.09 2.32-.58 3.04-1.47z"/></svg>macOS</h3>
         <div class="arch"><code>arm64</code><code>x86_64</code></div>
         <p>Image codecs, TLS and window APIs come from the OS: ImageIO, libcurl and CoreGraphics load on demand, only when a command needs them.</p>
-        <p class="size">346 KiB binary · 195 KiB download</p>
+        <p class="size">346 KiB binary · 199 KiB download</p>
       </div>
       <div class="plat">
         <h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 2.5c-2.2 0-3.3 1.9-3.3 4.3 0 1.4.3 2.3-.6 3.7C6.8 12.4 5 14.6 5 17.2c0 .7.2 1.3.4 1.8M12 2.5c2.2 0 3.3 1.9 3.3 4.3 0 1.4-.3 2.3.6 3.7 1.3 1.9 3.1 4.1 3.1 6.7 0 .7-.2 1.3-.4 1.8"/><path d="M4 19.5c1.5.4 2.6 1.5 4.3 1.5 1.3 0 1.6-1 3.7-1s2.4 1 3.7 1c1.7 0 2.8-1.1 4.3-1.5"/><circle cx="10.5" cy="7" r=".6" fill="currentColor"/><circle cx="13.5" cy="7" r=".6" fill="currentColor"/></svg>Linux</h3>
-        <div class="arch"><code>x86_64</code><code>arm64</code><code>static musl</code></div>
-        <p>One static binary for every distro. OpenSSL and the image codecs are compiled in, so there is no glibc or libssl to match and it drops straight into minimal containers.</p>
-        <p class="size">6.2 MiB binary · 2.5 MB download</p>
+        <div class="arch"><code>x86_64</code><code>arm64</code><code>glibc + musl</code></div>
+        <p>Dynamically linked against libc only (glibc 2.17+ or Alpine musl). System <code>libssl</code> (or <code>libcurl</code>), <code>libz</code>, and <code>libX11</code>/<code>libXrandr</code> load on demand via <code>dlopen</code>; PNG, JPEG, lossless WebP, GIF, BMP and TIFF are built in.</p>
+        <p class="size">428 KiB arm64 · 515 KiB x86_64 · 271–278 KiB download</p>
       </div>
       <div class="plat">
         <h3><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 5.1l7.4-1v7.1H3V5.1zm0 13.8l7.4 1v-7H3v6zm8.2 1.1L21 21.4V12.9h-9.8v7.1zm0-15.9v7.1H21V2.6l-9.8 1.5z"/></svg>Windows</h3>
         <div class="arch"><code>x86_64</code><code>arm64</code></div>
         <p>No Visual C++ runtime to install: loads WinHTTP, WIC, iphlpapi and WinVerifyTrust on demand and links only OS DLLs (including UCRT math). Processes, ports, registry, displays and capture all call Win32/NT APIs directly.</p>
-        <p class="size">424 KiB binary · 223 KiB download</p>
+        <p class="size">438 KiB binary · 231 KiB download</p>
       </div>
     </div>
 
@@ -655,31 +655,31 @@ for pid in out:
         <tbody>
           <tr><th>data · net · log · run · bench</th>
             <td data-os="macOS"><span class="y">Full</span></td>
-            <td data-os="Linux"><span class="y">Full</span><small><code>data sqlite</code> needs the sqlite3 CLI</small></td>
+            <td data-os="Linux"><span class="y">Full</span><small>HTTPS loads system <code>libssl</code>/<code>libcurl</code>; <code>env ensure sqlite3</code> downloads sqlite3</small></td>
             <td data-os="Windows"><span class="y">Full</span><small><code>data sqlite</code> needs sqlite3; <code>env ensure sqlite3</code> downloads a portable build</small></td></tr>
           <tr><th>bin</th>
             <td data-os="macOS"><span class="y">Full</span><small><code>sign</code> uses codesign</small></td>
-            <td data-os="Linux"><span class="p">Partial</span><small><code>sign</code> only reports that it is unsupported</small></td>
+            <td data-os="Linux"><span class="y">Full</span><small><code>sign</code> checks kmod, IMA/EVM, GPG/minisign &amp; dpkg/rpm; ZIP/gzip loads <code>libz</code></small></td>
             <td data-os="Windows"><span class="y">Full</span><small><code>sign</code> verifies Authenticode natively via WinVerifyTrust</small></td></tr>
           <tr><th>img</th>
             <td data-os="macOS"><span class="y">Full</span><small>PNG, JPEG, WebP, GIF, BMP, TIFF; <code>raster</code> via Quick Look</small></td>
-            <td data-os="Linux"><span class="p">Partial</span><small>PNG, JPEG and WebP only; <code>raster</code> needs resvg or rsvg-convert</small></td>
-            <td data-os="Windows"><span class="p">Partial</span><small>PNG, JPEG, WebP, GIF, BMP, TIFF (WebP decoding beyond dakun's own output needs the Windows "WebP Image Extensions" codec); <code>raster</code> needs resvg or rsvg-convert</small></td></tr>
+            <td data-os="Linux"><span class="y">Full</span><small>PNG (<code>libz</code>), baseline &amp; progressive JPEG, lossless WebP (lossy loads <code>libwebp</code>), GIF, BMP, TIFF; <code>raster</code> needs resvg/rsvg-convert</small></td>
+            <td data-os="Windows"><span class="y">Full</span><small>PNG, JPEG, GIF, BMP, TIFF via WIC; lossless WebP built in (lossy uses the "WebP Image Extensions" codec); <code>raster</code> needs resvg or rsvg-convert</small></td></tr>
           <tr><th>media</th>
             <td data-os="macOS"><span class="y">Full</span><small>needs ffmpeg; <code>env ensure ffmpeg</code> installs it with Homebrew</small></td>
-            <td data-os="Linux"><span class="y">Full</span><small>needs ffmpeg from your package manager</small></td>
+            <td data-os="Linux"><span class="y">Full</span><small>needs ffmpeg; <code>env ensure ffmpeg</code> downloads a static build</small></td>
             <td data-os="Windows"><span class="y">Full</span><small>needs ffmpeg; <code>env ensure ffmpeg</code> downloads a portable build</small></td></tr>
           <tr><th>sys</th>
             <td data-os="macOS"><span class="y">Full</span></td>
-            <td data-os="Linux"><span class="p">Partial</span><small>no <code>settings</code>; <code>ports</code>, <code>ps</code> and <code>kill</code> read /proc</small></td>
+            <td data-os="Linux"><span class="y">Full</span><small><code>settings</code> uses gsettings/dconf; <code>ports</code>, <code>ps</code> and <code>kill</code> read /proc</small></td>
             <td data-os="Windows"><span class="y">Full</span><small>native Win32/NT APIs for <code>ps</code>, <code>ports</code>, <code>kill</code>, <code>settings</code>, <code>info</code></small></td></tr>
           <tr><th>screen</th>
             <td data-os="macOS"><span class="y">Full</span></td>
-            <td data-os="Linux"><span class="n">Not supported</span><small>commands exit 1 with an error</small></td>
+            <td data-os="Linux"><span class="y">Full</span><small>X11/XWayland via <code>libX11</code>/<code>libXrandr</code>; Wayland fallback via <code>grim</code>/<code>wf-recorder</code></small></td>
             <td data-os="Windows"><span class="y">Full</span><small><code>record</code> needs ffmpeg</small></td></tr>
           <tr><th>env</th>
             <td data-os="macOS"><span class="y">Full</span><small>portable rg, adb, jadx; Homebrew fallback</small></td>
-            <td data-os="Linux"><span class="p">Partial</span><small>portable adb and jadx; no package-manager fallback</small></td>
+            <td data-os="Linux"><span class="y">Full</span><small>portable rg, ffmpeg, sqlite3, adb, jadx; apt/dnf/apk/pacman fallback</small></td>
             <td data-os="Windows"><span class="y">Full</span><small>portable rg, adb, jadx, ffmpeg, sqlite3; WinGet fallback</small></td></tr>
           <tr><th>script</th>
             <td data-os="macOS"><span class="y">Full</span><small><code>cmd</code> is Windows-only</small></td>

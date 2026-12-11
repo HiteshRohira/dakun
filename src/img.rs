@@ -200,7 +200,10 @@ fn load_img(path: &str) -> Result<RgbaImg, String> {
     match crate::winapi::wic_decode(&bytes) {
         Ok((w, h, data)) => Ok(RgbaImg { w, h, data }),
         Err(wic_err) => {
-            if let Ok((w, h, data)) = decode_webp_vp8l_simple(&bytes) {
+            // No WebP WIC codec installed: use the shared built-in lossless decoder.
+            if let Ok(Some(chunk)) = crate::vp8l::find_vp8l_chunk(&bytes) {
+                let (w, h, data) = crate::vp8l::decode_vp8l_chunk(chunk)
+                    .map_err(|e| format!("failed opening image '{path}': {e}"))?;
                 return Ok(RgbaImg { w, h, data });
             }
             Err(format!("failed opening image '{path}': {wic_err}"))
@@ -226,225 +229,73 @@ fn save_img(img: &RgbaImg, out_path: &str) -> Result<(), String> {
     std::fs::write(out_path, &encoded).map_err(|e| format!("failed saving '{out_path}': {e}"))
 }
 
+#[cfg(target_os = "linux")]
+fn load_img(path: &str) -> Result<RgbaImg, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("failed opening image '{path}': {e}"))?;
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return decode_png_fast(&bytes).map_err(|e| format!("failed opening image '{path}': {e}"));
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let (w, h, data) = crate::linux_img::decode_jpeg_baseline(&bytes)
+            .map_err(|e| format!("failed opening image '{path}': {e}"))?;
+        return Ok(RgbaImg { w, h, data });
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        let (w, h, data) = crate::linux_img::decode_webp(&bytes)
+            .map_err(|e| format!("failed opening image '{path}': {e}"))?;
+        return Ok(RgbaImg { w, h, data });
+    }
+    if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        let (w, h, data) = crate::linux_img::decode_gif(&bytes)
+            .map_err(|e| format!("failed opening image '{path}': {e}"))?;
+        return Ok(RgbaImg { w, h, data });
+    }
+    if bytes.len() >= 26 && &bytes[0..2] == b"BM" {
+        let (w, h, data) = crate::linux_img::decode_bmp(&bytes)
+            .map_err(|e| format!("failed opening image '{path}': {e}"))?;
+        return Ok(RgbaImg { w, h, data });
+    }
+    if bytes.len() >= 8 && (&bytes[0..4] == b"II\x2A\x00" || &bytes[0..4] == b"MM\x00\x2A") {
+        let (w, h, data) = crate::linux_img::decode_tiff(&bytes)
+            .map_err(|e| format!("failed opening image '{path}': {e}"))?;
+        return Ok(RgbaImg { w, h, data });
+    }
+    Err(format!(
+        "failed opening image '{path}': unsupported image format on Linux (supported: PNG, JPEG, WebP, GIF, BMP, TIFF)"
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn save_img(img: &RgbaImg, out_path: &str) -> Result<(), String> {
+    let ext = Path::new(out_path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("png")
+        .to_ascii_lowercase();
+    let encoded = match ext.as_str() {
+        "jpg" | "jpeg" => crate::linux_img::encode_jpeg_baseline(img.w, img.h, &img.data, 85)?,
+        "webp" => encode_webp_lossless(img.w, img.h, &img.data),
+        "gif" => crate::linux_img::encode_gif(img.w, img.h, &img.data)?,
+        "bmp" => crate::linux_img::encode_bmp(img.w, img.h, &img.data)?,
+        "tif" | "tiff" => crate::linux_img::encode_tiff(img.w, img.h, &img.data)?,
+        _ => encode_png_fast(img.w, img.h, &img.data)?,
+    };
+    std::fs::write(out_path, &encoded).map_err(|e| format!("failed saving '{out_path}': {e}"))
+}
+
 #[cfg(target_os = "windows")]
 pub fn save_rgba_png(w: u32, h: u32, rgba: &[u8], out_path: &str) -> Result<(), String> {
     let encoded = encode_png_fast(w, h, rgba)?;
     std::fs::write(out_path, &encoded).map_err(|e| format!("failed saving '{out_path}': {e}"))
 }
 
-/// Minimal fallback decoder for lossless RIFF/VP8L WebP (used on Windows when the OS WebP WIC codec is absent).
-#[cfg(target_os = "windows")]
-fn decode_webp_vp8l_simple(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-    if bytes.len() < 25 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
-        return Err("not a WebP".to_string());
-    }
-    // Locate VP8L chunk
-    let mut pos = 12usize;
-    let mut vp8l: Option<&[u8]> = None;
-    while pos + 8 <= bytes.len() {
-        let tag = &bytes[pos..pos + 4];
-        let clen = u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]]) as usize;
-        let start = pos + 8;
-        let Some(end) = start.checked_add(clen) else {
-            return Err("corrupt WebP chunk length".to_string());
-        };
-        if end > bytes.len() {
-            return Err("truncated WebP chunk".to_string());
-        }
-        if tag == b"VP8L" {
-            vp8l = Some(&bytes[start..end]);
-            break;
-        }
-        pos = end.saturating_add(clen & 1);
-    }
-    let data = vp8l.ok_or_else(|| "no VP8L chunk".to_string())?;
-    if data.len() < 5 || data[0] != 0x2F {
-        return Err("invalid VP8L signature".to_string());
-    }
-    struct Br<'a> {
-        b: &'a [u8],
-        pos: usize,
-        acc: u64,
-        bits: u32,
-    }
-    impl<'a> Br<'a> {
-        fn fill(&mut self, n: u32) {
-            while self.bits < n && self.pos < self.b.len() {
-                self.acc |= (self.b[self.pos] as u64) << self.bits;
-                self.pos += 1;
-                self.bits += 8;
-            }
-        }
-        fn get(&mut self, n: u32) -> Result<u32, String> {
-            if n == 0 {
-                return Ok(0);
-            }
-            self.fill(n);
-            if self.bits < n {
-                return Err("truncated WebP VP8L stream".to_string());
-            }
-            let v = (self.acc & ((1u64 << n) - 1)) as u32;
-            self.acc >>= n;
-            self.bits -= n;
-            Ok(v)
-        }
-    }
-    let mut br = Br { b: &data[1..], pos: 0, acc: 0, bits: 0 };
-    let w = br.get(14)? + 1;
-    let h = br.get(14)? + 1;
-    let _alpha = br.get(1)?;
-    if br.get(3)? != 0 {
-        return Err("unsupported VP8L version".to_string());
-    }
-    // Only handles transform-free, cache-free, single-group uniform/simple Huffman VP8L (e.g. dakun's own output)
-    if br.get(1)? != 0 || br.get(1)? != 0 || br.get(1)? != 0 {
-        return Err("WebP requires Windows WebP Image Extensions codec".to_string());
-    }
-    // Read 5 Huffman code groups (G=280, R=256, B=256, A=256, Dist=40)
-    fn read_huff(br: &mut Br, alpha: usize) -> Result<Vec<(u16, u8)>, String> {
-        // Returns (code_rev, len) -> symbol via simple table or single/two-symbol
-        let is_simple = br.get(1)?;
-        if is_simple == 1 {
-            let two = br.get(1)?;
-            let first8 = br.get(1)?;
-            let s0 = br.get(if first8 == 1 { 8 } else { 1 })? as u16;
-            if two == 0 {
-                return Ok(vec![(s0, 0)]);
-            }
-            let s1 = br.get(8)? as u16;
-            return Ok(vec![(s0, 1), (s1, 1)]);
-        }
-        let num_cl = br.get(4)? as usize + 4;
-        const ORDER: [usize; 19] = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-        let mut cl_lens = [0u8; 19];
-        for i in 0..num_cl.min(19) {
-            cl_lens[ORDER[i]] = br.get(3)? as u8;
-        }
-        let cl_tree = build_huff(&cl_lens)?;
-        let max_sym = if br.get(1)? == 1 {
-            let bits = 2 + 2 * br.get(3)?;
-            (br.get(bits)? as usize + 2).min(alpha)
-        } else {
-            alpha
-        };
-        let mut lens = vec![0u8; alpha];
-        let mut i = 0usize;
-        let mut prev_nonzero = 8u8;
-        let mut rem = max_sym;
-        while i < alpha && rem > 0 {
-            let sym = decode_sym(br, &cl_tree)? as usize;
-            rem -= 1;
-            match sym {
-                0..=15 => {
-                    lens[i] = sym as u8;
-                    if sym > 0 {
-                        prev_nonzero = sym as u8;
-                    }
-                    i += 1;
-                }
-                16 => {
-                    let rep = br.get(2)? as usize + 3;
-                    for _ in 0..rep {
-                        if i < alpha { lens[i] = prev_nonzero; i += 1; }
-                    }
-                }
-                17 => {
-                    let rep = br.get(3)? as usize + 3;
-                    i = (i + rep).min(alpha);
-                }
-                18 => {
-                    let rep = br.get(7)? as usize + 11;
-                    i = (i + rep).min(alpha);
-                }
-                _ => return Err("invalid VP8L code length".to_string()),
-            }
-        }
-        build_huff(&lens)
-    }
-    fn build_huff(lens: &[u8]) -> Result<Vec<(u16, u8)>, String> {
-        let mut max_len = 0u8;
-        let mut counts = [0u32; 16];
-        for &l in lens {
-            if l > 15 { return Err("VP8L code too long".to_string()); }
-            if l > 0 { counts[l as usize] += 1; max_len = max_len.max(l); }
-        }
-        if max_len == 0 {
-            return Ok(vec![(0, 0)]);
-        }
-        // VP8L: a code with exactly one used symbol consumes zero bits.
-        if lens.iter().filter(|&&l| l > 0).count() == 1 {
-            let sym = lens.iter().position(|&l| l > 0).unwrap_or(0);
-            return Ok(vec![(sym as u16, 0)]);
-        }
-        let mut next_code = [0u32; 16];
-        let mut code = 0u32;
-        for bits in 1..=max_len as usize {
-            code = (code + counts[bits - 1]) << 1;
-            next_code[bits] = code;
-        }
-        let tsize = 1usize << max_len;
-        let mut table = vec![(0u16, 0u8); tsize];
-        for (sym, &l) in lens.iter().enumerate() {
-            if l == 0 { continue; }
-            let c = next_code[l as usize];
-            if c >= (1u32 << l) {
-                return Err("oversubscribed VP8L Huffman tree".to_string());
-            }
-            next_code[l as usize] += 1;
-            let rev = (c.reverse_bits() >> (32 - l)) as usize;
-            let step = 1usize << l;
-            let mut idx = rev;
-            while idx < tsize {
-                table[idx] = (sym as u16, l);
-                idx += step;
-            }
-        }
-        Ok(table)
-    }
-    fn decode_sym(br: &mut Br, table: &[(u16, u8)]) -> Result<u16, String> {
-        if table.len() == 1 && table[0].1 == 0 {
-            return Ok(table[0].0);
-        }
-        let bits = table.len().trailing_zeros();
-        br.fill(bits);
-        let idx = (br.acc & ((1u64 << bits) - 1)) as usize;
-        let (sym, l) = table[idx];
-        if l == 0 {
-            return Err("invalid VP8L Huffman code".to_string());
-        }
-        if (l as u32) > br.bits {
-            return Err("truncated WebP VP8L stream".to_string());
-        }
-        br.acc >>= l;
-        br.bits -= l as u32;
-        Ok(sym)
-    }
-
-    let tg = read_huff(&mut br, 280)?;
-    let tr = read_huff(&mut br, 256)?;
-    let tb = read_huff(&mut br, 256)?;
-    let ta = read_huff(&mut br, 256)?;
-    let _td = read_huff(&mut br, 40)?;
-
-    let count = (w as usize).checked_mul(h as usize).ok_or_else(|| "image too large".to_string())?;
-    let mut rgba = Vec::with_capacity(count * 4);
-    for _ in 0..count {
-        let g = decode_sym(&mut br, &tg)?;
-        if g >= 256 {
-            return Err("WebP LZ77 requires Windows WebP WIC extension".to_string());
-        }
-        let r = decode_sym(&mut br, &tr)?;
-        let b = decode_sym(&mut br, &tb)?;
-        let a = decode_sym(&mut br, &ta)?;
-        rgba.push(r as u8);
-        rgba.push(g as u8);
-        rgba.push(b as u8);
-        rgba.push(a as u8);
-    }
-    Ok((w, h, rgba))
+#[cfg(target_os = "linux")]
+pub fn save_rgba_path(w: u32, h: u32, data: Vec<u8>, out_path: &str) -> Result<(), String> {
+    save_img(&RgbaImg { w, h, data }, out_path)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 fn load_img(path: &str) -> Result<RgbaImg, String> {
     let img = image::open(path).map_err(|e| format!("failed opening image '{path}': {e}"))?;
     let rgba = img.to_rgba8();
@@ -456,7 +307,7 @@ fn load_img(path: &str) -> Result<RgbaImg, String> {
     })
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 fn save_img(img: &RgbaImg, out_path: &str) -> Result<(), String> {
     use image::{DynamicImage, ImageFormat, RgbaImage};
     let rgba = RgbaImage::from_raw(img.w, img.h, img.data.clone())
@@ -489,9 +340,38 @@ fn save_img(img: &RgbaImg, out_path: &str) -> Result<(), String> {
     }
 }
 
-/// Fast pure-Rust 8-bit PNG decoder (avoids ImageIO on macOS and COM/WIC on Windows for PNGs!).
 #[cfg(any(target_os = "macos", target_os = "windows"))]
+fn img_zlib_inflate(input: &[u8]) -> Result<Vec<u8>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::dylib::zlib_inflate(input, 15)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        crate::winapi::zlib_inflate(input)
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn img_zlib_deflate(input: &[u8]) -> Result<Vec<u8>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::dylib::zlib_deflate(input, 1, 15)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Ok(crate::winapi::zlib_deflate(input))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_dylib::zlib_deflate(input, 1, 15)
+    }
+}
+
+/// Pure-Rust PNG decoder: 1/2/4/8/16-bit, all color types, tRNS, and Adam7 interlacing.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn decode_png_fast(bytes: &[u8]) -> Result<RgbaImg, String> {
+    const MAX_PNG_BYTES: usize = 512 * 1024 * 1024;
     if bytes.len() < 33 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err("not a PNG".to_string());
     }
@@ -509,7 +389,9 @@ fn decode_png_fast(bytes: &[u8]) -> Result<RgbaImg, String> {
         let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
         let tag = &bytes[pos + 4..pos + 8];
         let data_start = pos + 8;
-        let data_end = data_start + len;
+        let Some(data_end) = data_start.checked_add(len) else {
+            return Err("invalid PNG chunk length".to_string());
+        };
         if data_end + 4 > bytes.len() {
             break;
         }
@@ -535,121 +417,222 @@ fn decode_png_fast(bytes: &[u8]) -> Result<RgbaImg, String> {
         pos = data_end + 4;
     }
 
-    if w == 0 || h == 0 || bit_depth != 8 || interlace != 0 {
-        return Err("delegate complex PNG to ImageIO".to_string());
+    if w == 0 || h == 0 {
+        return Err("invalid PNG dimensions".to_string());
     }
-    let bpp: usize = match color_type {
-        0 | 3 => 1,
-        2 => 3,
-        4 => 2,
-        6 => 4,
-        _ => return Err("unsupported PNG color type".to_string()),
+    if interlace > 1 {
+        return Err(format!("unsupported PNG interlace method {interlace}"));
+    }
+    let channels: usize = match (color_type, bit_depth) {
+        (0, 1 | 2 | 4 | 8 | 16) => 1,
+        (2, 8 | 16) => 3,
+        (3, 1 | 2 | 4 | 8) => 1,
+        (4, 8 | 16) => 2,
+        (6, 8 | 16) => 4,
+        _ => return Err(format!("unsupported PNG color_type={color_type} bit_depth={bit_depth}")),
+    };
+    let rgba_bytes = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .filter(|&n| n <= MAX_PNG_BYTES)
+        .ok_or_else(|| format!("PNG dimensions {w}x{h} exceed 512 MiB allocation limit"))?;
+
+    let bits_per_pixel = channels * bit_depth as usize;
+    let filter_bpp = bits_per_pixel.div_ceil(8).max(1);
+    let wu = w as usize;
+    let hu = h as usize;
+
+    let passes: &[(usize, usize, usize, usize)] = if interlace == 0 {
+        &[(0, 0, 1, 1)]
+    } else {
+        &[
+            (0, 0, 8, 8),
+            (4, 0, 8, 8),
+            (0, 4, 4, 8),
+            (2, 0, 4, 4),
+            (0, 2, 2, 4),
+            (1, 0, 2, 2),
+            (0, 1, 1, 2),
+        ]
     };
 
-    #[cfg(target_os = "macos")]
-    let raw = crate::dylib::zlib_inflate(&idat, 15)?;
-    #[cfg(target_os = "windows")]
-    let raw = crate::winapi::zlib_inflate(&idat)?;
-    let row_bytes = w as usize * bpp;
-    let expected = h as usize * (row_bytes + 1);
-    if raw.len() < expected {
+    // Pre-calculate exact uncompressed IDAT byte count to guard against decompression bombs.
+    let mut expected_raw = 0usize;
+    for &(x0, y0, dx, dy) in passes {
+        if x0 >= wu || y0 >= hu {
+            continue;
+        }
+        let pw = (wu - x0).div_ceil(dx);
+        let ph = (hu - y0).div_ceil(dy);
+        let row_bytes = pw
+            .checked_mul(bits_per_pixel)
+            .map(|b| b.div_ceil(8))
+            .ok_or_else(|| "PNG row size overflow".to_string())?;
+        let pass_bytes = ph
+            .checked_mul(row_bytes + 1)
+            .ok_or_else(|| "PNG pass size overflow".to_string())?;
+        expected_raw = expected_raw
+            .checked_add(pass_bytes)
+            .filter(|&n| n <= MAX_PNG_BYTES)
+            .ok_or_else(|| "PNG raw image size exceeds 512 MiB limit".to_string())?;
+    }
+
+    #[cfg(target_os = "linux")]
+    let raw = crate::linux_dylib::zlib_inflate_capped(&idat, 15, expected_raw.max(1024))?;
+    #[cfg(not(target_os = "linux"))]
+    let raw = img_zlib_inflate(&idat)?;
+    if raw.len() < expected_raw {
         return Err("truncated PNG IDAT".to_string());
     }
 
-    let mut prev = vec![0u8; row_bytes];
-    let mut cur = vec![0u8; row_bytes];
-    let mut rgba = vec![0u8; w as usize * h as usize * 4];
+    let trns_gray: Option<u16> = if color_type == 0 && trns.len() >= 2 {
+        Some(u16::from_be_bytes([trns[0], trns[1]]))
+    } else {
+        None
+    };
+    let trns_rgb: Option<[u16; 3]> = if color_type == 2 && trns.len() >= 6 {
+        Some([
+            u16::from_be_bytes([trns[0], trns[1]]),
+            u16::from_be_bytes([trns[2], trns[3]]),
+            u16::from_be_bytes([trns[4], trns[5]]),
+        ])
+    } else {
+        None
+    };
 
-    for y in 0..h as usize {
-        let base = y * (row_bytes + 1);
-        let filter = raw[base];
-        let src = &raw[base + 1..base + 1 + row_bytes];
-        match filter {
-            0 => cur.copy_from_slice(src),
-            1 => {
-                for i in 0..row_bytes {
-                    let a = if i >= bpp { cur[i - bpp] } else { 0 };
-                    cur[i] = src[i].wrapping_add(a);
-                }
-            }
-            2 => {
-                for i in 0..row_bytes {
-                    cur[i] = src[i].wrapping_add(prev[i]);
-                }
-            }
-            3 => {
-                for i in 0..row_bytes {
-                    let a = if i >= bpp { cur[i - bpp] as u16 } else { 0 };
-                    let b = prev[i] as u16;
-                    cur[i] = src[i].wrapping_add(((a + b) >> 1) as u8);
-                }
-            }
-            4 => {
-                for i in 0..row_bytes {
-                    let a = if i >= bpp { cur[i - bpp] } else { 0 };
-                    let b = prev[i];
-                    let c = if i >= bpp { prev[i - bpp] } else { 0 };
-                    cur[i] = src[i].wrapping_add(paeth(a, b, c));
-                }
-            }
-            _ => return Err("invalid PNG filter".to_string()),
+    let mut rgba = vec![0u8; rgba_bytes];
+    let mut raw_off = 0usize;
+
+    for &(x0, y0, dx, dy) in passes {
+        if x0 >= wu || y0 >= hu {
+            continue;
         }
+        let pw = (wu - x0).div_ceil(dx);
+        let ph = (hu - y0).div_ceil(dy);
+        let row_bytes = (pw * bits_per_pixel).div_ceil(8);
+        let mut prev = vec![0u8; row_bytes];
+        let mut cur = vec![0u8; row_bytes];
 
-        let dst_row = y * w as usize * 4;
-        match color_type {
-            6 => rgba[dst_row..dst_row + row_bytes].copy_from_slice(&cur),
-            2 => {
-                for x in 0..w as usize {
-                    let s = x * 3;
-                    let d = dst_row + x * 4;
-                    rgba[d] = cur[s];
-                    rgba[d + 1] = cur[s + 1];
-                    rgba[d + 2] = cur[s + 2];
-                    rgba[d + 3] = 255;
+        for py in 0..ph {
+            let filter = raw[raw_off];
+            let src = &raw[raw_off + 1..raw_off + 1 + row_bytes];
+            raw_off += 1 + row_bytes;
+            match filter {
+                0 => cur.copy_from_slice(src),
+                1 => {
+                    for i in 0..row_bytes {
+                        let a = if i >= filter_bpp { cur[i - filter_bpp] } else { 0 };
+                        cur[i] = src[i].wrapping_add(a);
+                    }
                 }
-            }
-            0 => {
-                for x in 0..w as usize {
-                    let g = cur[x];
-                    let d = dst_row + x * 4;
-                    rgba[d] = g;
-                    rgba[d + 1] = g;
-                    rgba[d + 2] = g;
-                    rgba[d + 3] = 255;
+                2 => {
+                    for i in 0..row_bytes {
+                        cur[i] = src[i].wrapping_add(prev[i]);
+                    }
                 }
-            }
-            4 => {
-                for x in 0..w as usize {
-                    let g = cur[x * 2];
-                    let a = cur[x * 2 + 1];
-                    let d = dst_row + x * 4;
-                    rgba[d] = g;
-                    rgba[d + 1] = g;
-                    rgba[d + 2] = g;
-                    rgba[d + 3] = a;
+                3 => {
+                    for i in 0..row_bytes {
+                        let a = if i >= filter_bpp { cur[i - filter_bpp] as u16 } else { 0 };
+                        let b = prev[i] as u16;
+                        cur[i] = src[i].wrapping_add(((a + b) >> 1) as u8);
+                    }
                 }
+                4 => {
+                    for i in 0..row_bytes {
+                        let a = if i >= filter_bpp { cur[i - filter_bpp] } else { 0 };
+                        let b = prev[i];
+                        let c = if i >= filter_bpp { prev[i - filter_bpp] } else { 0 };
+                        cur[i] = src[i].wrapping_add(paeth(a, b, c));
+                    }
+                }
+                _ => return Err("invalid PNG filter".to_string()),
             }
-            3 => {
-                for x in 0..w as usize {
-                    let idx = cur[x] as usize;
-                    let [r, g, b] = plte.get(idx).copied().unwrap_or([0, 0, 0]);
-                    let a = trns.get(idx).copied().unwrap_or(255);
-                    let d = dst_row + x * 4;
+
+            let dst_y = y0 + py * dy;
+            if interlace == 0 && bit_depth == 8 && color_type == 6 {
+                let dst_row = dst_y * wu * 4;
+                rgba[dst_row..dst_row + row_bytes].copy_from_slice(&cur);
+            } else {
+                let row_base = dst_y * wu;
+                for px in 0..pw {
+                    let d = (row_base + x0 + px * dx) * 4;
+                    let [r, g, b, a] = match (color_type, bit_depth) {
+                        (6, 8) => [cur[px * 4], cur[px * 4 + 1], cur[px * 4 + 2], cur[px * 4 + 3]],
+                        (6, 16) => [cur[px * 8], cur[px * 8 + 2], cur[px * 8 + 4], cur[px * 8 + 6]],
+                        (2, 8) => {
+                            let s = px * 3;
+                            let (rv, gv, bv) = (cur[s], cur[s + 1], cur[s + 2]);
+                            let a = if trns_rgb == Some([rv as u16, gv as u16, bv as u16]) { 0 } else { 255 };
+                            [rv, gv, bv, a]
+                        }
+                        (2, 16) => {
+                            let s = px * 6;
+                            let r16 = u16::from_be_bytes([cur[s], cur[s + 1]]);
+                            let g16 = u16::from_be_bytes([cur[s + 2], cur[s + 3]]);
+                            let b16 = u16::from_be_bytes([cur[s + 4], cur[s + 5]]);
+                            let a = if trns_rgb == Some([r16, g16, b16]) { 0 } else { 255 };
+                            [cur[s], cur[s + 2], cur[s + 4], a]
+                        }
+                        (4, 8) => {
+                            let g = cur[px * 2];
+                            [g, g, g, cur[px * 2 + 1]]
+                        }
+                        (4, 16) => {
+                            let g = cur[px * 4];
+                            [g, g, g, cur[px * 4 + 2]]
+                        }
+                        (0, 8) => {
+                            let g = cur[px];
+                            let a = if trns_gray == Some(g as u16) { 0 } else { 255 };
+                            [g, g, g, a]
+                        }
+                        (0, 16) => {
+                            let g16 = u16::from_be_bytes([cur[px * 2], cur[px * 2 + 1]]);
+                            let g = cur[px * 2];
+                            let a = if trns_gray == Some(g16) { 0 } else { 255 };
+                            [g, g, g, a]
+                        }
+                        (0, bd) => {
+                            // 1, 2, or 4-bit grayscale
+                            let bit_pos = px * bd as usize;
+                            let shift = 8 - bd as usize - (bit_pos & 7);
+                            let raw_v = (cur[bit_pos >> 3] >> shift) & ((1u8 << bd) - 1);
+                            let g = match bd {
+                                1 => raw_v * 255,
+                                2 => raw_v * 85,
+                                _ => raw_v * 17,
+                            };
+                            let a = if trns_gray == Some(raw_v as u16) { 0 } else { 255 };
+                            [g, g, g, a]
+                        }
+                        (3, bd) => {
+                            let idx = if bd == 8 {
+                                cur[px] as usize
+                            } else {
+                                let bit_pos = px * bd as usize;
+                                let shift = 8 - bd as usize - (bit_pos & 7);
+                                ((cur[bit_pos >> 3] >> shift) & ((1u8 << bd) - 1)) as usize
+                            };
+                            let [rv, gv, bv] = plte.get(idx).copied().unwrap_or([0, 0, 0]);
+                            let a = trns.get(idx).copied().unwrap_or(255);
+                            [rv, gv, bv, a]
+                        }
+                        _ => [0, 0, 0, 255],
+                    };
                     rgba[d] = r;
                     rgba[d + 1] = g;
                     rgba[d + 2] = b;
                     rgba[d + 3] = a;
                 }
             }
-            _ => {}
+            std::mem::swap(&mut prev, &mut cur);
         }
-        std::mem::swap(&mut prev, &mut cur);
     }
 
     Ok(RgbaImg { w, h, data: rgba })
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[inline]
 fn paeth(a: u8, b: u8, c: u8) -> u8 {
     let a = a as i32;
@@ -668,7 +651,7 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn encode_png_fast(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     let row_bytes = w as usize * 4;
     let mut raw = Vec::with_capacity(h as usize * (row_bytes + 1));
@@ -680,10 +663,7 @@ fn encode_png_fast(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
             raw.push(row[i].wrapping_sub(left));
         }
     }
-    #[cfg(target_os = "macos")]
-    let compressed = crate::dylib::zlib_deflate(&raw, 1, 15)?;
-    #[cfg(target_os = "windows")]
-    let compressed = crate::winapi::zlib_deflate(&raw);
+    let compressed = img_zlib_deflate(&raw)?;
 
     let mut out = Vec::with_capacity(compressed.len() + 64);
     out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
@@ -699,7 +679,7 @@ fn encode_png_fast(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn push_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     let start = out.len();
@@ -710,7 +690,7 @@ fn push_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
 }
 
 /// Compact pure-Rust lossless WebP (RIFF + VP8L) encoder with zero dependencies.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn encode_webp_lossless(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     struct BitWriter {
         buf: Vec<u8>,
@@ -1393,6 +1373,13 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
 mod tests {
     use super::*;
 
+    fn decode_webp_vp8l_simple(b: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+        match crate::vp8l::find_vp8l_chunk(b)? {
+            Some(chunk) => crate::vp8l::decode_vp8l_chunk(chunk),
+            None => Err("no VP8L chunk".to_string()),
+        }
+    }
+
     #[test]
     fn webp_vp8l_roundtrip_and_truncation_rejected() {
         let (w, h) = (4u32, 4u32);
@@ -1424,5 +1411,72 @@ mod tests {
             decode_webp_vp8l_simple(&short).is_err(),
             "VP8L chunk with valid header length but missing pixel data must fail"
         );
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+mod png_tests {
+    use super::*;
+
+    fn mk_png(w: u32, h: u32, bd: u8, ct: u8, interlace: u8, plte: Option<&[u8]>, raw: &[u8]) -> Vec<u8> {
+        fn chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(data);
+            let mut buf = Vec::with_capacity(4 + data.len());
+            buf.extend_from_slice(tag);
+            buf.extend_from_slice(data);
+            out.extend_from_slice(&crate::crypto::crc32(&buf).to_be_bytes());
+        }
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[bd, ct, 0, 0, interlace]);
+        chunk(&mut out, b"IHDR", &ihdr);
+        if let Some(p) = plte {
+            chunk(&mut out, b"PLTE", p);
+        }
+        let comp = img_zlib_deflate(raw).unwrap();
+        chunk(&mut out, b"IDAT", &comp);
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    #[test]
+    fn png_16bit_subbyte_and_cap() {
+        // 16-bit 2x1 RGBA
+        let raw16 = [0u8, 0xAB, 0x00, 0xCD, 0x00, 0xEF, 0x00, 0xFF, 0xFF,
+                          0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0];
+        let p = mk_png(2, 1, 16, 6, 0, None, &raw16);
+        let img = decode_png_fast(&p).unwrap();
+        assert_eq!((img.w, img.h), (2, 1));
+        assert_eq!(&img.data[..8], &[0xAB, 0xCD, 0xEF, 0xFF, 0x12, 0x56, 0x9A, 0xDE]);
+
+        // 1-bit grayscale 4x1: bits 1010 -> [255, 0, 255, 0]
+        let p1 = mk_png(4, 1, 1, 0, 0, None, &[0, 0b1010_0000]);
+        let img1 = decode_png_fast(&p1).unwrap();
+        assert_eq!(img1.data[0], 255);
+        assert_eq!(img1.data[4], 0);
+        assert_eq!(img1.data[8], 255);
+        assert_eq!(img1.data[12], 0);
+
+        // 2-bit palette 4x1: indices 0,1,2,3 -> 0b00_01_10_11 = 0x1B
+        let plte = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
+        let p2 = mk_png(4, 1, 2, 3, 0, Some(&plte), &[0, 0x1B]);
+        let img2 = decode_png_fast(&p2).unwrap();
+        assert_eq!(&img2.data[0..4], &[10, 20, 30, 255]);
+        assert_eq!(&img2.data[12..16], &[100, 110, 120, 255]);
+
+        // 4-bit grayscale 2x1: 0x0F -> 0, 255
+        let p4 = mk_png(2, 1, 4, 0, 0, None, &[0, 0x0F]);
+        let img4 = decode_png_fast(&p4).unwrap();
+        assert_eq!(img4.data[0], 0);
+        assert_eq!(img4.data[4], 255);
+
+        // Allocation cap: 20000x20000 IHDR rejected
+        let bomb = mk_png(20000, 20000, 8, 6, 0, None, &[0]);
+        let err = decode_png_fast(&bomb).err().expect("oversized PNG must fail");
+        assert!(err.contains("512 MiB"), "unexpected error: {err}");
     }
 }

@@ -32,33 +32,35 @@ Prebuilt binaries are on the [latest release](https://github.com/HiteshRohira/da
 | :--- | :--- |
 | macOS Apple Silicon | `dakun-aarch64-apple-darwin.tar.gz` |
 | macOS Intel | `dakun-x86_64-apple-darwin.tar.gz` |
-| Linux x86_64 (static, any distro) | `dakun-x86_64-unknown-linux-musl.tar.gz` |
-| Linux ARM64 (static, any distro) | `dakun-aarch64-unknown-linux-musl.tar.gz` |
+| Linux x86_64 (glibc) | `dakun-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux ARM64 (glibc) | `dakun-aarch64-unknown-linux-gnu.tar.gz` |
+| Linux x86_64 (Alpine / musl) | `dakun-x86_64-unknown-linux-musl.tar.gz` |
+| Linux ARM64 (Alpine / musl) | `dakun-aarch64-unknown-linux-musl.tar.gz` |
 | Windows x86_64 | `dakun-x86_64-pc-windows-msvc.zip` |
 | Windows ARM64 | `dakun-aarch64-pc-windows-msvc.zip` |
 
-The Linux binaries are statically linked (musl, OpenSSL built in), so they run on any distro without a matching glibc or libssl. If you download a macOS binary through a browser, clear the quarantine flag once: `xattr -d com.apple.quarantine ~/.local/bin/dakun`.
+The Linux binaries are dynamically linked against `libc`/`libm` (`gnu` targets glibc 2.17+ so it runs on Ubuntu 20.04+, Debian 11+, RHEL 8+, Amazon Linux 2 and CentOS 7+; `musl` links only `libc.musl` for Alpine/musl) and load `libz.so.1`, `libssl.so.3`/`4`/`1.1` (or `libcurl.so.4`), `libX11.so.6`/`libXrandr.so.2`, and optionally `libwebp.so.7` on demand via `dlopen`. `install.sh` selects `gnu` or `musl` automatically (override with `DAKUN_LIBC=gnu|musl`) and checks the glibc version before installing. In stripped containers without `libssl` or `libcurl`, HTTPS commands exit 1 with a JSON error while plain HTTP and all other commands keep working. If you download a macOS binary through a browser, clear the quarantine flag once: `xattr -d com.apple.quarantine ~/.local/bin/dakun`.
 
 ### Platform support
 
 | Domain | macOS | Linux | Windows |
 | :--- | :--- | :--- | :--- |
-| `data`, `net`, `log`, `run`, `bench` | Full | Full (`data sqlite` needs the sqlite3 CLI) | Full (`data sqlite` needs sqlite3; `env ensure sqlite3` downloads a portable build) |
-| `bin` | Full (`sign` uses codesign) | Partial: `sign` only reports that it is unsupported | Full (`sign` verifies Authenticode natively via WinVerifyTrust) |
-| `img` | Full: PNG, JPEG, WebP, GIF, BMP, TIFF; `raster` via Quick Look / sips | Partial: PNG, JPEG and WebP only; `raster` needs resvg or rsvg-convert | Partial: PNG, JPEG, WebP, GIF, BMP, TIFF (WebP decoding beyond dakun's own output needs the Windows "WebP Image Extensions" codec); `raster` needs resvg or rsvg-convert |
-| `media` | Full, needs ffmpeg (`env ensure ffmpeg` installs it with Homebrew) | Full, needs ffmpeg from your package manager | Full, needs ffmpeg (`env ensure ffmpeg` downloads a portable build) |
-| `sys` | Full | Partial: no `settings`; `ports`, `ps` and `kill` read `/proc` | Full (native Win32/NT APIs for `ps`, `ports`, `kill`, `settings`, `info`) |
-| `screen` | Full | Not supported (commands exit 1 with an error) | Full (Win32 and GDI; `record` needs ffmpeg) |
-| `env` | Full: portable rg, adb, jadx; Homebrew fallback | Partial: portable adb and jadx; no package-manager fallback | Full: portable rg, adb, jadx, ffmpeg, sqlite3; WinGet fallback |
+| `data`, `net`, `log`, `run`, `bench` | Full | Full (HTTPS loads system `libssl` or `libcurl`; `data sqlite` uses sqlite3, `env ensure sqlite3` downloads a portable build) | Full (`data sqlite` needs sqlite3; `env ensure sqlite3` downloads a portable build) |
+| `bin` | Full (`sign` uses codesign) | Full (`sign` checks kernel module sigs, IMA/EVM xattrs, detached GPG/minisign and dpkg/rpm; ZIP/gzip loads `libz`) | Full (`sign` verifies Authenticode natively via WinVerifyTrust) |
+| `img` | Full: PNG, JPEG, WebP, GIF, BMP, TIFF; `raster` via Quick Look / sips | Full: PNG (1–16 bit + Adam7 via `libz`), baseline & progressive JPEG, lossless WebP (lossy WebP loads `libwebp`), GIF, BMP and TIFF built in; `raster` needs resvg or rsvg-convert | Full: PNG, JPEG, GIF, BMP, TIFF via WIC; lossless WebP built in (lossy WebP uses the Windows "WebP Image Extensions" codec); `raster` needs resvg or rsvg-convert |
+| `media` | Full, needs ffmpeg (`env ensure ffmpeg` installs it with Homebrew) | Full, needs ffmpeg (`env ensure ffmpeg` downloads a static build) | Full, needs ffmpeg (`env ensure ffmpeg` downloads a portable build) |
+| `sys` | Full | Full (`settings` uses gsettings/dconf; `ports`, `ps` and `kill` read `/proc`) | Full (native Win32/NT APIs for `ps`, `ports`, `kill`, `settings`, `info`) |
+| `screen` | Full | Full (X11/XWayland via dlopened `libX11`/`libXrandr`; Wayland fallback via `grim`/`wf-recorder`/portal; `record` needs ffmpeg or wf-recorder) | Full (Win32 and GDI; `record` needs ffmpeg) |
+| `env` | Full: portable rg, adb, jadx; Homebrew fallback | Full: portable rg, ffmpeg/ffprobe, sqlite3, adb, jadx; apt/dnf/apk/pacman fallback | Full: portable rg, adb, jadx, ffmpeg, sqlite3; WinGet fallback |
 | `script` | Full (`cmd` is Windows-only) | Full (`cmd` is Windows-only) | Full (`sh`/`bash` use Git Bash) |
 
-CI smoke-tests every build on macOS, Windows and Ubuntu, and runs the static Linux binary on Debian, Fedora and Alpine as well.
+CI smoke-tests every build on macOS, Windows and Ubuntu (including headless Xvfb screen checks), runs the glibc Linux build on Ubuntu 20.04, Debian and Fedora, and runs the musl Linux builds on Alpine.
 
 Build from source:
 
 ```bash
 cargo build --release          # standard build
-./scripts/build-tiny.sh        # ultra-compact build (346 KiB macOS arm64, 424 KiB Windows x86_64; needs rust-src for build-std)
+./scripts/build-tiny.sh        # ultra-compact build (346 KiB macOS arm64, 438 KiB Windows x86_64, 428 KiB Linux arm64, 515 KiB Linux x86_64; needs rust-src for build-std)
 sh scripts/smoke.sh ./target/release/dakun   # cross-platform smoke test
 ```
 
@@ -109,7 +111,7 @@ When an agent keeps repeating a project- or machine-specific workflow that isn't
 | Command | Usage | What it does | Avg |
 | :--- | :--- | :--- | ---: |
 | `info` | `img info <img...>` | Dimensions, aspect, alpha, mean luma, stddev, average color, size | 3.22 ms |
-| `resize` | `img resize <in> -o <out> [--max N \| --width W --height H]` | Downscale and/or convert by extension (PNG, JPEG, WebP; GIF, BMP and TIFF on macOS and Windows) | 3.49 ms |
+| `resize` | `img resize <in> -o <out> [--max N \| --width W --height H]` | Downscale and/or convert by extension (PNG, JPEG, WebP, GIF, BMP, TIFF) | 3.49 ms |
 | `crop` | `img crop <in> -o <out> --box x,y,w,h` | Crop a region. Errors if the box starts outside the image or is empty; a box running past the edge is clipped and reported (`clipped`, `requested`) | 3.64 ms |
 | `diff` | `img diff <a> <b> [-o diff.png] [--threshold 10]` | Changed pixels, percent, MAE, bounding box, optional heatmap | 3.98 ms |
 | `blank` | `img blank <img...> [--threshold 4]` | Classify black, white, solid color, or content | 3.07 ms |
@@ -119,7 +121,7 @@ When an agent keeps repeating a project- or machine-specific workflow that isn't
 
 ### `media`: audio and video QA
 
-Needs ffmpeg on PATH or in `~/.dakun/tools`. `dakun env ensure ffmpeg` downloads a portable build on Windows and installs it with Homebrew on macOS; on Linux, install it with your package manager.
+Needs ffmpeg on PATH or in `~/.dakun/tools`. `dakun env ensure ffmpeg` downloads a portable/static build on Linux and Windows and installs it with Homebrew on macOS.
 
 | Command | Usage | What it does | Avg |
 | :--- | :--- | :--- | ---: |
@@ -134,12 +136,12 @@ Needs ffmpeg on PATH or in `~/.dakun/tools`. `dakun env ensure ffmpeg` downloads
 
 | Command | Usage | What it does | Avg |
 | :--- | :--- | :--- | ---: |
-| `displays` | `screen displays` | Displays with bounds, pixel size, main flag (macOS and Windows) | 41.2 ms |
+| `displays` | `screen displays` | Displays with bounds, pixel size, main flag (CoreGraphics on macOS, XRandR/X11 on Linux, Win32 on Windows) | 41.2 ms |
 | `windows` | `screen windows [--app name]` | Visible windows: id, pid, app, title, bounds | 59.5 ms |
-| `focus` | `screen focus <app>` | Bring app to front (macOS `open -a`, AppleScript fallback; Win32 on Windows) | ext: 50.5 ms |
-| `move` | `screen move <app> --box x,y,w,h` | Move and resize front window (System Events on macOS, Win32 on Windows) | ext: 1,725 ms* |
-| `capture` | `screen capture -o <out.png> [--display N \| --window ID \| --box x,y,w,h]` | Screenshot display, window, or region (`screencapture` on macOS, GDI on Windows) | ext: 93.5 ms |
-| `record` | `screen record -o <out.mp4> [--duration 5] [--fps 30] [--display 1:none]` | Bounded recording via ffmpeg | bound by `--duration` |
+| `focus` | `screen focus <app>` | Bring app or window to front (macOS `open -a`/AppleScript, X11 EWMH on Linux, Win32 on Windows) | ext: 50.5 ms |
+| `move` | `screen move <app> --box x,y,w,h` | Move and resize front window (System Events on macOS, X11 on Linux, Win32 on Windows) | ext: 1,725 ms* |
+| `capture` | `screen capture -o <out.png> [--display N \| --window ID \| --box x,y,w,h]` | Screenshot display, window, or region (`screencapture` on macOS, X11/grim/portal on Linux, GDI on Windows) | ext: 93.5 ms |
+| `record` | `screen record -o <out.mp4> [--duration 5] [--fps 30] [--display 1:none]` | Bounded recording via ffmpeg (`avfoundation`/`x11grab`/`gdigrab`) or `wf-recorder` on Wayland | bound by `--duration` |
 
 \* measured on the error path (nonexistent app) so no real windows were moved.
 
@@ -164,7 +166,7 @@ Needs ffmpeg on PATH or in `~/.dakun/tools`. `dakun env ensure ffmpeg` downloads
 | `kill` | `sys kill <pid\|:port\|name> [--force]` | Terminate by pid, listening port, or name. On Windows, a process that ignores the graceful close (console apps such as dev servers) is then terminated | 3.32 ms (by pid) |
 | `du` | `sys du [dir] [--top 20]` | Size breakdown of a directory's children (bytes plus a readable size) | 3.40 ms |
 | `info` | `sys info` | OS, version, arch, CPU, cores, RAM, hostname | 3.38 ms |
-| `settings` | `sys settings <domain> [key]` | macOS defaults, or Windows registry (domain = key path, key = value name); both return `{domain, key, value}` | ext: 10.2 ms |
+| `settings` | `sys settings <domain> [key]` | macOS defaults, Linux gsettings/dconf, or Windows registry (domain = key path, key = value name); returns `{domain, key, value}` | ext: 10.2 ms |
 | `doctor` | `sys doctor` | Alias of `env doctor` | 3.68 ms |
 
 ### `net`: HTTP, servers, readiness, CDP
@@ -190,7 +192,7 @@ Network figures use a local server. A real HTTPS probe of example.com took about
 | `info` | `bin info <file>` | Format (Mach-O, PE, ELF, APK, ZIP...), arch, sections, entropy, linked libs, SHA-256 | 5.80 ms (1.1 MB file) |
 | `strings` | `bin strings <file> [--min 5] [--limit 500] [--match text] [--ascii-only] [--json]` | ASCII and UTF-16LE strings | 3.89 ms |
 | `hash` | `bin hash <file> [--expect digest]` | SHA-256, SHA-1, MD5, CRC32, or verify | 4.05 ms |
-| `sign` | `bin sign <file>` | macOS codesign + xattrs, or Windows Authenticode + MOTW | ext: 25.8 ms |
+| `sign` | `bin sign <file>` | macOS codesign + xattrs, Linux kmod/IMA/GPG/dpkg/rpm, or Windows Authenticode + MOTW | ext: 25.8 ms |
 
 ### `env`: tool cache and environment
 
@@ -198,7 +200,7 @@ Network figures use a local server. A real HTTPS probe of example.com took about
 | :--- | :--- | :--- | ---: |
 | `list` | `env list` | Managed tools and where each resolves | 3.61 ms |
 | `which` | `env which <tool> [--raw]` | Resolve in `~/.dakun/tools`, PATH, Homebrew, WinGet | 3.29 ms |
-| `ensure` | `env ensure <tool> [--force]` | Download a portable tool (rg, adb, jadx; plus ffmpeg and sqlite3 on Windows) or install via brew/winget | 3.27 ms (already present) |
+| `ensure` | `env ensure <tool> [--force]` | Download a portable tool (rg, adb, jadx; plus ffmpeg and sqlite3 on Linux and Windows) or install via brew/apt/dnf/apk/pacman/winget | 3.27 ms (already present) |
 | `dotenv` | `env dotenv [file] [--example .env.example]` | `.env` audit: set and empty keys, duplicate keys with line numbers, keys missing from or not in the example. Never prints values, prefixes or lengths | 3.36 ms |
 | `path` | `env path [--json]` | Print `~/.dakun/tools/bin` for PATH export | 3.34 ms |
 | `doctor` | `env doctor` | OS, tool availability, PATH warnings | 3.70 ms |

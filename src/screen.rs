@@ -1,7 +1,11 @@
 //! Domain 3: Cross-Platform Screen Capture, Recording, Window Control & Clipboard.
 //! Uses native OS APIs (CoreGraphics FFI on macOS, Win32 FFI on Windows) for instant <2ms window/display queries.
 
+#[cfg(not(target_os = "linux"))]
 use crate::cli::{Args, print_json, run_cmd_capture};
+#[cfg(target_os = "linux")]
+use crate::cli::{Args, print_json};
+#[cfg(not(target_os = "linux"))]
 use crate::envmgr::resolve_tool;
 use crate::json::Value;
 
@@ -557,15 +561,835 @@ mod win_api {
     }
 }
 
+// --- Lazy Linux X11 / XRandR FFI + Pure Wayland Fallback ---
+#[cfg(target_os = "linux")]
+mod linux_x11 {
+    use crate::cli::run_cmd_capture;
+    use crate::envmgr::resolve_tool;
+    use crate::json::Value;
+    use crate::linux_dylib::{Lib, fn_cast};
+    use std::ffi::{CString, c_char, c_int, c_long, c_uint, c_ulong, c_void};
+    use std::sync::atomic::{AtomicPtr, Ordering};
+
+    type Display = c_void;
+    type Window = c_ulong;
+    type Atom = c_ulong;
+
+    #[repr(C)]
+    struct XWindowAttributes {
+        x: c_int,
+        y: c_int,
+        width: c_int,
+        height: c_int,
+        _pad1: [u8; 76],
+        map_state: c_int,
+        _pad2: [u8; 40],
+    }
+
+    #[repr(C)]
+    struct XImage {
+        width: c_int,
+        height: c_int,
+        xoffset: c_int,
+        format: c_int,
+        data: *mut u8,
+        byte_order: c_int,
+        bitmap_unit: c_int,
+        bitmap_bit_order: c_int,
+        bitmap_pad: c_int,
+        depth: c_int,
+        bytes_per_line: c_int,
+        bits_per_pixel: c_int,
+        _pad0: c_int,
+        red_mask: c_ulong,
+        green_mask: c_ulong,
+        blue_mask: c_ulong,
+        obdata: *mut c_void,
+        f_create_image: *mut c_void,
+        f_destroy_image: Option<unsafe extern "C" fn(*mut XImage) -> c_int>,
+        _rest: [*mut c_void; 4],
+    }
+
+    #[repr(C)]
+    struct XClientMessageEvent {
+        kind: c_int,
+        _pad0: c_int,
+        serial: c_ulong,
+        send_event: c_int,
+        _pad1: c_int,
+        display: *mut Display,
+        window: Window,
+        message_type: Atom,
+        format: c_int,
+        _pad2: c_int,
+        data: [c_long; 5],
+        _tail: [c_long; 12],
+    }
+
+    #[repr(C)]
+    struct XRRMonitorInfo {
+        name: Atom,
+        primary: c_int,
+        automatic: c_int,
+        noutput: c_int,
+        x: c_int,
+        y: c_int,
+        width: c_int,
+        height: c_int,
+        mwidth: c_int,
+        mheight: c_int,
+        _pad: c_int,
+        outputs: *mut c_ulong,
+    }
+
+    struct X11Fns {
+        open_display: unsafe extern "C" fn(*const c_char) -> *mut Display,
+        close_display: unsafe extern "C" fn(*mut Display) -> c_int,
+        default_screen: unsafe extern "C" fn(*mut Display) -> c_int,
+        root_window: unsafe extern "C" fn(*mut Display, c_int) -> Window,
+        display_width: unsafe extern "C" fn(*mut Display, c_int) -> c_int,
+        display_height: unsafe extern "C" fn(*mut Display, c_int) -> c_int,
+        intern_atom: unsafe extern "C" fn(*mut Display, *const c_char, c_int) -> Atom,
+        get_window_property: unsafe extern "C" fn(
+            *mut Display, Window, Atom, c_long, c_long, c_int, Atom,
+            *mut Atom, *mut c_int, *mut c_ulong, *mut c_ulong, *mut *mut u8,
+        ) -> c_int,
+        get_window_attributes: unsafe extern "C" fn(*mut Display, Window, *mut XWindowAttributes) -> c_int,
+        translate_coords: unsafe extern "C" fn(
+            *mut Display, Window, Window, c_int, c_int, *mut c_int, *mut c_int, *mut Window,
+        ) -> c_int,
+        query_tree: unsafe extern "C" fn(
+            *mut Display, Window, *mut Window, *mut Window, *mut *mut Window, *mut c_uint,
+        ) -> c_int,
+        get_image: unsafe extern "C" fn(
+            *mut Display, Window, c_int, c_int, c_uint, c_uint, c_ulong, c_int,
+        ) -> *mut XImage,
+        send_event: unsafe extern "C" fn(*mut Display, Window, c_int, c_long, *mut c_void) -> c_int,
+        raise_window: unsafe extern "C" fn(*mut Display, Window) -> c_int,
+        set_input_focus: unsafe extern "C" fn(*mut Display, Window, c_int, c_ulong) -> c_int,
+        move_resize_window: unsafe extern "C" fn(*mut Display, Window, c_int, c_int, c_uint, c_uint) -> c_int,
+        flush: unsafe extern "C" fn(*mut Display) -> c_int,
+        sync: unsafe extern "C" fn(*mut Display, c_int) -> c_int,
+        xfree: unsafe extern "C" fn(*mut c_void) -> c_int,
+        set_error_handler: unsafe extern "C" fn(unsafe extern "C" fn(*mut Display, *mut c_void) -> c_int) -> *mut c_void,
+        rr_get_monitors: Option<unsafe extern "C" fn(*mut Display, Window, c_int, *mut c_int) -> *mut XRRMonitorInfo>,
+        rr_free_monitors: Option<unsafe extern "C" fn(*mut XRRMonitorInfo)>,
+    }
+
+    static X11: AtomicPtr<X11Fns> = AtomicPtr::new(std::ptr::null_mut());
+
+    unsafe extern "C" fn ignore_x_error(_dpy: *mut Display, _err: *mut c_void) -> c_int {
+        0
+    }
+
+    fn load_x11() -> Result<&'static X11Fns, String> {
+        let p = X11.load(Ordering::Acquire);
+        if !p.is_null() {
+            return Ok(unsafe { &*p });
+        }
+        let lib = Lib::open_any(&["libX11.so.6", "libX11.so"])?;
+        let s = lib.load_syms(&[
+            b"XOpenDisplay\0",
+            b"XCloseDisplay\0",
+            b"XDefaultScreen\0",
+            b"XRootWindow\0",
+            b"XDisplayWidth\0",
+            b"XDisplayHeight\0",
+            b"XInternAtom\0",
+            b"XGetWindowProperty\0",
+            b"XGetWindowAttributes\0",
+            b"XTranslateCoordinates\0",
+            b"XQueryTree\0",
+            b"XGetImage\0",
+            b"XSendEvent\0",
+            b"XRaiseWindow\0",
+            b"XSetInputFocus\0",
+            b"XMoveResizeWindow\0",
+            b"XFlush\0",
+            b"XSync\0",
+            b"XFree\0",
+            b"XSetErrorHandler\0",
+        ])?;
+        let (rr_get_monitors, rr_free_monitors) = match Lib::open_any(&["libXrandr.so.2", "libXrandr.so"]) {
+            Ok(rr) => {
+                let g = rr.sym_raw(b"XRRGetMonitors\0").ok().map(|p| unsafe { fn_cast(p) });
+                let f = rr.sym_raw(b"XRRFreeMonitors\0").ok().map(|p| unsafe { fn_cast(p) });
+                (g, f)
+            }
+            Err(_) => (None, None),
+        };
+        let fns = Box::into_raw(Box::new(unsafe {
+            X11Fns {
+                open_display: fn_cast(s[0]),
+                close_display: fn_cast(s[1]),
+                default_screen: fn_cast(s[2]),
+                root_window: fn_cast(s[3]),
+                display_width: fn_cast(s[4]),
+                display_height: fn_cast(s[5]),
+                intern_atom: fn_cast(s[6]),
+                get_window_property: fn_cast(s[7]),
+                get_window_attributes: fn_cast(s[8]),
+                translate_coords: fn_cast(s[9]),
+                query_tree: fn_cast(s[10]),
+                get_image: fn_cast(s[11]),
+                send_event: fn_cast(s[12]),
+                raise_window: fn_cast(s[13]),
+                set_input_focus: fn_cast(s[14]),
+                move_resize_window: fn_cast(s[15]),
+                flush: fn_cast(s[16]),
+                sync: fn_cast(s[17]),
+                xfree: fn_cast(s[18]),
+                set_error_handler: fn_cast(s[19]),
+                rr_get_monitors,
+                rr_free_monitors,
+            }
+        }));
+        X11.store(fns, Ordering::Release);
+        Ok(unsafe { &*fns })
+    }
+
+    struct XConn {
+        f: &'static X11Fns,
+        dpy: *mut Display,
+        screen: c_int,
+        root: Window,
+    }
+
+    impl XConn {
+        fn open() -> Result<Self, String> {
+            Self::open_named(None)
+        }
+
+        /// Open `name` (e.g. ":1") or, with `None`, the display named by $DISPLAY.
+        fn open_named(name: Option<&str>) -> Result<Self, String> {
+            let f = load_x11().map_err(|_| {
+                "libX11.so.6 not found; install libX11 (or use grim/wf-recorder on Wayland)".to_string()
+            })?;
+            let cname = match name {
+                Some(n) => Some(CString::new(n).map_err(|_| "invalid display name".to_string())?),
+                None => None,
+            };
+            let dpy = unsafe { (f.open_display)(cname.as_ref().map_or(std::ptr::null(), |c| c.as_ptr())) };
+            if dpy.is_null() {
+                let wayland = crate::cli::env_var("WAYLAND_DISPLAY").is_some();
+                return Err(if wayland {
+                    "cannot open X11 display (pure Wayland session without XWayland)".to_string()
+                } else {
+                    "cannot open X11 display (is DISPLAY set and X server running?)".to_string()
+                });
+            }
+            unsafe { (f.set_error_handler)(ignore_x_error) };
+            let screen = unsafe { (f.default_screen)(dpy) };
+            let root = unsafe { (f.root_window)(dpy, screen) };
+            Ok(Self { f, dpy, screen, root })
+        }
+
+        fn atom(&self, name: &str) -> Atom {
+            let Ok(c) = CString::new(name) else { return 0 };
+            unsafe { (self.f.intern_atom)(self.dpy, c.as_ptr(), 0) }
+        }
+
+        fn get_prop_bytes(&self, win: Window, prop: Atom, req_type: Atom) -> Option<(c_int, usize, Vec<u8>)> {
+            if prop == 0 {
+                return None;
+            }
+            let mut actual_type: Atom = 0;
+            let mut actual_fmt: c_int = 0;
+            let mut nitems: c_ulong = 0;
+            let mut bytes_after: c_ulong = 0;
+            let mut data: *mut u8 = std::ptr::null_mut();
+            let rc = unsafe {
+                (self.f.get_window_property)(
+                    self.dpy, win, prop, 0, 65536, 0, req_type,
+                    &mut actual_type, &mut actual_fmt, &mut nitems, &mut bytes_after, &mut data,
+                )
+            };
+            if rc != 0 || data.is_null() || nitems == 0 {
+                if !data.is_null() {
+                    unsafe { (self.f.xfree)(data as *mut c_void) };
+                }
+                return None;
+            }
+            let unit = match actual_fmt {
+                8 => 1usize,
+                16 => 2usize,
+                32 => std::mem::size_of::<c_ulong>(),
+                _ => {
+                    unsafe { (self.f.xfree)(data as *mut c_void) };
+                    return None;
+                }
+            };
+            let len = (nitems as usize).saturating_mul(unit);
+            let out = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();
+            unsafe { (self.f.xfree)(data as *mut c_void) };
+            Some((actual_fmt, nitems as usize, out))
+        }
+
+        fn get_prop_ulongs(&self, win: Window, prop: Atom) -> Vec<c_ulong> {
+            let Some((32, n, bytes)) = self.get_prop_bytes(win, prop, 0 /* AnyPropertyType */) else {
+                return Vec::new();
+            };
+            let sz = std::mem::size_of::<c_ulong>();
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let mut arr = [0u8; std::mem::size_of::<c_ulong>()];
+                arr.copy_from_slice(&bytes[i * sz..(i + 1) * sz]);
+                out.push(c_ulong::from_ne_bytes(arr));
+            }
+            out
+        }
+
+        fn get_prop_string(&self, win: Window, prop: Atom) -> Option<String> {
+            let (8, _, bytes) = self.get_prop_bytes(win, prop, 0)? else { return None };
+            let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+            let s = String::from_utf8_lossy(&bytes[..end]).into_owned();
+            if s.is_empty() { None } else { Some(s) }
+        }
+
+        fn get_wm_class(&self, win: Window) -> Option<String> {
+            let prop = self.atom("WM_CLASS");
+            let (8, _, bytes) = self.get_prop_bytes(win, prop, 0)? else { return None };
+            let parts: Vec<&[u8]> = bytes.split(|&b| b == 0).filter(|s| !s.is_empty()).collect();
+            let chosen = parts.get(1).or_else(|| parts.first())?;
+            Some(String::from_utf8_lossy(chosen).into_owned())
+        }
+
+        fn screen_size(&self) -> (i32, i32) {
+            unsafe {
+                (
+                    (self.f.display_width)(self.dpy, self.screen),
+                    (self.f.display_height)(self.dpy, self.screen),
+                )
+            }
+        }
+
+        fn raw_displays(&self) -> Vec<(u64, bool, i32, i32, i32, i32)> {
+            if let (Some(get_m), Some(free_m)) = (self.f.rr_get_monitors, self.f.rr_free_monitors) {
+                let mut n: c_int = 0;
+                let mons = unsafe { get_m(self.dpy, self.root, 1, &mut n) };
+                if !mons.is_null() && n > 0 {
+                    let slice = unsafe { std::slice::from_raw_parts(mons, n as usize) };
+                    let any_primary = slice.iter().any(|m| m.primary != 0);
+                    let mut out = Vec::with_capacity(slice.len());
+                    for (idx, m) in slice.iter().enumerate() {
+                        out.push((
+                            (idx + 1) as u64,
+                            m.primary != 0 || (!any_primary && idx == 0),
+                            m.x,
+                            m.y,
+                            m.width,
+                            m.height,
+                        ));
+                    }
+                    unsafe { free_m(mons) };
+                    return out;
+                }
+                if !mons.is_null() {
+                    unsafe { free_m(mons) };
+                }
+            }
+            let (sw, sh) = self.screen_size();
+            vec![(1, true, 0, 0, sw, sh)]
+        }
+
+        fn raw_windows(&self) -> Vec<(Window, i64, String, String, i32, i32, i32, i32)> {
+            let a_client_list = self.atom("_NET_CLIENT_LIST");
+            let a_wm_name = self.atom("_NET_WM_NAME");
+            let a_legacy_name = self.atom("WM_NAME");
+            let a_wm_pid = self.atom("_NET_WM_PID");
+
+            let mut wids = self.get_prop_ulongs(self.root, a_client_list);
+            if wids.is_empty() {
+                // Fallback for WMs without EWMH _NET_CLIENT_LIST (e.g. Xvfb without WM or rootless XWayland/WSLg).
+                // Walk root children and 1 level of WM reparent frames.
+                let mut stack = vec![(self.root, 0u8)];
+                while let Some((parent, depth)) = stack.pop() {
+                    let mut r: Window = 0;
+                    let mut p: Window = 0;
+                    let mut children: *mut Window = std::ptr::null_mut();
+                    let mut nchildren: c_uint = 0;
+                    if unsafe { (self.f.query_tree)(self.dpy, parent, &mut r, &mut p, &mut children, &mut nchildren) } != 0
+                        && !children.is_null()
+                    {
+                        let slice = unsafe { std::slice::from_raw_parts(children, nchildren as usize) };
+                        for &c in slice {
+                            wids.push(c);
+                            if depth < 2 {
+                                stack.push((c, depth + 1));
+                            }
+                        }
+                        unsafe { (self.f.xfree)(children as *mut c_void) };
+                    }
+                }
+            }
+
+            let mut out = Vec::new();
+            let mut seen = Vec::new();
+            for wid in wids {
+                if wid == 0 || seen.contains(&wid) {
+                    continue;
+                }
+                seen.push(wid);
+                let mut attr: XWindowAttributes = unsafe { std::mem::zeroed() };
+                if unsafe { (self.f.get_window_attributes)(self.dpy, wid, &mut attr) } == 0 {
+                    continue;
+                }
+                if attr.map_state != 2 || attr.width < 10 || attr.height < 10 {
+                    continue;
+                }
+                let mut rx: c_int = attr.x;
+                let mut ry: c_int = attr.y;
+                let mut child: Window = 0;
+                unsafe {
+                    (self.f.translate_coords)(self.dpy, wid, self.root, 0, 0, &mut rx, &mut ry, &mut child);
+                }
+                let title = self
+                    .get_prop_string(wid, a_wm_name)
+                    .or_else(|| self.get_prop_string(wid, a_legacy_name))
+                    .unwrap_or_default();
+                let pid = self
+                    .get_prop_ulongs(wid, a_wm_pid)
+                    .first()
+                    .copied()
+                    .unwrap_or(0) as i64;
+                let app = self
+                    .get_wm_class(wid)
+                    .or_else(|| {
+                        if pid > 0 {
+                            std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                                .ok()
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_default();
+                if title.is_empty() && app.is_empty() {
+                    continue;
+                }
+                out.push((wid, pid, app, title, rx, ry, attr.width, attr.height));
+            }
+            out
+        }
+
+        fn find_window(&self, query: &str) -> Result<(Window, String, i32, i32, i32, i32), String> {
+            let wins = self.raw_windows();
+            // Match exact numeric window_id (decimal or 0x hex) first
+            let parsed_id = if let Some(hex) = query.strip_prefix("0x").or_else(|| query.strip_prefix("0X")) {
+                u64::from_str_radix(hex, 16).ok()
+            } else {
+                query.parse::<u64>().ok()
+            };
+            if let Some(id) = parsed_id {
+                if let Some(&(wid, _, ref app, _, x, y, w, h)) = wins.iter().find(|r| r.0 as u64 == id) {
+                    return Ok((wid, app.clone(), x, y, w, h));
+                }
+            }
+            let q = query.to_ascii_lowercase();
+            if let Some(&(wid, _, ref app, _, x, y, w, h)) = wins
+                .iter()
+                .find(|r| r.2.to_ascii_lowercase().contains(&q) || r.3.to_ascii_lowercase().contains(&q))
+            {
+                return Ok((wid, app.clone(), x, y, w, h));
+            }
+            Err(format!("no visible window matching '{query}'"))
+        }
+
+        fn capture_drawable_rgba(&self, drawable: Window, x: i32, y: i32, w: i32, h: i32, clamp_root: bool) -> Result<(u32, u32, Vec<u8>), String> {
+            let (x0, y0, cw, ch) = if clamp_root {
+                let (sw, sh) = self.screen_size();
+                // Clip the requested rectangle to the screen: a negative origin shrinks it, never shifts it.
+                let x0 = x.max(0);
+                let y0 = y.max(0);
+                let cw = x.saturating_add(w).min(sw) - x0;
+                let ch = y.saturating_add(h).min(sh) - y0;
+                if cw <= 0 || ch <= 0 {
+                    return Err(format!("capture region {x},{y},{w},{h} is outside screen {sw}x{sh}"));
+                }
+                (x0, y0, cw, ch)
+            } else {
+                if w <= 0 || h <= 0 {
+                    return Err("capture dimensions must be positive".to_string());
+                }
+                (x, y, w, h)
+            };
+            // AllPlanes = !0, ZPixmap = 2
+            let ximg = unsafe {
+                (self.f.get_image)(self.dpy, drawable, x0, y0, cw as c_uint, ch as c_uint, !0 as c_ulong, 2)
+            };
+            if ximg.is_null() {
+                return Err("XGetImage failed".to_string());
+            }
+            let img = unsafe { &*ximg };
+            let bpp = img.bits_per_pixel;
+            let bpl = img.bytes_per_line as usize;
+            let rm = img.red_mask as u32;
+            let gm = img.green_mask as u32;
+            let bm = img.blue_mask as u32;
+            let rs = rm.trailing_zeros();
+            let gs = gm.trailing_zeros();
+            let bs = bm.trailing_zeros();
+            let rmax = (rm >> rs).max(1);
+            let gmax = (gm >> gs).max(1);
+            let bmax = (bm >> bs).max(1);
+            let msb = img.byte_order != 0;
+
+            let mut rgba = vec![255u8; (cw as usize) * (ch as usize) * 4];
+            let bytes_per_px = (bpp / 8) as usize;
+            for row in 0..ch as usize {
+                let src_row = unsafe { std::slice::from_raw_parts(img.data.add(row * bpl), bpl) };
+                let dst_row = row * (cw as usize) * 4;
+                for col in 0..cw as usize {
+                    let o = col * bytes_per_px;
+                    let pix: u32 = match bytes_per_px {
+                        4 if o + 4 <= bpl => {
+                            let b = [src_row[o], src_row[o + 1], src_row[o + 2], src_row[o + 3]];
+                            if msb { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) }
+                        }
+                        3 if o + 3 <= bpl => {
+                            if msb {
+                                ((src_row[o] as u32) << 16) | ((src_row[o + 1] as u32) << 8) | src_row[o + 2] as u32
+                            } else {
+                                (src_row[o] as u32) | ((src_row[o + 1] as u32) << 8) | ((src_row[o + 2] as u32) << 16)
+                            }
+                        }
+                        2 if o + 2 <= bpl => {
+                            let b = [src_row[o], src_row[o + 1]];
+                            (if msb { u16::from_be_bytes(b) } else { u16::from_le_bytes(b) }) as u32
+                        }
+                        _ => 0,
+                    };
+                    let d = dst_row + col * 4;
+                    rgba[d] = if rmax == 255 { ((pix & rm) >> rs) as u8 } else { ((((pix & rm) >> rs) * 255) / rmax) as u8 };
+                    rgba[d + 1] = if gmax == 255 { ((pix & gm) >> gs) as u8 } else { ((((pix & gm) >> gs) * 255) / gmax) as u8 };
+                    rgba[d + 2] = if bmax == 255 { ((pix & bm) >> bs) as u8 } else { ((((pix & bm) >> bs) * 255) / bmax) as u8 };
+                    rgba[d + 3] = 255;
+                }
+            }
+            if let Some(destroy) = img.f_destroy_image {
+                unsafe { destroy(ximg) };
+            } else {
+                unsafe { (self.f.xfree)(ximg as *mut c_void) };
+            }
+            Ok((cw as u32, ch as u32, rgba))
+        }
+    }
+
+    impl Drop for XConn {
+        fn drop(&mut self) {
+            unsafe { (self.f.close_display)(self.dpy) };
+        }
+    }
+
+    pub fn displays() -> Result<Vec<Value>, String> {
+        match XConn::open() {
+            Ok(conn) => {
+                let list = conn
+                    .raw_displays()
+                    .into_iter()
+                    .map(|(id, is_main, x, y, w, h)| {
+                        Value::obj(vec![
+                            ("id", Value::uint(id)),
+                            ("is_main", Value::Bool(is_main)),
+                            ("x", Value::num(x as f64)),
+                            ("y", Value::num(y as f64)),
+                            ("width", Value::num(w as f64)),
+                            ("height", Value::num(h as f64)),
+                            ("pixel_width", Value::uint(w.max(0) as u64)),
+                            ("pixel_height", Value::uint(h.max(0) as u64)),
+                        ])
+                    })
+                    .collect();
+                Ok(list)
+            }
+            Err(xerr) => {
+                // Pure Wayland fallback via wlr-randr --json if available
+                if let Some(wr) = resolve_tool("wlr-randr") {
+                    if let Ok((0, stdout, _)) = run_cmd_capture(&wr, &["--json"]) {
+                        if let Ok(Value::Array(arr)) = crate::json::parse(&stdout) {
+                            let mut out = Vec::new();
+                            for (i, item) in arr.iter().enumerate() {
+                                let x = item.get("position").and_then(|p| p.get("x")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                let y = item.get("position").and_then(|p| p.get("y")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                let cur_mode = item.get("modes").and_then(|m| m.as_array()).and_then(|ms| {
+                                    ms.iter().find(|m| matches!(m.get("current"), Some(Value::Bool(true))))
+                                });
+                                let w = cur_mode.and_then(|m| m.get("width")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                let h = cur_mode.and_then(|m| m.get("height")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                out.push(Value::obj(vec![
+                                    ("id", Value::uint((i + 1) as u64)),
+                                    ("is_main", Value::Bool(i == 0)),
+                                    ("x", Value::num(x)),
+                                    ("y", Value::num(y)),
+                                    ("width", Value::num(w)),
+                                    ("height", Value::num(h)),
+                                    ("pixel_width", Value::uint(w.max(0.0) as u64)),
+                                    ("pixel_height", Value::uint(h.max(0.0) as u64)),
+                                ]));
+                            }
+                            return Ok(out);
+                        }
+                    }
+                }
+                Err(format!("{xerr}"))
+            }
+        }
+    }
+
+    pub fn windows(filter_app: Option<&str>) -> Result<Vec<Value>, String> {
+        let conn = XConn::open()?;
+        let filter_lc = filter_app.map(|s| s.to_ascii_lowercase());
+        let mut out = Vec::new();
+        for (wid, pid, app, title, x, y, w, h) in conn.raw_windows() {
+            if let Some(ref fl) = filter_lc {
+                if !app.to_ascii_lowercase().contains(fl)
+                    && !title.to_ascii_lowercase().contains(fl)
+                    && wid.to_string() != *fl
+                {
+                    continue;
+                }
+            }
+            out.push(Value::obj(vec![
+                ("window_id", Value::int(wid as i64)),
+                ("pid", Value::int(pid)),
+                ("app", Value::str_val(app)),
+                ("title", Value::str_val(title)),
+                ("x", Value::num(x as f64)),
+                ("y", Value::num(y as f64)),
+                ("width", Value::num(w as f64)),
+                ("height", Value::num(h as f64)),
+            ]));
+        }
+        Ok(out)
+    }
+
+    pub fn focus(query: &str) -> Result<(u64, String), String> {
+        let conn = XConn::open()?;
+        let (wid, app, ..) = conn.find_window(query)?;
+        let a_active = conn.atom("_NET_ACTIVE_WINDOW");
+        let mut ev: XClientMessageEvent = unsafe { std::mem::zeroed() };
+        ev.kind = 33; // ClientMessage
+        ev.send_event = 1;
+        ev.display = conn.dpy;
+        ev.window = wid;
+        ev.message_type = a_active;
+        ev.format = 32;
+        ev.data = [1, 0, 0, 0, 0]; // source = application, timestamp = CurrentTime
+        let mask: c_long = (1 << 20) | (1 << 19); // SubstructureRedirectMask | SubstructureNotifyMask
+        unsafe {
+            (conn.f.send_event)(conn.dpy, conn.root, 0, mask, (&mut ev as *mut XClientMessageEvent).cast());
+            (conn.f.raise_window)(conn.dpy, wid);
+            (conn.f.set_input_focus)(conn.dpy, wid, 1 /* RevertToPointerRoot */, 0);
+            (conn.f.flush)(conn.dpy);
+            (conn.f.sync)(conn.dpy, 0);
+        }
+        Ok((wid as u64, app))
+    }
+
+    pub fn move_window(query: &str, x: i32, y: i32, w: i32, h: i32) -> Result<(u64, String), String> {
+        if w <= 0 || h <= 0 {
+            return Err("window width and height must be positive".to_string());
+        }
+        let conn = XConn::open()?;
+        let (wid, app, ..) = conn.find_window(query)?;
+        unsafe {
+            (conn.f.move_resize_window)(conn.dpy, wid, x, y, w as c_uint, h as c_uint);
+            (conn.f.flush)(conn.dpy);
+            (conn.f.sync)(conn.dpy, 0);
+        }
+        Ok((wid as u64, app))
+    }
+
+    pub fn capture(
+        display_opt: Option<&str>,
+        window_opt: Option<&str>,
+        box_opt: Option<&str>,
+        out_path: &str,
+    ) -> Result<(), String> {
+        let mut x11_err: Option<String> = None;
+        if let Ok(conn) = XConn::open() {
+            let res = if let Some(b) = box_opt {
+                let p: Vec<i32> = b
+                    .split(',')
+                    .map(|s| s.trim().parse::<i32>().map_err(|_| format!("invalid box coord '{s}'")))
+                    .collect::<Result<_, _>>()?;
+                if p.len() != 4 || p[2] <= 0 || p[3] <= 0 {
+                    return Err("expected --box x,y,w,h with positive w,h".to_string());
+                }
+                conn.capture_drawable_rgba(conn.root, p[0], p[1], p[2], p[3], true)
+            } else if let Some(warg) = window_opt {
+                let (wid, _, wx, wy, ww, wh) = conn.find_window(warg)?;
+                conn.capture_drawable_rgba(wid, 0, 0, ww, wh, false)
+                    .or_else(|_| conn.capture_drawable_rgba(conn.root, wx, wy, ww, wh, true))
+            } else if let Some(darg) = display_opt {
+                let idx: u64 = darg.parse().map_err(|_| format!("invalid display '{darg}'"))?;
+                let disps = conn.raw_displays();
+                let d = disps
+                    .iter()
+                    .find(|d| d.0 == idx)
+                    .or_else(|| disps.get(idx.saturating_sub(1) as usize))
+                    .ok_or_else(|| format!("display {darg} not found"))?;
+                conn.capture_drawable_rgba(conn.root, d.2, d.3, d.4, d.5, true)
+            } else {
+                let (sw, sh) = conn.screen_size();
+                conn.capture_drawable_rgba(conn.root, 0, 0, sw, sh, true)
+            };
+            match res {
+                Ok((cw, ch, rgba)) => return crate::img::save_rgba_path(cw, ch, rgba, out_path),
+                Err(e) => {
+                    if crate::cli::env_var("WAYLAND_DISPLAY").is_none() {
+                        return Err(e);
+                    }
+                    x11_err = Some(e);
+                }
+            }
+        }
+
+        // Pure Wayland fallback: grim
+        if let Some(grim) = resolve_tool("grim") {
+            let mut gargs: Vec<String> = Vec::new();
+            if let Some(b) = box_opt {
+                let p: Vec<i32> = b
+                    .split(',')
+                    .map(|s| s.trim().parse::<i32>().map_err(|_| format!("invalid box coord '{s}'")))
+                    .collect::<Result<_, _>>()?;
+                if p.len() != 4 || p[2] <= 0 || p[3] <= 0 {
+                    return Err("expected --box x,y,w,h with positive w,h".to_string());
+                }
+                gargs.push("-g".into());
+                gargs.push(format!("{},{} {}x{}", p[0], p[1], p[2], p[3]));
+            } else if let Some(d) = display_opt {
+                gargs.push("-o".into());
+                gargs.push(d.to_string());
+            }
+            gargs.push(out_path.to_string());
+            let refs: Vec<&str> = gargs.iter().map(String::as_str).collect();
+            let (code, _, stderr) = run_cmd_capture(&grim, &refs)?;
+            if code != 0 {
+                return Err(format!("grim capture failed: {}", stderr.trim()));
+            }
+            return Ok(());
+        }
+
+        // Pure Wayland fallback: xdg-desktop-portal Screenshot via gdbus
+        if crate::cli::env_var("WAYLAND_DISPLAY").is_some() {
+            if let Some(gdbus) = resolve_tool("gdbus") {
+                let (code, stdout, _) = run_cmd_capture(
+                    &gdbus,
+                    &[
+                        "call", "--session",
+                        "--dest", "org.freedesktop.portal.Desktop",
+                        "--object-path", "/org/freedesktop/portal/desktop",
+                        "--method", "org.freedesktop.portal.Screenshot.Screenshot",
+                        "", "{'interactive': <false>}",
+                    ],
+                )?;
+                if code == 0 && stdout.contains("file://") {
+                    if let Some(rest) = stdout.split("file://").nth(1) {
+                        let uri_path = rest.split(['\'', '"', ',', ')', '}']).next().unwrap_or("");
+                        if !uri_path.is_empty() && std::path::Path::new(uri_path).is_file() {
+                            std::fs::copy(uri_path, out_path)
+                                .map_err(|e| format!("failed copying portal screenshot: {e}"))?;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+
+        let detail = x11_err.unwrap_or_else(|| "no X11 display (DISPLAY unset)".to_string());
+        Err(format!(
+            "screen capture failed: {detail} and no Wayland capture backend found; \
+             install grim (wlroots Wayland), xdg-desktop-portal, or run under X11/XWayland with libX11"
+        ))
+    }
+
+    pub fn record(out_path: &str, dur: &str, fps: &str, display_opt: Option<&str>) -> Result<(), String> {
+        // X11 / XWayland via ffmpeg x11grab
+        let x_display = display_opt
+            .filter(|d| d.starts_with(':'))
+            .map(String::from)
+            .or_else(|| crate::cli::env_var("DISPLAY"));
+
+        if let Some(disp) = x_display {
+            let ffmpeg = resolve_tool("ffmpeg")
+                .ok_or_else(|| "ffmpeg required for screen recording (run 'dakun env ensure ffmpeg')".to_string())?;
+            // Size the capture from the display we will actually grab, not from $DISPLAY.
+            let (x, y, w, h) = if let Ok(conn) = XConn::open_named(Some(&disp)) {
+                if let Some(darg) = display_opt.filter(|d| !d.starts_with(':')) {
+                    let idx: u64 = darg.parse().unwrap_or(1);
+                    let disps = conn.raw_displays();
+                    let d = disps.iter().find(|d| d.0 == idx).or_else(|| disps.first()).copied();
+                    d.map(|m| (m.2, m.3, m.4, m.5)).unwrap_or((0, 0, 1280, 720))
+                } else {
+                    let (sw, sh) = conn.screen_size();
+                    (0, 0, sw, sh)
+                }
+            } else {
+                (0, 0, 1280, 720)
+            };
+            // Ensure even dimensions for yuv420p
+            let ew = (w & !1).max(2);
+            let eh = (h & !1).max(2);
+            let vsize = format!("{ew}x{eh}");
+            let input = format!("{disp}+{x},{y}");
+            let (code, _, stderr) = run_cmd_capture(
+                &ffmpeg,
+                &[
+                    "-v", "error", "-y", "-f", "x11grab", "-framerate", fps,
+                    "-video_size", &vsize, "-i", &input, "-t", dur,
+                    "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p", out_path,
+                ],
+            )?;
+            if code != 0 {
+                return Err(format!("screen record failed: {}", stderr.trim()));
+            }
+            return Ok(());
+        }
+
+        // Pure Wayland fallback: wf-recorder
+        if let Some(wfr) = resolve_tool("wf-recorder") {
+            let secs: f64 = dur.parse::<f64>().unwrap_or(5.0).max(0.2);
+            let mut cmd = std::process::Command::new(&wfr);
+            cmd.args(["-f", out_path, "-r", fps])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped());
+            let child = cmd.spawn().map_err(|e| format!("failed spawning wf-recorder: {e}"))?;
+            std::thread::sleep(std::time::Duration::from_secs_f64(secs));
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            unsafe { kill(child.id() as i32, 2 /* SIGINT */) };
+            let out = child.wait_with_output().map_err(|e| format!("wf-recorder wait failed: {e}"))?;
+            if !std::path::Path::new(out_path).is_file() {
+                return Err(format!(
+                    "wf-recorder failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            return Ok(());
+        }
+
+        Err(
+            "screen record failed: no X11 display (DISPLAY unset) and wf-recorder not found; \
+             install ffmpeg (for X11/XWayland) or wf-recorder (for Wayland)"
+                .to_string(),
+        )
+    }
+}
+
 fn cmd_displays(args: &Args) -> Result<(), String> {
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    return Err("display listing is supported on macOS and Windows".to_string());
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    return Err("display listing is not supported on this OS".to_string());
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     {
         #[cfg(target_os = "macos")]
         let list = mac_cg::displays();
         #[cfg(target_os = "windows")]
         let list = win_api::displays();
+        #[cfg(target_os = "linux")]
+        let list = linux_x11::displays()?;
         print_json(
             &Value::obj(vec![
                 ("count", Value::uint(list.len() as u64)),
@@ -578,15 +1402,17 @@ fn cmd_displays(args: &Args) -> Result<(), String> {
 }
 
 fn cmd_windows(args: &Args) -> Result<(), String> {
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    return Err("window listing is supported on macOS and Windows".to_string());
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    return Err("window listing is not supported on this OS".to_string());
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     {
         let filter = args.opt("app").or_else(|| args.pos(0));
         #[cfg(target_os = "macos")]
         let list = mac_cg::windows(filter);
         #[cfg(target_os = "windows")]
         let list = win_api::windows(filter);
+        #[cfg(target_os = "linux")]
+        let list = linux_x11::windows(filter)?;
         print_json(
             &Value::obj(vec![
                 ("count", Value::uint(list.len() as u64)),
@@ -627,8 +1453,21 @@ fn cmd_focus(args: &Args) -> Result<(), String> {
         );
         return Ok(());
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    Err("window focus is supported on macOS and Windows".to_string())
+    #[cfg(target_os = "linux")]
+    {
+        let (wid, matched_app) = linux_x11::focus(app)?;
+        print_json(
+            &Value::obj(vec![
+                ("ok", Value::Bool(true)),
+                ("app", Value::str_val(if matched_app.is_empty() { app.to_string() } else { matched_app })),
+                ("window_id", Value::int(wid as i64)),
+            ]),
+            !args.has("minify"),
+        );
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    Err("window focus is not supported on this OS".to_string())
 }
 
 fn cmd_move(args: &Args) -> Result<(), String> {
@@ -668,8 +1507,21 @@ fn cmd_move(args: &Args) -> Result<(), String> {
         );
         return Ok(());
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    Err("window move is supported on macOS and Windows".to_string())
+    #[cfg(target_os = "linux")]
+    {
+        let (wid, matched_app) = linux_x11::move_window(app, x, y, w, h)?;
+        print_json(
+            &Value::obj(vec![
+                ("ok", Value::Bool(true)),
+                ("app", Value::str_val(if matched_app.is_empty() { app.to_string() } else { matched_app })),
+                ("window_id", Value::int(wid as i64)),
+            ]),
+            !args.has("minify"),
+        );
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    Err("window move is not supported on this OS".to_string())
 }
 
 fn cmd_capture(args: &Args) -> Result<(), String> {
@@ -700,8 +1552,12 @@ fn cmd_capture(args: &Args) -> Result<(), String> {
         let rgba = win_api::capture(x, y, w, h)?;
         crate::img::save_rgba_png(w as u32, h as u32, &rgba, out_path)?;
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    return Err("screen capture is supported on macOS and Windows".to_string());
+    #[cfg(target_os = "linux")]
+    {
+        linux_x11::capture(args.opt("display"), args.opt("window"), args.opt("box"), out_path)?;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    return Err("screen capture is not supported on this OS".to_string());
     #[allow(unreachable_code)]
     let size = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
     print_json(
@@ -723,34 +1579,46 @@ fn cmd_record(args: &Args) -> Result<(), String> {
     let out_path = args.opt("out").ok_or_else(|| "missing --out <out.mp4>".to_string())?;
     let dur = args.opt("duration").unwrap_or("5");
     let fps = args.opt("fps").unwrap_or("30");
-    let ffmpeg = resolve_tool("ffmpeg")
-        .ok_or_else(|| "ffmpeg required for screen recording (run 'dakun env ensure ffmpeg')".to_string())?;
 
     #[cfg(target_os = "macos")]
-    let (code, _, stderr) = {
+    {
+        let ffmpeg = resolve_tool("ffmpeg")
+            .ok_or_else(|| "ffmpeg required for screen recording (run 'dakun env ensure ffmpeg')".to_string())?;
         let input = args.opt("display").unwrap_or("1:none");
-        run_cmd_capture(
+        let (code, _, stderr) = run_cmd_capture(
             &ffmpeg,
             &[
                 "-y", "-f", "avfoundation", "-framerate", fps, "-i", input,
                 "-t", dur, "-c:v", "libx264", "-pix_fmt", "yuv420p", out_path,
             ],
-        )?
-    };
-    #[cfg(target_os = "windows")]
-    let (code, _, stderr) = run_cmd_capture(
-        &ffmpeg,
-        &[
-            "-y", "-f", "gdigrab", "-framerate", fps, "-i", "desktop",
-            "-t", dur, "-c:v", "libx264", "-pix_fmt", "yuv420p", out_path,
-        ],
-    )?;
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let (code, _, stderr) = (1, String::new(), "unsupported OS for screen record".to_string());
-
-    if code != 0 {
-        return Err(format!("screen record failed: {}", stderr.trim()));
+        )?;
+        if code != 0 {
+            return Err(format!("screen record failed: {}", stderr.trim()));
+        }
     }
+    #[cfg(target_os = "windows")]
+    {
+        let ffmpeg = resolve_tool("ffmpeg")
+            .ok_or_else(|| "ffmpeg required for screen recording (run 'dakun env ensure ffmpeg')".to_string())?;
+        let (code, _, stderr) = run_cmd_capture(
+            &ffmpeg,
+            &[
+                "-y", "-f", "gdigrab", "-framerate", fps, "-i", "desktop",
+                "-t", dur, "-c:v", "libx264", "-pix_fmt", "yuv420p", out_path,
+            ],
+        )?;
+        if code != 0 {
+            return Err(format!("screen record failed: {}", stderr.trim()));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_x11::record(out_path, dur, fps, args.opt("display"))?;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    return Err("unsupported OS for screen record".to_string());
+
+    #[allow(unreachable_code)]
     let size = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
     print_json(
         &Value::obj(vec![
