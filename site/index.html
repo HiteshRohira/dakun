@@ -13,7 +13,7 @@
 <meta property="og:image" content="https://hiteshrohira.github.io/dakun/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="dakun: throwaway agent scripts, compiled. 346 KiB, 2.1 ms launch, 61 commands.">
+<meta property="og:image:alt" content="dakun: the toolkit your agents need. 346 KiB, 1.9 ms launch, 61 commands.">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2315130f'/%3E%3Cpath d='M9 8h6.5c5 0 8.5 3.2 8.5 8s-3.5 8-8.5 8H9z' fill='none' stroke='%23ff5a1f' stroke-width='3.4'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -396,9 +396,9 @@ footer a{color:var(--ink-2)}
     <div>
       <div class="eyebrow"><span class="dot"></span>Rust · JSON-first · macOS, Linux, Windows</div>
       <h1>
-        <span class="line"><span>Throwaway</span></span>
-        <span class="line"><span>agent scripts,</span></span>
-        <span class="line"><span><em>compiled.</em></span></span>
+        <span class="line"><span>The toolkit</span></span>
+        <span class="line"><span>your agents</span></span>
+        <span class="line"><span><em>need.</em></span></span>
       </h1>
       <p class="lede">
         Coding agents keep rewriting the same Python, PowerShell and AppleScript to free a port, diff a screenshot, probe a video or triage a build log.
@@ -435,7 +435,7 @@ footer a{color:var(--ink-2)}
         <small>macOS arm64 binary, links only libSystem</small>
       </div>
       <dl>
-        <dt>Cold launch</dt><dd><b>2.1 ms</b> mean, 100 runs</dd>
+        <dt>Cold launch</dt><dd><b>1.9 ms</b> mean, 100 runs</dd>
         <dt>Commands</dt><dd><b>61</b> in <code>dakun list</code></dd>
         <dt>Benchmarked</dt><dd><b>50</b> runs per command</dd>
         <dt>Output</dt><dd>JSON, exit 1 on failure</dd>
@@ -576,34 +576,34 @@ for pid in out:
         <div class="kicker">04 <i>/ measured</i></div>
         <h2>Faster than<br>starting Python.</h2>
       </div>
-      <p>No interpreter to boot and no modules to import. On the same machine, <code>python3 -c pass</code> takes 21.1 ms before doing any work. <code>dakun --version</code> takes 2.1 ms. Both are means of 100 runs timed with <code>dakun bench</code>.</p>
+      <p>No interpreter to boot and no modules to import. On the same machine, <code>python3 -c pass</code> takes 18.8 ms before doing any work. <code>dakun --version</code> takes 1.9 ms. Both are means of 100 runs timed with <code>dakun bench</code>.</p>
     </div>
     <div class="speed">
       <div class="reveal">
-        <div class="hero-num">2.1<span>ms</span></div>
+        <div class="hero-num">1.9<span>ms</span></div>
         <p class="hero-num-cap">Cold launch of <code>dakun --version</code> (v0.2.0): mean of 100 runs on an Apple M1 Pro.</p>
-        <div class="vs" role="img" aria-label="Launch time: dakun 2.1 ms, python3 21.1 ms">
-          <div class="me"><span>dakun</span><i style="width:10%"></i><b>2.1 ms</b></div>
-          <div><span>python3 -c pass</span><i style="width:100%"></i><b>21.1 ms</b></div>
+        <div class="vs" role="img" aria-label="Launch time: dakun 1.9 ms, python3 18.8 ms">
+          <div class="me"><span>dakun</span><i style="width:10.3%"></i><b>1.9 ms</b></div>
+          <div><span>python3 -c pass</span><i style="width:100%"></i><b>18.8 ms</b></div>
         </div>
       </div>
       <div class="chart reveal" id="chart">
         <h3>In-process commands · mean of 50 runs</h3>
-        <p class="sub">Milliseconds per call on local fixtures (v0.1.0). Each includes about 1 ms of spawn overhead from the Python timing harness.</p>
+        <p class="sub">Milliseconds per call on local fixtures (v0.2.0, Apple M1 Pro). Each includes about 1 ms of spawn overhead from the Python timing harness.</p>
         <ul class="bars" id="bars">
-          <li data-n="log" data-v="2.99"><span class="lbl">log</span><span class="track"><span class="bar" style="--w:49.83%"></span></span><span class="val">2.99</span></li>
-          <li data-n="img blank" data-v="3.07"><span class="lbl">img blank</span><span class="track"><span class="bar" style="--w:51.17%"></span></span><span class="val">3.07</span></li>
-          <li data-n="data calc" data-v="3.10"><span class="lbl">data calc</span><span class="track"><span class="bar" style="--w:51.67%"></span></span><span class="val">3.10</span></li>
-          <li data-n="net serve (until ready)" data-v="3.14"><span class="lbl">net serve (ready)</span><span class="track"><span class="bar" style="--w:52.33%"></span></span><span class="val">3.14</span></li>
-          <li data-n="data json" data-v="3.18"><span class="lbl">data json</span><span class="track"><span class="bar" style="--w:53%"></span></span><span class="val">3.18</span></li>
-          <li data-n="img info" data-v="3.22"><span class="lbl">img info</span><span class="track"><span class="bar" style="--w:53.67%"></span></span><span class="val">3.22</span></li>
-          <li data-n="sys info" data-v="3.38"><span class="lbl">sys info</span><span class="track"><span class="bar" style="--w:56.33%"></span></span><span class="val">3.38</span></li>
-          <li data-n="img resize" data-v="3.49"><span class="lbl">img resize</span><span class="track"><span class="bar" style="--w:58.17%"></span></span><span class="val">3.49</span></li>
-          <li data-n="net fetch (local server)" data-v="3.80"><span class="lbl">net fetch (local)</span><span class="track"><span class="bar" style="--w:63.33%"></span></span><span class="val">3.80</span></li>
-          <li data-n="bin hash" data-v="4.05"><span class="lbl">bin hash</span><span class="track"><span class="bar" style="--w:67.5%"></span></span><span class="val">4.05</span></li>
-          <li data-n="img grid" data-v="4.56"><span class="lbl">img grid</span><span class="track"><span class="bar" style="--w:76%"></span></span><span class="val">4.56</span></li>
-          <li data-n="run" data-v="4.86"><span class="lbl">run</span><span class="track"><span class="bar" style="--w:81%"></span></span><span class="val">4.86</span></li>
-          <li data-n="bin info (1.1 MB file)" data-v="5.80"><span class="lbl">bin info (1.1 MB)</span><span class="track"><span class="bar" style="--w:96.67%"></span></span><span class="val">5.80</span></li>
+          <li data-n="net serve (until ready)" data-v="2.68"><span class="lbl">net serve (ready)</span><span class="track"><span class="bar" style="--w:44.67%"></span></span><span class="val">2.68</span></li>
+          <li data-n="sys info" data-v="2.85"><span class="lbl">sys info</span><span class="track"><span class="bar" style="--w:47.57%"></span></span><span class="val">2.85</span></li>
+          <li data-n="data calc" data-v="2.88"><span class="lbl">data calc</span><span class="track"><span class="bar" style="--w:48.03%"></span></span><span class="val">2.88</span></li>
+          <li data-n="img blank" data-v="3.11"><span class="lbl">img blank</span><span class="track"><span class="bar" style="--w:51.85%"></span></span><span class="val">3.11</span></li>
+          <li data-n="log" data-v="3.15"><span class="lbl">log</span><span class="track"><span class="bar" style="--w:52.47%"></span></span><span class="val">3.15</span></li>
+          <li data-n="img info" data-v="3.30"><span class="lbl">img info</span><span class="track"><span class="bar" style="--w:55.02%"></span></span><span class="val">3.30</span></li>
+          <li data-n="data json" data-v="3.35"><span class="lbl">data json</span><span class="track"><span class="bar" style="--w:55.90%"></span></span><span class="val">3.35</span></li>
+          <li data-n="net fetch (local server)" data-v="3.60"><span class="lbl">net fetch (local)</span><span class="track"><span class="bar" style="--w:59.95%"></span></span><span class="val">3.60</span></li>
+          <li data-n="bin hash" data-v="3.61"><span class="lbl">bin hash</span><span class="track"><span class="bar" style="--w:60.12%"></span></span><span class="val">3.61</span></li>
+          <li data-n="img resize" data-v="3.75"><span class="lbl">img resize</span><span class="track"><span class="bar" style="--w:62.48%"></span></span><span class="val">3.75</span></li>
+          <li data-n="img grid" data-v="4.19"><span class="lbl">img grid</span><span class="track"><span class="bar" style="--w:69.88%"></span></span><span class="val">4.19</span></li>
+          <li data-n="run" data-v="4.66"><span class="lbl">run</span><span class="track"><span class="bar" style="--w:77.67%"></span></span><span class="val">4.66</span></li>
+          <li data-n="bin info (1.1 MB file)" data-v="5.00"><span class="lbl">bin info (1.1 MB)</span><span class="track"><span class="bar" style="--w:83.27%"></span></span><span class="val">5.00</span></li>
         </ul>
         <div class="axis" aria-hidden="true"><span class="a0"></span><div><span style="left:0">0</span><span style="left:33.333%">2</span><span style="left:66.667%">4</span><span style="left:100%">6&nbsp;ms</span></div><span></span></div>
         <div class="tip" id="tip" aria-hidden="true"></div>
@@ -611,7 +611,7 @@ for pid in out:
           <summary>Show as table</summary>
           <table id="barsTable"><thead><tr><th>Command</th><th>Mean (ms)</th></tr></thead><tbody></tbody></table>
         </details>
-        <p class="fn">Commands that wrap an external tool run at that tool's speed, from 7.3 ms (<code>data sqlite</code>, via sqlite3) to 192 ms (<code>img raster</code>, via Quick Look). Every command with p50, p95 and max: <a href="https://github.com/HiteshRohira/dakun/blob/main/docs/PERFORMANCE.md">PERFORMANCE.md</a>.</p>
+        <p class="fn">Commands that wrap an external tool run at that tool's speed, from 7.0 ms (<code>data sqlite</code>, via sqlite3) to 196 ms (<code>img raster</code>, via Quick Look). Every command with p50, p95 and max: <a href="https://github.com/HiteshRohira/dakun/blob/main/docs/PERFORMANCE.md">PERFORMANCE.md</a>.</p>
       </div>
     </div>
   </div>

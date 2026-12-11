@@ -464,6 +464,16 @@ def main():
     sign_target = r"C:\Windows\System32\notepad.exe" if IS_WIN else "/bin/ls"
     add("bin", "bin sign", "bin sign", [b, "bin", "sign", sign_target, "--minify"])
 
+    # script (4)
+    os.environ["DAKUN_SCRIPTS_DIR"] = str(SCRATCH / "bench_scripts")
+    script_lang, script_body = ("cmd", '@echo {"ok":true}') if IS_WIN else ("sh", 'echo \'{"ok":true}\'')
+    subprocess.run([b, "script", "save", "bench", "--lang", script_lang, "--body", script_body, "--force"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    add("script", "script save", "script save", [b, "script", "save", "bench_save", "--lang", script_lang, "--body", script_body, "--force", "--minify"])
+    add("script", "script list", "script list", [b, "script", "list", "--minify"])
+    add("script", "script show", "script show", [b, "script", "show", "bench", "--minify"])
+    add("script", "script run", "script run", [b, "script", "run", "bench", "--minify"])
+
     # env (6)
     add("env", "env list", "env list", [b, "env", "list", "--minify"])
     add("env", "env which", "env which", [b, "env", "which", "git", "--minify"])

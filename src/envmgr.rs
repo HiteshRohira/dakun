@@ -238,9 +238,21 @@ fn find_exe_recursive(dir: &Path, names: &[String], depth: usize) -> Option<Path
     None
 }
 
-/// Batch-resolve a list of tools scanning each PATH/cache directory once (avoids ~1,000+ stat calls on Windows).
-/// Within each directory, ranks `.exe`, then `.cmd`, then `.bat`, then the bare name — matching `resolve_tool_with_path`.
+/// Batch-resolve a list of tools. On Windows, listing each PATH directory once beats ~1,000+ stat calls
+/// across `.exe`/`.cmd`/`.bat` candidates. Elsewhere a direct stat per tool and directory is cheaper than
+/// listing large directories such as `/usr/bin` and Homebrew's `bin` on every call.
 fn resolve_many_tools(tools: &[&str], path_var: Option<&str>) -> Vec<Option<String>> {
+    if cfg!(target_os = "windows") {
+        scan_many_tools(tools, path_var)
+    } else {
+        tools.iter().map(|t| resolve_tool_with_path(t, path_var, false)).collect()
+    }
+}
+
+/// Resolve tools by scanning each PATH/cache directory once.
+/// Within each directory, ranks `.exe`, then `.cmd`, then `.bat`, then the bare name — matching `resolve_tool_with_path`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn scan_many_tools(tools: &[&str], path_var: Option<&str>) -> Vec<Option<String>> {
     let mut results: Vec<Option<String>> = vec![None; tools.len()];
     let mut remaining = tools.len();
 
@@ -868,7 +880,7 @@ mod tests {
         }
 
         let pv = dir.to_string_lossy().into_owned();
-        let many = resolve_many_tools(&["x", "y", "z"], Some(&pv));
+        let many = scan_many_tools(&["x", "y", "z"], Some(&pv));
         let wx = resolve_tool_with_path("x", Some(&pv), false);
         let wy = resolve_tool_with_path("y", Some(&pv), false);
         let wz = resolve_tool_with_path("z", Some(&pv), false);
