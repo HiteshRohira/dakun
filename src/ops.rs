@@ -187,7 +187,9 @@ pub fn cmd_run(raw: &[String]) -> Result<(), String> {
 
     // Mode A: Managed background server + readiness poll + --then test command + teardown
     if let Some(wait_target) = args.opt("wait") {
-        let mut server = start_child(cmd_slice, true, None)?;
+        #[cfg(unix)]
+        let _sig_guard = SignalGuard::install();
+        let mut server = start_child(cmd_slice, true, None, true)?;
         #[cfg(unix)]
         let srv_pid = server.pid as u32;
         #[cfg(target_os = "windows")]
@@ -212,6 +214,10 @@ pub fn cmd_run(raw: &[String]) -> Result<(), String> {
                 tc.stdout(Stdio::piped()).stderr(Stdio::piped());
                 tc.spawn().map_err(|e| format!("failed spawning --then: {e}"))?
             };
+            #[cfg(unix)]
+            let (code, timed_out, stdout, stderr) =
+                wait_with_timeout_unix(child, timeout_sec, Some(&mut server))?;
+            #[cfg(not(unix))]
             let (code, timed_out, stdout, stderr) = wait_with_timeout(child, timeout_sec)?;
             Some((code, timed_out, stdout, stderr))
         } else {
@@ -256,7 +262,7 @@ pub fn cmd_run(raw: &[String]) -> Result<(), String> {
     }
 
     // Mode B: Simple command with guaranteed hard timeout
-    let outcome = run_with_timeout(cmd_slice, timeout_sec, None, &[])?;
+    let outcome = run_with_timeout(cmd_slice, timeout_sec, None, &[], true)?;
     print_run_outcome(None, &outcome, timeout_sec, None, !args.has("minify"))
 }
 
@@ -270,11 +276,16 @@ pub struct RunOutcome {
 
 #[inline(never)]
 fn run_err_msg(prefix: &str, timed_out: bool, timeout_sec: u64, code: i32) -> String {
+    let mut s = String::from(prefix);
     if timed_out {
-        format!("{prefix} timed out after {timeout_sec}s")
+        s.push_str(" timed out after ");
+        s.push_str(&timeout_sec.to_string());
+        s.push('s');
     } else {
-        format!("{prefix} exited with code {code}")
+        s.push_str(" exited with code ");
+        s.push_str(&code.to_string());
     }
+    s
 }
 
 #[inline(never)]
@@ -286,25 +297,28 @@ pub fn print_run_outcome(
     pretty: bool,
 ) -> Result<(), String> {
     let failed = outcome.timed_out || outcome.exit_code != 0;
-    let mut pairs = vec![
-        ("ok", Value::Bool(!failed)),
-        ("exit_code", Value::int(outcome.exit_code as i64)),
-        ("timed_out", Value::Bool(outcome.timed_out)),
-        ("elapsed_ms", Value::num(outcome.elapsed_ms)),
-        ("stdout", Value::String(trim_output(&outcome.stdout, 6000))),
-        ("stderr", Value::String(trim_output(&outcome.stderr, 4000))),
-    ];
+    let mut pairs = Vec::with_capacity(9);
+    pairs.push(("ok", Value::Bool(!failed)));
     if let Some(name) = script_name {
-        pairs.insert(1, ("script", Value::str_val(name)));
+        pairs.push(("script", Value::str_val(name)));
     }
+    pairs.push(("exit_code", Value::int(outcome.exit_code as i64)));
+    pairs.push(("timed_out", Value::Bool(outcome.timed_out)));
+    pairs.push(("elapsed_ms", Value::num(outcome.elapsed_ms)));
+    pairs.push(("stdout", Value::String(trim_output(&outcome.stdout, 6000))));
+    pairs.push(("stderr", Value::String(trim_output(&outcome.stderr, 4000))));
     if let Some(res) = result {
         pairs.push(("result", res));
     }
     if failed {
-        let who = match script_name {
-            Some(n) => format!("script '{n}'"),
-            None => "command".to_string(),
-        };
+        let mut who = String::new();
+        if let Some(n) = script_name {
+            who.push_str("script '");
+            who.push_str(n);
+            who.push('\'');
+        } else {
+            who.push_str("command");
+        }
         pairs.push((
             "error",
             Value::String(run_err_msg(&who, outcome.timed_out, timeout_sec, outcome.exit_code)),
@@ -322,7 +336,10 @@ pub fn run_with_timeout(
     timeout_sec: u64,
     cwd: Option<&str>,
     extra_env: &[(String, String)],
+    allow_shell: bool,
 ) -> Result<RunOutcome, String> {
+    #[cfg(unix)]
+    let _sig_guard = SignalGuard::install();
     #[cfg(unix)]
     let orig_cwd = if let Some(dir) = cwd {
         let prev = std::env::current_dir().ok();
@@ -345,7 +362,7 @@ pub fn run_with_timeout(
     }
 
     let t0 = Instant::now();
-    let child_res = start_child(cmd_slice, false, cwd);
+    let child_res = start_child(cmd_slice, false, cwd, allow_shell);
 
     #[cfg(unix)]
     if let Some(prev) = orig_cwd {
@@ -356,6 +373,9 @@ pub fn run_with_timeout(
     }
 
     let child = child_res?;
+    #[cfg(unix)]
+    let (exit_code, timed_out, stdout, stderr) = wait_with_timeout_unix(child, timeout_sec, None)?;
+    #[cfg(not(unix))]
     let (exit_code, timed_out, stdout, stderr) = wait_with_timeout(child, timeout_sec)?;
     let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
     Ok(RunOutcome {
@@ -399,8 +419,13 @@ fn set_env_var(k: &str, v: Option<&str>) {
 }
 
 #[cfg(unix)]
-fn start_child(cmd_slice: &[String], silence_stdio: bool, _cwd: Option<&str>) -> Result<crate::cli::UnixChild, String> {
-    if cmd_slice.len() == 1 && cmd_slice[0].contains(' ') {
+fn start_child(
+    cmd_slice: &[String],
+    silence_stdio: bool,
+    _cwd: Option<&str>,
+    allow_shell: bool,
+) -> Result<crate::cli::UnixChild, String> {
+    if allow_shell && cmd_slice.len() == 1 && cmd_slice[0].contains(' ') {
         crate::cli::UnixChild::spawn_pgrp("/bin/sh", &["-c", &cmd_slice[0]], !silence_stdio)
     } else {
         let refs: Vec<&str> = cmd_slice[1..].iter().map(|s| s.as_str()).collect();
@@ -409,8 +434,13 @@ fn start_child(cmd_slice: &[String], silence_stdio: bool, _cwd: Option<&str>) ->
 }
 
 #[cfg(target_os = "windows")]
-fn start_child(cmd_slice: &[String], silence_stdio: bool, cwd: Option<&str>) -> Result<crate::winapi::WinChild, String> {
-    if cmd_slice.len() == 1 && cmd_slice[0].contains(' ') {
+fn start_child(
+    cmd_slice: &[String],
+    silence_stdio: bool,
+    cwd: Option<&str>,
+    allow_shell: bool,
+) -> Result<crate::winapi::WinChild, String> {
+    if allow_shell && cmd_slice.len() == 1 && cmd_slice[0].contains(' ') {
         crate::winapi::WinChild::spawn_shell_in_dir(&cmd_slice[0], !silence_stdio, cwd)
     } else {
         let refs: Vec<&str> = cmd_slice[1..].iter().map(|s| s.as_str()).collect();
@@ -419,8 +449,13 @@ fn start_child(cmd_slice: &[String], silence_stdio: bool, cwd: Option<&str>) -> 
 }
 
 #[cfg(not(any(unix, target_os = "windows")))]
-fn start_child(cmd_slice: &[String], silence_stdio: bool, cwd: Option<&str>) -> Result<Child, String> {
-    let mut cmd = if cmd_slice.len() == 1 && cmd_slice[0].contains(' ') {
+fn start_child(
+    cmd_slice: &[String],
+    silence_stdio: bool,
+    cwd: Option<&str>,
+    allow_shell: bool,
+) -> Result<Child, String> {
+    let mut cmd = if allow_shell && cmd_slice.len() == 1 && cmd_slice[0].contains(' ') {
         spawn_shell(&cmd_slice[0])
     } else {
         let mut c = Command::new(&cmd_slice[0]);
@@ -440,10 +475,62 @@ fn start_child(cmd_slice: &[String], silence_stdio: bool, cwd: Option<&str>) -> 
 }
 
 #[cfg(unix)]
+static CAUGHT_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+#[cfg(unix)]
+extern "C" fn record_signal(sig: i32) {
+    CAUGHT_SIGNAL.store(sig, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+struct SignalGuard {
+    prev: [(i32, usize); 3],
+}
+
+#[cfg(unix)]
+impl SignalGuard {
+    fn install() -> Self {
+        unsafe extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+        }
+        CAUGHT_SIGNAL.store(0, std::sync::atomic::Ordering::SeqCst);
+        let h = record_signal as *const () as usize;
+        let mut prev = [(1, 0), (2, 0), (15, 0)]; // SIGHUP, SIGINT, SIGTERM
+        for slot in &mut prev {
+            slot.1 = unsafe { signal(slot.0, h) };
+        }
+        Self { prev }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SignalGuard {
+    fn drop(&mut self) {
+        unsafe extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+        }
+        for &(sig, old) in &self.prev {
+            if old != usize::MAX {
+                unsafe { signal(sig, old) };
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn caught_signal() -> i32 {
+    CAUGHT_SIGNAL.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(unix)]
 fn wait_until_ready_or_exit(target: &str, timeout_sec: u64, server: &mut crate::cli::UnixChild) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(timeout_sec.max(1));
     let mut sleep_ms = 20u64;
     loop {
+        let sig = caught_signal();
+        if sig != 0 {
+            terminate_on_signal(sig, server, None);
+        }
         if let Some(code) = server.try_wait() {
             return Err(format!(
                 "server exited prematurely (code {code}) before '{target}' became ready"
@@ -504,16 +591,28 @@ fn wait_until_ready_or_exit(target: &str, timeout_sec: u64, server: &mut Child) 
 }
 
 #[cfg(unix)]
-fn wait_with_timeout(mut child: crate::cli::UnixChild, timeout_sec: u64) -> Result<(i32, bool, String, String), String> {
+fn wait_with_timeout_unix(
+    mut child: crate::cli::UnixChild,
+    timeout_sec: u64,
+    extra_server: Option<&mut crate::cli::UnixChild>,
+) -> Result<(i32, bool, String, String), String> {
     let deadline = Instant::now() + Duration::from_secs(timeout_sec.max(1));
     let mut out_bytes = Vec::new();
     let mut err_bytes = Vec::new();
 
     loop {
+        let sig = caught_signal();
+        if sig != 0 {
+            terminate_on_signal(sig, &mut child, extra_server);
+        }
         if child.stdout_fd >= 0 || child.stderr_fd >= 0 {
             let rem = deadline.saturating_duration_since(Instant::now());
             let wait_ms = rem.as_millis().min(20) as i32;
             crate::cli::unix_drain_pipes(&mut child.stdout_fd, &mut child.stderr_fd, wait_ms, &mut out_bytes, &mut err_bytes);
+        }
+        let sig = caught_signal();
+        if sig != 0 {
+            terminate_on_signal(sig, &mut child, extra_server);
         }
 
         if let Some(code) = child.try_wait() {
@@ -608,14 +707,147 @@ fn wait_with_timeout(mut child: Child, timeout_sec: u64) -> Result<(i32, bool, S
 }
 
 #[cfg(unix)]
-fn kill_child(child: &mut crate::cli::UnixChild) {
+fn collect_descendants(root_pid: i32) -> Vec<i32> {
+    let mut out = Vec::new();
+    let mut queue = vec![root_pid];
+    let mut idx = 0;
+
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn proc_listchildpids(ppid: i32, buffer: *mut std::ffi::c_void, buffersize: i32) -> i32;
+        }
+        let mut buf = vec![0i32; 4096];
+        while idx < queue.len() {
+            let p = queue[idx];
+            idx += 1;
+            let n = unsafe { proc_listchildpids(p, buf.as_mut_ptr().cast(), (buf.len() * 4) as i32) };
+            for &c in &buf[..(n.max(0) as usize).min(buf.len())] {
+                if c > 0 && c != root_pid && !out.contains(&c) {
+                    out.push(c);
+                    queue.push(c);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut pairs: Vec<(i32, i32)> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir("/proc") {
+            for ent in rd.flatten() {
+                let Ok(pid) = ent.file_name().to_string_lossy().parse::<i32>() else {
+                    continue;
+                };
+                let Ok(stat) = std::fs::read_to_string(ent.path().join("stat")) else {
+                    continue;
+                };
+                let Some(rp) = stat.rfind(')') else {
+                    continue;
+                };
+                let mut it = stat[rp + 1..].split_ascii_whitespace();
+                let _state = it.next();
+                if let Some(Ok(ppid)) = it.next().map(|s| s.parse::<i32>()) {
+                    pairs.push((pid, ppid));
+                }
+            }
+        }
+        while idx < queue.len() {
+            let p = queue[idx];
+            idx += 1;
+            for &(pid, ppid) in &pairs {
+                if ppid == p && pid != root_pid && !out.contains(&pid) {
+                    out.push(pid);
+                    queue.push(pid);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        if let Ok((_, stdout, _)) = crate::cli::run_cmd_capture("ps", &["-axo", "pid=,ppid="]) {
+            let pairs: Vec<(i32, i32)> = stdout
+                .lines()
+                .filter_map(|l| {
+                    let mut it = l.split_ascii_whitespace();
+                    Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+                })
+                .collect();
+            while idx < queue.len() {
+                let p = queue[idx];
+                idx += 1;
+                for &(pid, ppid) in &pairs {
+                    if ppid == p && pid != root_pid && !out.contains(&pid) {
+                        out.push(pid);
+                        queue.push(pid);
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+#[cfg(unix)]
+fn signal_tree(child: &crate::cli::UnixChild, descendants: &[i32], sig: i32) {
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
+        fn getpgid(pid: i32) -> i32;
     }
     if child.in_pgrp {
-        unsafe { kill(-child.pid, 9) };
+        unsafe { kill(-child.pid, sig) };
     }
-    unsafe { kill(child.pid, 9) };
+    unsafe { kill(child.pid, sig) };
+    for &dpid in descendants.iter().rev() {
+        if unsafe { getpgid(dpid) } == dpid {
+            unsafe { kill(-dpid, sig) };
+        }
+        unsafe { kill(dpid, sig) };
+    }
+}
+
+#[cfg(unix)]
+fn terminate_on_signal(
+    sig: i32,
+    child: &mut crate::cli::UnixChild,
+    extra_server: Option<&mut crate::cli::UnixChild>,
+) -> ! {
+    unsafe extern "C" {
+        fn _exit(code: i32) -> !;
+    }
+    let desc = collect_descendants(child.pid);
+    signal_tree(child, &desc, sig);
+    let mut reaped = false;
+    for _ in 0..20 {
+        if child.try_wait().is_some() {
+            reaped = true;
+            break;
+        }
+        crate::cli::sleep_ms(5);
+    }
+    let more = if reaped { Vec::new() } else { collect_descendants(child.pid) };
+    signal_tree(child, &desc, 9);
+    if !more.is_empty() {
+        signal_tree(child, &more, 9);
+    }
+    child.close_pipes();
+    if !reaped {
+        let _ = child.wait();
+    }
+    if let Some(srv) = extra_server {
+        kill_child(srv);
+    }
+    unsafe { _exit(128 + sig) }
+}
+
+#[cfg(unix)]
+fn kill_child(child: &mut crate::cli::UnixChild) {
+    // Snapshot descendants BEFORE killing child.pid so detached children (setsid/setpgid)
+    // are captured before they are reparented to PID 1.
+    let desc = collect_descendants(child.pid);
+    signal_tree(child, &desc, 9);
     child.close_pipes();
     let _ = child.wait();
 }

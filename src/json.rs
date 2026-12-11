@@ -225,10 +225,13 @@ pub fn write_escaped_str(out: &mut String, s: &str) {
     out.push('"');
 }
 
+const MAX_DEPTH: usize = 512;
+
 pub fn parse(input: &str) -> Result<Value, String> {
     let mut p = Parser {
         bytes: input.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     p.skip_ws();
     let v = p.parse_value()?;
@@ -242,6 +245,7 @@ pub fn parse(input: &str) -> Result<Value, String> {
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -393,11 +397,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_array(&mut self) -> Result<Value, String> {
+        if self.depth >= MAX_DEPTH {
+            return Err("JSON nesting depth exceeded".to_string());
+        }
+        self.depth += 1;
         self.pos += 1; // '['
         let mut items = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(Value::Array(items));
         }
         loop {
@@ -409,6 +418,7 @@ impl<'a> Parser<'a> {
                 }
                 Some(b']') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(Value::Array(items));
                 }
                 _ => return Err(format!("expected ',' or ']' at byte {}", self.pos)),
@@ -417,11 +427,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_object(&mut self) -> Result<Value, String> {
+        if self.depth >= MAX_DEPTH {
+            return Err("JSON nesting depth exceeded".to_string());
+        }
+        self.depth += 1;
         self.pos += 1; // '{'
         let mut entries = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(Value::Object(entries));
         }
         loop {
@@ -441,6 +456,7 @@ impl<'a> Parser<'a> {
                 }
                 Some(b'}') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(Value::Object(entries));
                 }
                 _ => return Err(format!("expected ',' or '}}' at byte {}", self.pos)),
@@ -890,5 +906,25 @@ pub fn diff(a: &Value, b: &Value, prefix: &str, out: &mut Vec<Value>) {
                 ("new", b.clone()),
             ]));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_rejects_deep_nesting_without_stack_overflow() {
+        let deep_arr = "[".repeat(200_000);
+        assert!(parse(&deep_arr).is_err());
+
+        let deep_obj = "{\"a\":".repeat(200_000);
+        assert!(parse(&deep_obj).is_err());
+
+        let ok_512 = format!("{}{}", "[".repeat(512), "]".repeat(512));
+        assert!(parse(&ok_512).is_ok());
+
+        let over_512 = format!("{}{}", "[".repeat(513), "]".repeat(513));
+        assert!(parse(&over_512).is_err());
     }
 }

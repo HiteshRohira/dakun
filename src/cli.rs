@@ -495,6 +495,7 @@ impl UnixChild {
             static environ: *const *const c_char;
             fn pipe(fds: *mut c_int) -> c_int;
             fn close(fd: c_int) -> c_int;
+            fn isatty(fd: c_int) -> c_int;
             fn posix_spawn_file_actions_init(actions: *mut c_void) -> c_int;
             fn posix_spawn_file_actions_destroy(actions: *mut c_void) -> c_int;
             fn posix_spawn_file_actions_adddup2(actions: *mut c_void, fd: c_int, newfd: c_int) -> c_int;
@@ -551,6 +552,11 @@ impl UnixChild {
 
         let mut out_fds = [-1i32; 2];
         let mut err_fds = [-1i32; 2];
+        let devnull = b"/dev/null\0".as_ptr() as *const c_char;
+        if new_pgrp && unsafe { isatty(0) != 0 } {
+            // Child runs in a background process group; detach tty stdin to avoid SIGTTIN hangs.
+            unsafe { posix_spawn_file_actions_addopen(actions, 0, devnull, 0, 0) };
+        }
 
         if capture {
             if unsafe { pipe(out_fds.as_mut_ptr()) } != 0 || unsafe { pipe(err_fds.as_mut_ptr()) } != 0 {
@@ -571,7 +577,6 @@ impl UnixChild {
                 posix_spawn_file_actions_addclose(actions, err_fds[1]);
             }
         } else {
-            let devnull = b"/dev/null\0".as_ptr() as *const c_char;
             unsafe {
                 posix_spawn_file_actions_addopen(actions, 1, devnull, 1, 0);
                 posix_spawn_file_actions_addopen(actions, 2, devnull, 1, 0);

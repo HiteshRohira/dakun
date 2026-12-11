@@ -60,6 +60,30 @@ pub fn dakun_bin_dir() -> PathBuf {
     dakun_tools_dir().join("bin")
 }
 
+/// True if a directory or file path has a `WindowsApps` component (Store execution alias stubs).
+#[cfg(any(target_os = "windows", test))]
+pub fn is_windows_apps_path(path: &str) -> bool {
+    path.split(['\\', '/'])
+        .any(|seg| seg.eq_ignore_ascii_case("windowsapps"))
+}
+
+/// Scan PATH entries for an exact filename, skipping directories matched by `skip`.
+#[cfg(target_os = "windows")]
+pub fn find_in_path_filtered(exe_name: &str, skip: fn(&str) -> bool) -> Option<String> {
+    let path_var = crate::cli::env_var("PATH")?;
+    for raw_dir in path_var.split(';') {
+        let dir = raw_dir.trim().trim_matches('"');
+        if dir.is_empty() || skip(dir) {
+            continue;
+        }
+        let cand = Path::new(dir).join(exe_name);
+        if cand.is_file() {
+            return Some(cand.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
 /// Resolve a tool executable, checking ~/.dakun/tools first, then system PATH,
 /// then common WinGet / Homebrew locations (fixing stale Windows PATH!).
 pub fn resolve_tool(name: &str) -> Option<String> {
@@ -104,7 +128,7 @@ fn resolve_tool_with_path(name: &str, path_var: Option<&str>) -> Option<String> 
             }
             // Skip Windows Store App Execution Alias stubs
             #[cfg(target_os = "windows")]
-            if dir.to_ascii_lowercase().contains("windowsapps") && matches!(name, "python" | "python3") {
+            if is_windows_apps_path(dir) && matches!(name, "python" | "python3") {
                 continue;
             }
             for en in &exe_names {
@@ -284,7 +308,10 @@ fn resolve_many_tools(tools: &[&str], path_var: Option<&str>) -> Vec<Option<Stri
             if seen.contains(&key) {
                 continue;
             }
-            let skip_py = cfg!(target_os = "windows") && key.contains("windowsapps");
+            #[cfg(target_os = "windows")]
+            let skip_py = is_windows_apps_path(dir);
+            #[cfg(not(target_os = "windows"))]
+            let skip_py = false;
             seen.push(key);
             scan_dir(Path::new(dir), skip_py, &mut results, &mut remaining);
         }

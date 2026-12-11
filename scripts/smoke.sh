@@ -147,6 +147,11 @@ mkdir -p "$T/fakehome/.dakun/scripts" "$T/fakehome/sub"
 FH="$T/fakehome"
 if command -v cygpath >/dev/null 2>&1; then FH_ENV=$(cygpath -w "$FH"); else FH_ENV="$FH"; fi
 t schome   sh -c "(unset DAKUN_SCRIPTS_DIR; HOME=\"$FH_ENV\" USERPROFILE=\"$FH_ENV\" \"$D_ABS\" script save homeonly --lang sh --body 'echo home' >/dev/null) && cd \"$T/fakehome/sub\" && out=\$(HOME=\"$FH_ENV\" USERPROFILE=\"$FH_ENV\" \"$D_ABS\" script list --minify) && echo \"\$out\" | grep -q '\"local_dir\":null' && ! echo \"\$out\" | grep -q '\"homeonly\"'"
+t scstats  sh -c "\"$D\" script save st --lang sh --body 'echo hi' >/dev/null && \"$D\" script run st >/dev/null && \"$D\" script run st >/dev/null && ! grep -q '\"runs\"' \"$T/scripts/st/meta.json\" && grep -q '\"runs\": *2' \"$T/scripts/st/stats.json\" && \"$D\" script show st --minify | grep -q '\"runs\":2' && \"$D\" script rm st >/dev/null"
+t scnorm   sh -c "\"$D\" script save nm --lang sh --arg foo-bar --body 'echo \"v=\$DAKUN_ARG_FOO_BAR\"' >/dev/null && \"$D\" script run nm foo_bar=1 --minify | grep -q 'v=1' && \"$D\" script run nm --arg FOO-BAR=2 --minify | grep -q 'v=2' && \"$D\" script rm nm >/dev/null"
+t scdeep   sh -c "\"$D\" script save deep --lang sh --body 'i=0; while [ \$i -lt 2000 ]; do printf \"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[\"; i=\$((i+1)); done' >/dev/null && out=\$(\"$D\" script run deep --minify) && echo \"\$out\" | grep -q '\"ok\":true' && ! echo \"\$out\" | grep -q '\"result\":' && \"$D\" script rm deep >/dev/null"
+mkdir -p "$T/scripts/notascript/keep"
+t scrmdir  sh -c "! \"$D\" script rm notascript >/dev/null 2>&1 && test -d \"$T/scripts/notascript/keep\""
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*)
     SP_DIR="$T/scripts with space"
@@ -154,6 +159,10 @@ case "$(uname -s)" in
     printf '@echo off\r\nsetlocal enabledelayedexpansion\r\necho V=!DAKUN_ARG_V!\r\necho P1=%%1\r\n' > "$T/echo_v.cmd"
     t sccmd    sh -c "cd \"$T\" && DAKUN_SCRIPTS_DIR=\"$SP_DIR\" \"$D_ABS\" script save cmdt --file \"$T/echo_v.cmd\" --arg v >/dev/null && out=\$(DAKUN_SCRIPTS_DIR=\"$SP_DIR\" \"$D_ABS\" script run cmdt 'v=ok&echo pwn>pwn.txt' --minify) && echo \"\$out\" | grep -q '\"ok\":true' && test ! -e \"$T/pwn.txt\" && out2=\$(DAKUN_SCRIPTS_DIR=\"$SP_DIR\" \"$D_ABS\" script run cmdt 'v=%OS%' --minify) && echo \"\$out2\" | grep -q '%OS%' && ! echo \"\$out2\" | grep -q 'Windows_NT' && DAKUN_SCRIPTS_DIR=\"$SP_DIR\" \"$D_ABS\" script rm cmdt >/dev/null"
     t sccmdrej env D="$D" SP_DIR="$SP_DIR" T="$T" sh -c 'DAKUN_SCRIPTS_DIR="$SP_DIR" "$D" script save cmdr --file "$T/echo_v.cmd" --arg v >/dev/null && NL=$(printf "a\nb") && ! DAKUN_SCRIPTS_DIR="$SP_DIR" "$D" script run cmdr "v=$NL" --minify >/dev/null 2>&1 && DAKUN_SCRIPTS_DIR="$SP_DIR" "$D" script rm cmdr >/dev/null'
+    SP2="$T/sp %OS% dir"
+    mkdir -p "$SP2"
+    printf '@echo off\r\necho noarg-ok\r\n' > "$T/noarg.cmd"
+    t sccmd0   sh -c "DAKUN_SCRIPTS_DIR=\"$SP2\" \"$D_ABS\" script save noarg --file \"$T/noarg.cmd\" >/dev/null && DAKUN_SCRIPTS_DIR=\"$SP2\" \"$D_ABS\" script run noarg --minify | grep -q 'noarg-ok' && DAKUN_SCRIPTS_DIR=\"$SP2\" \"$D_ABS\" script rm noarg >/dev/null"
     if command -v python >/dev/null 2>&1 || command -v python3 >/dev/null 2>&1 || command -v py >/dev/null 2>&1; then
       STUB_DIR="$T/Microsoft/WindowsApps"
       mkdir -p "$STUB_DIR"
@@ -165,6 +174,12 @@ case "$(uname -s)" in
   *)
     if [ "$(id -u)" -ne 0 ]; then
       t scfro  sh -c "chmod 555 \"$T/scripts\"; \"$D\" script save greet --lang sh --force --body 'echo lost' >/dev/null 2>&1; rc=\$?; chmod 755 \"$T/scripts\"; test \$rc -ne 0 && out=\$(\"$D\" script show greet --minify) && echo \"\$out\" | grep -q '\"runs\":2' && echo \"\$out\" | grep -q '\"desc\":\"greet v3\"'"
+    fi
+    t runterm  env D="$D" sh -c '"$D" run --timeout 30 -- sh -c "sleep 3019" >/dev/null 2>&1 & P=$!; sleep 0.5; kill -TERM $P; wait $P; sleep 0.3; ! ps -axo command | grep -q "^sleep 3019"'
+    if command -v setsid >/dev/null 2>&1; then
+      t runsetsid env D="$D" sh -c '"$D" run --timeout 1 -- sh -c "setsid sleep 3021 & wait" >/dev/null 2>&1; sleep 0.3; ! ps -axo command | grep -q "^sleep 3021"'
+    elif command -v perl >/dev/null 2>&1; then
+      t runsetsid env D="$D" sh -c '"$D" run --timeout 1 -- sh -c "perl -e '"'"'use POSIX; POSIX::setsid(); exec \"sleep\", \"3021\"'"'"' & wait" >/dev/null 2>&1; sleep 0.3; ! ps -axo command | grep -q "^sleep 3021"'
     fi
     mkdir -p "$T/cwdbase/relbin" "$T/cwdother"
     printf '#!/bin/sh\nexec /bin/sh "$@"\n' > "$T/cwdbase/relbin/bash"

@@ -4,7 +4,7 @@ An ultra-small, ultra-fast cross-platform utility CLI built in Rust specifically
 
 Every command in `dakun` is backed by empirical recurrence across real macOS and Windows agent transcripts, replacing recurring multi-line Python, PowerShell, AppleScript, and Win32 scripts with one native, JSON-first binary plus a self-managed portable tool cache (`~/.dakun/tools`).
 
-- **330 KiB** single binary on Apple Silicon, linked only against `libSystem` (system frameworks load on demand)
+- **346 KiB** single binary on Apple Silicon, linked only against `libSystem` (system frameworks load on demand)
 - **2.1 ms** cold launch (`dakun --version`, mean of 100 runs); `python3 -c pass` takes 21.1 ms on the same machine
 - **61 commands** (`dakun list`); measured 50-run averages are listed below
 
@@ -58,7 +58,7 @@ Build from source:
 
 ```bash
 cargo build --release          # standard build
-./scripts/build-tiny.sh        # ultra-compact build (330 KiB macOS arm64, ~400 KiB Windows x86_64; needs rust-src for build-std)
+./scripts/build-tiny.sh        # ultra-compact build (346 KiB macOS arm64, WINSIZE Windows x86_64; needs rust-src for build-std)
 sh scripts/smoke.sh ./target/release/dakun   # cross-platform smoke test
 ```
 
