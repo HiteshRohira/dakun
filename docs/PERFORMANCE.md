@@ -100,16 +100,16 @@ Linux notes:
 - Verifying a single file against `/var/lib/dpkg/info/<pkg>.md5sums` with built-in MD5 instead of running `dpkg --verify <pkg>` across all files in `rust-coreutils` cut `bin sign /bin/ls` from 1,758.96 ms to 54.45 ms (28 ms `dpkg -S` + 25 ms MD5 over the 10 MB multicall binary).
 - All sub-2 ms commands flagged `jitter` have under 0.3 ms of absolute stddev from process spawn and WSL2 scheduling; `img raster` (`rsvg-convert`) and `media probe` (`ffprobe`) reflect external tool startup variance.
 
-## v0.2.0 launch time
+## macOS launch time
 
-Measured 2026-12-10 on the same Apple M1 Pro (16 GB, macOS 27.2) with `dakun bench --runs 100 --warmup 5`, which spawns each command directly (no Python harness). Binary: `scripts/build-tiny.sh` for aarch64-apple-darwin, 320,288 bytes (313 KiB).
+Measured 2026-12-11 on the same Apple M1 Pro (16 GB, macOS 27.2) with `dakun bench --runs 100 --warmup 5`, which spawns each command directly (no Python harness). Binary: `scripts/build-tiny.sh` for aarch64-apple-darwin, 354,480 bytes (346 KiB).
 
 | Command | Mean | p50 | p95 | Max |
 | :--- | ---: | ---: | ---: | ---: |
-| `dakun --version` | 2.12 | 2.07 | 2.42 | 3.81 |
-| `dakun --help` | 2.10 | 2.03 | 2.56 | 3.19 |
-| `dakun list --minify` | 2.17 | 2.10 | 2.81 | 3.39 |
-| `python3 -c pass` (Python 3.12.10, for comparison) | 21.14 | 21.16 | 21.69 | 22.27 |
+| `dakun --version` | 1.94 | 1.88 | 2.30 | 2.95 |
+| `dakun --help` | 1.89 | 1.87 | 2.05 | 2.23 |
+| `dakun list --minify` | 1.92 | 1.88 | 2.10 | 2.66 |
+| `python3 -c pass` (Python 3.12.10, for comparison) | 18.81 | 18.65 | 19.92 | 20.46 |
 
 ## Saved scripts (`script` domain)
 
@@ -213,101 +213,85 @@ Notes on Windows measurements:
 - Isolated single-run outliers on otherwise ~9–20 ms commands (such as `bench` max 85.2 ms vs p95 24.1 ms, `run` max 47.6 ms vs p95 22.9 ms, `env list` max 72.1 ms vs p50 20.1 ms, and `media fixture`/`transcode` file-write runs) reflect Windows scheduler and real-time Defender scan pauses on process creation and newly written files.
 - Removing `Sleep(1)`/`Sleep(2)` pipe-polling loops (which quantize to Windows' 15.6 ms timer tick) cut `run` from 32.14 ms to 21.08 ms and cut 8–30 ms from every `media` subcommand.
 
-## v0.1.0 per-command results
+## macOS per-command results (50 runs)
 
-Measured 2026-12-05 on an Apple M1 Pro (16 GB, macOS 27.2) with `scripts/bench_all.py`: 50 measured runs plus 3 warmup per command, local fixtures, local HTTP and mock CDP servers. All times are wall-clock per invocation and include about 1 ms of Python process-spawn overhead. "Before" is the v0 build (1,124,944 bytes). "After" is v0.1.0 (303,616 bytes).
+Measured 2026-12-11 on an Apple M1 Pro (16 GB, macOS 27.2) with `scripts/bench_all.py`: 50 measured runs plus 3 warmup per command, local fixtures, local HTTP and mock CDP servers, display awake. Binary: `scripts/build-tiny.sh` for aarch64-apple-darwin, 354,480 bytes. All times are wall-clock per invocation and include about 1 ms of Python process-spawn overhead. `script rm` is timed the same way with a fresh `script save` before each measured run. "v0.1.0 mean" is the 2026-12-05 run of the 303,616-byte v0.1.0 build on the same machine.
 
-Screen commands were re-measured with the display awake. During the first overnight run the display was asleep, which made `screen capture` fail 50 of 50 times and made `screen displays` return an empty list (see Failures).
+Spread columns: **CV** is stddev / mean. **max/p50** shows the worst single run against the typical run. Anything with max/p50 above 1.5 is flagged **spiky**; CV above 10% alone is flagged jitter. `ext` marks commands bound by an external tool (ffmpeg, qlmanage, osascript, lsof, ps, sqlite3, codesign, defaults).
 
-### Full results (after)
-
-Spread columns: **CV** is stddev / mean. **max/p50** shows the worst single run against the typical run. Anything with CV above 10% or max/p50 above 1.5 is flagged.
-
-| Domain | Command | Before mean | Mean | p50 | p95 | Max | CV | max/p50 | Fail | Flag |
+| Domain | Command | v0.1.0 mean | Mean | p50 | p95 | Max | CV | max/p50 | Fail | Flag |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| meta | `--version` | 4.75 | 3.47 | 3.48 | 4.08 | 4.13 | 8.5% | 1.19 | 0 | |
-| meta | `--help` | 4.79 | 3.15 | 2.94 | 3.86 | 3.97 | 11.3% | 1.35 | 0 | jitter |
-| meta | `list` | 4.71 | 3.08 | 2.94 | 3.98 | 4.12 | 10.6% | 1.40 | 0 | jitter |
-| top | `bench` | 6.05 | 4.22 | 4.18 | 4.70 | 5.19 | 5.5% | 1.24 | 0 | |
-| top | `run` | 57.86 | 4.86 | 4.78 | 6.21 | 7.17 | 11.5% | 1.50 | 0 | jitter |
-| top | `log` | 5.14 | 2.99 | 2.98 | 3.07 | 3.21 | 2.1% | 1.08 | 0 | |
-| img | `info` | 5.27 | 3.22 | 3.21 | 3.31 | 3.47 | 1.8% | 1.08 | 0 | |
-| img | `resize` | 6.21 | 3.49 | 3.48 | 3.60 | 3.75 | 2.1% | 1.08 | 0 | |
-| img | `crop` | 5.58 | 3.64 | 3.50 | 4.14 | 4.87 | 8.5% | 1.39 | 0 | |
-| img | `diff` | 6.42 | 3.98 | 3.99 | 4.10 | 4.14 | 1.5% | 1.04 | 0 | |
-| img | `blank` | 4.86 | 3.07 | 3.06 | 3.17 | 3.23 | 1.9% | 1.06 | 0 | |
-| img | `grid` | 7.62 | 4.56 | 4.53 | 5.18 | 5.67 | 7.9% | 1.25 | 0 | |
-| img | `annotate` | 6.12 | 4.31 | 4.28 | 4.67 | 5.15 | 5.2% | 1.20 | 0 | |
-| img | `raster` | 183.75 | 192.34 | 158.28 | 262.38 | 293.56 | 24.6% | 1.85 | 0 | **spiky, slow** |
-| media | `probe` | 35.09 | 34.72 | 34.09 | 36.97 | 37.25 | 3.9% | 1.09 | 0 | ext |
-| media | `frames` | 79.62 | 78.38 | 78.02 | 82.26 | 82.51 | 2.9% | 1.06 | 0 | **slow** |
-| media | `fixture` | 36.18 | 35.13 | 34.82 | 36.93 | 37.16 | 3.5% | 1.07 | 0 | ext |
-| media | `analyze` | 36.94 | 36.08 | 35.86 | 37.88 | 38.07 | 2.8% | 1.06 | 0 | ext |
-| media | `trim` | 35.74 | 35.21 | 34.30 | 37.37 | 37.48 | 3.8% | 1.09 | 0 | ext |
-| media | `transcode` | 43.30 | 42.44 | 42.30 | 44.13 | 44.49 | 2.1% | 1.05 | 0 | ext |
-| screen | `displays` | 61.15 | 41.23 | 41.11 | 44.30 | 47.07 | 4.6% | 1.15 | 0 | **slow** |
-| screen | `windows` | 85.92 | 59.46 | 59.41 | 64.27 | 66.35 | 4.9% | 1.12 | 0 | **slow** |
-| screen | `focus` | 2144.97 | 50.46 | 49.28 | 58.95 | 65.46 | 8.8% | 1.33 | 0 | slow |
-| screen | `move` | 1741.90 | 1724.88 | 1724.66 | 1737.60 | 1742.63 | 0.4% | 1.01 | 0 | **very slow** |
-| screen | `capture` | 355.27 | 93.52 | 90.91 | 109.40 | 134.78 | 9.5% | 1.48 | 0 | **slow** |
-| screen | `record` (help only) | 5.66 | 3.07 | 2.99 | 3.49 | 3.61 | 7.1% | 1.21 | 0 | not measured live |
-| data | `json` | 5.98 | 3.18 | 3.12 | 3.79 | 3.99 | 9.1% | 1.28 | 0 | |
-| data | `diff` | 5.91 | 3.30 | 3.21 | 4.06 | 4.75 | 11.2% | 1.48 | 0 | jitter |
-| data | `convert` | 5.99 | 3.44 | 3.38 | 3.95 | 4.05 | 8.7% | 1.20 | 0 | |
-| data | `sqlite` | 10.45 | 7.30 | 7.22 | 7.91 | 8.14 | 4.8% | 1.13 | 0 | ext |
-| data | `utf8` | 5.54 | 3.42 | 3.40 | 3.93 | 4.07 | 6.5% | 1.20 | 0 | |
-| data | `calc` | 5.75 | 3.10 | 2.97 | 3.49 | 3.60 | 7.4% | 1.21 | 0 | |
-| sys | `ports` | 37.24 | 35.31 | 35.37 | 37.15 | 37.47 | 2.8% | 1.06 | 0 | **slow** |
-| sys | `free-port` | 6.23 | 3.33 | 3.30 | 3.69 | 3.71 | 5.6% | 1.12 | 0 | |
-| sys | `ps` | 48.94 | 44.70 | 44.24 | 47.51 | 49.02 | 3.5% | 1.11 | 0 | **slow** |
-| sys | `kill` | 7.73 | 3.32 | 3.25 | 3.70 | 3.81 | 6.1% | 1.17 | 0 | |
-| sys | `du` | 5.95 | 3.40 | 3.38 | 3.81 | 3.85 | 6.0% | 1.14 | 0 | |
-| sys | `info` | 20.40 | 3.38 | 3.39 | 3.79 | 3.96 | 8.1% | 1.17 | 0 | |
-| sys | `settings` | 13.02 | 10.21 | 10.04 | 11.32 | 11.84 | 5.0% | 1.18 | 0 | ext |
-| sys | `doctor` | 6.02 | 3.68 | 3.61 | 4.09 | 4.35 | 5.8% | 1.20 | 0 | |
-| net | `fetch` | 6.47 | 3.80 | 3.75 | 4.22 | 4.28 | 7.0% | 1.14 | 0 | |
-| net | `probe` | 6.57 | 4.02 | 4.01 | 4.56 | 4.67 | 6.5% | 1.17 | 0 | |
-| net | `extract` | 6.42 | 3.84 | 3.83 | 4.33 | 4.50 | 7.3% | 1.17 | 0 | |
-| net | `serve` (to ready) | 5.14 | 3.14 | 3.11 | 3.46 | 3.53 | 6.0% | 1.13 | 0 | |
-| net | `wait` | 5.59 | 3.32 | 3.28 | 3.76 | 3.96 | 7.4% | 1.21 | 0 | |
-| net | `cdp eval` | 6.31 | 4.28 | 4.25 | 4.69 | 4.90 | 5.4% | 1.15 | 0 | |
-| bin | `list` | 5.64 | 3.18 | 3.19 | 3.54 | 3.74 | 6.3% | 1.18 | 0 | |
-| bin | `unpack` | 5.82 | 3.50 | 3.47 | 4.02 | 4.12 | 6.7% | 1.19 | 0 | |
-| bin | `pack` | 5.82 | 3.93 | 3.90 | 4.52 | 4.74 | 6.8% | 1.22 | 0 | |
-| bin | `info` | 24.08 | 5.80 | 5.70 | 6.30 | 7.47 | 6.2% | 1.31 | 0 | |
-| bin | `strings` | 5.56 | 3.89 | 3.85 | 5.00 | 5.38 | 11.4% | 1.39 | 0 | jitter |
-| bin | `hash` | 6.64 | 4.05 | 4.03 | 4.46 | 5.06 | 6.5% | 1.26 | 0 | |
-| bin | `sign` | 29.13 | 25.83 | 25.53 | 27.11 | 32.62 | 4.5% | 1.28 | 0 | **slow** |
-| env | `list` | 5.76 | 3.61 | 3.49 | 4.23 | 4.45 | 8.1% | 1.27 | 0 | |
-| env | `which` | 5.71 | 3.29 | 3.19 | 3.71 | 3.96 | 7.6% | 1.24 | 0 | |
-| env | `ensure` (present) | 5.53 | 3.27 | 3.19 | 3.70 | 3.87 | 6.8% | 1.21 | 0 | |
-| env | `dotenv` | 5.64 | 3.36 | 3.30 | 3.83 | 3.94 | 6.5% | 1.19 | 0 | |
-| env | `path` | 5.65 | 3.34 | 3.34 | 3.71 | 3.89 | 6.7% | 1.16 | 0 | |
-| env | `doctor` | 5.95 | 3.70 | 3.67 | 4.16 | 4.26 | 6.0% | 1.16 | 0 | |
+| meta | `--version` | 3.47 | 2.97 | 2.96 | 3.08 | 3.23 | 2.4% | 1.09 | 0 |  |
+| meta | `--help` | 3.15 | 2.89 | 2.89 | 2.97 | 3.02 | 1.6% | 1.04 | 0 |  |
+| meta | `list` | 3.08 | 3.05 | 2.96 | 3.52 | 4.11 | 7.7% | 1.39 | 0 |  |
+| top | `bench` | 4.22 | 4.46 | 4.33 | 5.19 | 5.86 | 8.4% | 1.36 | 0 |  |
+| top | `run` | 4.86 | 4.66 | 4.24 | 6.58 | 7.43 | 15.7% | 1.75 | 0 | **spiky** |
+| top | `log` | 2.99 | 3.15 | 3.11 | 3.59 | 3.61 | 5.3% | 1.16 | 0 |  |
+| img | `info` | 3.22 | 3.30 | 3.27 | 3.46 | 3.77 | 3.1% | 1.16 | 0 |  |
+| img | `resize` | 3.49 | 3.75 | 3.60 | 4.48 | 6.68 | 13.2% | 1.85 | 0 | **spiky** |
+| img | `crop` | 3.64 | 3.63 | 3.53 | 3.88 | 6.16 | 10.6% | 1.74 | 0 | **spiky** |
+| img | `diff` | 3.98 | 4.20 | 4.10 | 4.93 | 5.67 | 7.4% | 1.38 | 0 |  |
+| img | `blank` | 3.07 | 3.11 | 3.09 | 3.24 | 3.30 | 2.1% | 1.07 | 0 |  |
+| img | `grid` | 4.56 | 4.19 | 4.15 | 4.57 | 4.65 | 3.9% | 1.12 | 0 |  |
+| img | `annotate` | 4.31 | 3.85 | 3.80 | 4.25 | 4.38 | 4.4% | 1.15 | 0 |  |
+| img | `raster` | 192 | 196.09 | 157.15 | 250.19 | 250.83 | 24.0% | 1.60 | 0 | **spiky**, ext |
+| media | `probe` | 34.7 | 35.02 | 33.57 | 35.41 | 94.17 | 24.2% | 2.81 | 0 | **spiky**, ext |
+| media | `frames` | 78.4 | 42.64 | 42.38 | 44.32 | 44.86 | 1.7% | 1.06 | 0 | ext |
+| media | `fixture` | 35.1 | 35.38 | 35.66 | 37.53 | 37.78 | 3.5% | 1.06 | 0 | ext |
+| media | `analyze` | 36.1 | 35.82 | 35.46 | 39.02 | 39.81 | 3.4% | 1.12 | 0 | ext |
+| media | `trim` | 35.2 | 35.34 | 33.90 | 43.29 | 45.07 | 8.1% | 1.33 | 0 | ext |
+| media | `transcode` | 42.4 | 42.43 | 42.20 | 44.56 | 50.12 | 3.2% | 1.19 | 0 | ext |
+| screen | `displays` | 41.2 | 40.29 | 40.32 | 42.77 | 46.00 | 6.3% | 1.14 | 0 |  |
+| screen | `windows` | 59.5 | 59.42 | 58.64 | 64.51 | 71.33 | 4.5% | 1.22 | 0 |  |
+| screen | `focus` | 50.5 | 47.49 | 47.03 | 53.98 | 55.10 | 6.4% | 1.17 | 0 | ext |
+| screen | `move` | 1,725 | 1697.60 | 1697.95 | 1707.07 | 1713.31 | 0.4% | 1.01 | 0 | ext |
+| screen | `capture` | 93.5 | 94.89 | 93.06 | 107.97 | 111.18 | 5.3% | 1.19 | 0 | ext |
+| screen | `record` | 3.07 | 2.92 | 2.87 | 3.31 | 3.55 | 5.3% | 1.24 | 0 |  |
+| data | `json` | 3.18 | 3.35 | 3.19 | 4.16 | 7.25 | 20.0% | 2.28 | 0 | **spiky** |
+| data | `diff` | 3.30 | 3.15 | 3.04 | 3.68 | 3.90 | 8.4% | 1.29 | 0 |  |
+| data | `convert` | 3.44 | 2.93 | 2.92 | 3.12 | 3.41 | 4.1% | 1.17 | 0 |  |
+| data | `sqlite` | 7.30 | 7.02 | 6.71 | 8.10 | 8.83 | 8.1% | 1.32 | 0 | ext |
+| data | `utf8` | 3.42 | 3.06 | 3.06 | 3.36 | 3.47 | 4.7% | 1.14 | 0 |  |
+| data | `calc` | 3.10 | 2.88 | 2.87 | 3.12 | 3.23 | 3.7% | 1.13 | 0 |  |
+| sys | `ports` | 35.3 | 38.27 | 37.87 | 40.04 | 40.53 | 2.6% | 1.07 | 0 | ext |
+| sys | `free-port` | 3.33 | 2.97 | 2.86 | 3.46 | 3.56 | 7.3% | 1.25 | 0 |  |
+| sys | `ps` | 44.7 | 33.63 | 32.91 | 36.43 | 41.30 | 5.2% | 1.25 | 0 | ext |
+| sys | `kill` | 3.32 | 2.96 | 2.93 | 3.16 | 3.29 | 3.2% | 1.12 | 0 |  |
+| sys | `du` | 3.40 | 3.03 | 3.02 | 3.10 | 3.21 | 1.7% | 1.06 | 0 |  |
+| sys | `info` | 3.38 | 2.85 | 2.85 | 2.93 | 2.94 | 1.6% | 1.03 | 0 |  |
+| sys | `settings` | 10.2 | 9.30 | 9.24 | 9.87 | 10.13 | 2.4% | 1.10 | 0 | ext |
+| sys | `doctor` | 3.68 | 3.41 | 3.25 | 4.00 | 4.10 | 8.3% | 1.26 | 0 |  |
+| net | `fetch` | 3.80 | 3.60 | 3.52 | 4.25 | 4.84 | 7.9% | 1.37 | 0 |  |
+| net | `probe` | 4.02 | 3.54 | 3.46 | 4.04 | 4.16 | 5.4% | 1.20 | 0 |  |
+| net | `extract` | 3.84 | 3.43 | 3.39 | 3.60 | 4.00 | 3.3% | 1.18 | 0 |  |
+| net | `serve (to ready)` | 3.14 | 2.68 | 2.65 | 2.86 | 3.15 | 3.5% | 1.19 | 0 |  |
+| net | `wait` | 3.32 | 3.04 | 3.02 | 3.24 | 3.44 | 3.1% | 1.14 | 0 |  |
+| net | `cdp eval` | 4.28 | 3.73 | 3.65 | 4.22 | 4.43 | 5.8% | 1.21 | 0 |  |
+| bin | `list` | 3.18 | 2.93 | 2.90 | 3.18 | 3.46 | 4.4% | 1.19 | 0 |  |
+| bin | `unpack` | 3.50 | 3.46 | 3.30 | 4.11 | 4.19 | 9.6% | 1.27 | 0 |  |
+| bin | `pack` | 3.93 | 3.19 | 3.16 | 3.40 | 3.43 | 2.9% | 1.09 | 0 |  |
+| bin | `info` | 5.80 | 5.00 | 4.99 | 5.15 | 5.17 | 1.4% | 1.04 | 0 |  |
+| bin | `strings` | 3.89 | 2.91 | 2.87 | 3.07 | 3.80 | 5.2% | 1.32 | 0 |  |
+| bin | `hash` | 4.05 | 3.61 | 3.58 | 3.81 | 4.11 | 3.1% | 1.15 | 0 |  |
+| bin | `sign` | 25.8 | 24.62 | 24.59 | 25.25 | 25.64 | 1.3% | 1.04 | 0 | ext |
+| script | `save` | — | 3.86 | 3.83 | 4.15 | 4.26 | 3.1% | 1.11 | 0 |  |
+| script | `list` | — | 3.03 | 2.98 | 3.23 | 3.56 | 4.4% | 1.19 | 0 |  |
+| script | `show` | — | 3.03 | 2.97 | 3.35 | 3.63 | 5.0% | 1.22 | 0 |  |
+| script | `run` | — | 7.78 | 7.75 | 8.08 | 8.31 | 1.8% | 1.07 | 0 |  |
+| script | `rm` | — | 3.24 | 3.18 | 3.35 | 6.20 | 13.5% | 1.95 | 0 | **spiky** |
+| env | `list` | 3.61 | 3.21 | 3.18 | 3.36 | 3.47 | 2.3% | 1.09 | 0 |  |
+| env | `which` | 3.29 | 2.91 | 2.89 | 3.04 | 3.71 | 4.6% | 1.29 | 0 |  |
+| env | `ensure` | 3.27 | 2.94 | 2.90 | 3.13 | 3.54 | 4.5% | 1.22 | 0 |  |
+| env | `dotenv` | 3.36 | 3.04 | 3.00 | 3.41 | 3.67 | 5.3% | 1.22 | 0 |  |
+| env | `path` | 3.34 | 3.02 | 2.97 | 3.58 | 3.64 | 6.6% | 1.23 | 0 |  |
+| env | `doctor` | 3.70 | 3.18 | 3.18 | 3.23 | 3.25 | 1.0% | 1.02 | 0 |  |
 
-Native launch (100 runs, `dakun bench`, no Python overhead): `--version` 3.96 to 2.07 ms, `--help` 3.92 to 1.89 ms, `list --minify` 3.91 to 1.92 ms.
-
-### Spiky and uneven runs
-
-| Command | What happened | Likely cause |
-| :--- | :--- | :--- |
-| `img raster` | Bimodal: runs cluster near 150 ms and near 255 ms; max 294 ms is 1.85x p50; CV about 25%. Same on before and after. | Quick Look (`qlmanage`) is a daemon round trip; some calls generate a fresh thumbnail, others hit a warm path. |
-| `screen capture` (before) | One run took **9,601 ms** against a 118 ms p50 (82x). Mean 355 ms is 3x the median. | `screencapture` subprocess stalled once (window server / TCC check). |
-| `screen capture` (after) | Max 135 ms vs p50 91 ms (1.48x), CV 9.5%. | Subprocess plus PNG write by `screencapture`. |
-| `screen displays` / `windows` (before) | CV 22% and 20%, max up to 131 ms. | Eager framework linking plus window server connection on every launch. |
-| `data convert` (first run) | One 8.16 ms run against a 3.60 ms p50 (2.27x). | Did not reproduce in a second 50-run pass (max 4.05 ms), so it was system noise, not code. |
-| `run`, `--help`, `list`, `data diff`, `bin strings` | CV 10 to 12%, worst runs 1.35 to 1.5x p50. | Under 1.5 ms of absolute jitter from process spawn and scheduler. `run` also spawns a child. |
-| `screen focus` | Max 65 ms vs p50 49 ms (1.33x). | `open -a` goes through LaunchServices. |
-| `bin sign` | Max 32.6 ms vs p50 25.5 ms (1.28x). | Two subprocesses (`codesign` and `xattr`). |
-
-### Failures
-
-| Command | Runs failed | Cause | Status |
-| :--- | :--- | :--- | :--- |
-| `screen capture` | 50/50, before and after, overnight run | Display was asleep: `screencapture` returned "could not create image from rect". Passed 50/50 once the display was awake. | Open |
-| `screen displays` | Not counted as failure, but returned `{"count":0}` while the display slept, on both builds | The display list API returns nothing when displays are asleep. | Open |
-| `screen record` | 50/50 on the before build | Old build had no `help` path, so the benchmark call tried to record and failed. | Fixed |
-| `media frames` | 50/50 on both builds in the first attempt | A requested timestamp at or past the end of a short clip made ffmpeg fail, and the whole command failed. | Open |
+macOS notes:
+- A first pass on the pre-fix main build measured `env list`, `env doctor` and `sys doctor` at 5.86, 5.93 and 6.16 ms p50, against 3.5 to 3.7 ms in v0.1.0. The batch tool lookup added for Windows lists every PATH directory in full, including `/usr/bin` and Homebrew's `bin`. macOS and Linux now check each tool's path directly, as v0.1.0 did, and Windows keeps the directory scan. On the same PATH with `dakun bench --runs 50`, v0.1.0 and the fixed build measure 2.19 and 2.20 ms p50 for `env list`. The table above is the fixed build. The Linux per-command table earlier in this file was measured with the directory scan.
+- `screen move` (1,698 ms p50) is measured on the error path with a nonexistent app; `osascript` and System Events take about 1.7 s to report that the process does not exist.
+- `img raster` is bimodal: runs cluster near 150 ms and near 250 ms (Quick Look `qlmanage` round trip), as in v0.1.0.
+- The other spiky rows are single runs: `media probe` 94.2 ms against a 33.6 ms p50, `data json` 7.25 ms against 3.19 ms, `img resize` 6.68 ms and `img crop` 6.16 ms against about 3.6 ms, `run` 7.43 ms against 4.24 ms, and `script rm` 6.20 ms against 3.18 ms. p95 stays within 1.6x of p50 for each.
+- Against v0.1.0, `media frames` dropped from 78.0 to 42.6 ms (one `ffmpeg` call for all timestamps) and `sys ps` from 44.2 to 33.6 ms.
 
 ### Not yet covered by the benchmark
 
