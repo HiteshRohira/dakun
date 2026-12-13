@@ -36,7 +36,7 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
                 "dakun env <subcommand>
   list                         Show all managed/known tools and their resolved locations
   which <tool>                 Resolve tool in ~/.dakun/tools or system PATH (skips Windows stubs)
-  ensure <tool>                Install/cache portable tool (rg, ffmpeg, adb, jadx, 7z, gh, sqlite3)
+  ensure <tool>                Install/cache portable tool (rg, ffmpeg, adb, jadx, 7z, gh, sqlite3, resvg)
   dotenv [file] [--example ex] Secret-safe .env audit: set/empty, duplicates, example drift; never prints values
   path                         Print ~/.dakun/tools/bin directory for PATH export
   doctor                       Full environment diagnostic (OS, PATH, tools, Windows policy/stub checks)",
@@ -113,7 +113,34 @@ fn is_executable_file(p: &Path) -> bool {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(target_os = "windows")]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetFileAttributesW(lp_file_name: *const u16) -> u32;
+}
+
+#[cfg(target_os = "windows")]
+const WIN_INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+#[cfg(target_os = "windows")]
+const WIN_FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+#[cfg(target_os = "windows")]
+const WIN_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+#[cfg(target_os = "windows")]
+fn is_executable_file(p: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = p.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if attrs == WIN_INVALID_FILE_ATTRIBUTES || (attrs & WIN_FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        false
+    } else if (attrs & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        p.is_file()
+    } else {
+        true
+    }
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
 fn is_executable_file(p: &Path) -> bool {
     p.is_file()
 }
@@ -235,114 +262,127 @@ fn find_exe_recursive(dir: &Path, names: &[String], depth: usize) -> Option<Path
     None
 }
 
-/// Batch-resolve a list of tools. On Windows, listing each PATH directory once beats ~1,000+ stat calls
-/// across `.exe`/`.cmd`/`.bat` candidates. Elsewhere a direct stat per tool and directory is cheaper than
-/// listing large directories such as `/usr/bin` and Homebrew's `bin` on every call.
+/// Batch-resolve a list of tools by directly probing candidate paths per unique directory.
+/// Avoids enumerating huge PATH directories (like `C:\Windows\System32` or `/usr/bin`) via `read_dir`,
+/// while preserving Windows `.exe` > `.cmd` > `.bat` > bare precedence and `WindowsApps` stub skipping.
 fn resolve_many_tools(tools: &[&str], path_var: Option<&str>) -> Vec<Option<String>> {
-    if cfg!(target_os = "windows") {
-        scan_many_tools(tools, path_var)
-    } else {
-        tools.iter().map(|t| resolve_tool_with_path(t, path_var, false)).collect()
-    }
-}
-
-/// Resolve tools by scanning each PATH/cache directory once.
-/// Within each directory, ranks `.exe`, then `.cmd`, then `.bat`, then the bare name — matching `resolve_tool_with_path`.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn scan_many_tools(tools: &[&str], path_var: Option<&str>) -> Vec<Option<String>> {
     let mut results: Vec<Option<String>> = vec![None; tools.len()];
     let mut remaining = tools.len();
+    if remaining == 0 {
+        return results;
+    }
 
-    let scan_dir = |dir: &Path, skip_py_stub: bool, results: &mut [Option<String>], remaining: &mut usize| {
+    let candidates: Vec<Vec<String>> = tools
+        .iter()
+        .map(|&t| {
+            if cfg!(target_os = "windows") {
+                vec![
+                    format!("{t}.exe"),
+                    format!("{t}.cmd"),
+                    format!("{t}.bat"),
+                    t.to_string(),
+                ]
+            } else {
+                vec![t.to_string()]
+            }
+        })
+        .collect();
+
+    #[cfg(target_os = "windows")]
+    let probe_dir = |dir: &Path, skip_py_stub: bool, results: &mut [Option<String>], remaining: &mut usize| {
+        use std::os::windows::ffi::OsStrExt;
         if *remaining == 0 {
             return;
         }
-        let Ok(rd) = std::fs::read_dir(dir) else {
+        let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+        if wide.is_empty() {
             return;
-        };
-        let mut best: Vec<Option<(u8, String)>> = vec![None; tools.len()];
-        for ent in rd.flatten() {
-            let fname_os = ent.file_name();
-            let Some(fname) = fname_os.to_str() else {
+        }
+        wide.push(0);
+        let dir_attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+        if dir_attrs == WIN_INVALID_FILE_ATTRIBUTES || (dir_attrs & WIN_FILE_ATTRIBUTE_DIRECTORY) == 0 {
+            return;
+        }
+        wide.pop();
+        if !matches!(wide.last(), Some(&0x5C | &0x2F)) {
+            wide.push(b'\\' as u16);
+        }
+        let base_len = wide.len();
+        for (idx, &tool) in tools.iter().enumerate() {
+            if results[idx].is_some() {
                 continue;
-            };
-            #[cfg(target_os = "windows")]
-            let (stem, rank): (&str, u8) = {
-                let b = fname.as_bytes();
-                if b.len() > 4 && b[b.len() - 4..].eq_ignore_ascii_case(b".exe") {
-                    (&fname[..b.len() - 4], 0)
-                } else if b.len() > 4 && b[b.len() - 4..].eq_ignore_ascii_case(b".cmd") {
-                    (&fname[..b.len() - 4], 1)
-                } else if b.len() > 4 && b[b.len() - 4..].eq_ignore_ascii_case(b".bat") {
-                    (&fname[..b.len() - 4], 2)
-                } else {
-                    (fname, 3)
-                }
-            };
-            #[cfg(not(target_os = "windows"))]
-            let rank: u8 = 0;
-
-            for (idx, &tool) in tools.iter().enumerate() {
-                if results[idx].is_some() {
-                    continue;
-                }
-                if skip_py_stub && matches!(tool, "python" | "python3") {
-                    continue;
-                }
-                if best[idx].as_ref().is_some_and(|(r, _)| *r <= rank) {
-                    continue;
-                }
-                #[cfg(target_os = "windows")]
-                let matched = stem.eq_ignore_ascii_case(tool);
-                #[cfg(not(target_os = "windows"))]
-                let matched = fname == tool;
-                if matched && is_executable_file(&ent.path()) {
-                    best[idx] = Some((rank, ent.path().to_string_lossy().into_owned()));
+            }
+            if skip_py_stub && matches!(tool, "python" | "python3") {
+                continue;
+            }
+            for en in &candidates[idx] {
+                wide.truncate(base_len);
+                wide.extend(en.encode_utf16());
+                wide.push(0);
+                let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+                if attrs != WIN_INVALID_FILE_ATTRIBUTES && (attrs & WIN_FILE_ATTRIBUTE_DIRECTORY) == 0 {
+                    let cand = dir.join(en);
+                    if (attrs & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0 && !cand.is_file() {
+                        continue;
+                    }
+                    results[idx] = Some(cand.to_string_lossy().into_owned());
+                    *remaining -= 1;
+                    break;
                 }
             }
         }
-        for (idx, slot) in best.into_iter().enumerate() {
-            if let Some((_, path)) = slot {
-                results[idx] = Some(path);
-                *remaining -= 1;
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    let probe_dir = |dir: &Path, skip_py_stub: bool, results: &mut [Option<String>], remaining: &mut usize| {
+        if *remaining == 0 || !dir.is_dir() {
+            return;
+        }
+        let mut buf = dir.to_path_buf();
+        for (idx, &tool) in tools.iter().enumerate() {
+            if results[idx].is_some() {
+                continue;
+            }
+            if skip_py_stub && matches!(tool, "python" | "python3") {
+                continue;
+            }
+            for en in &candidates[idx] {
+                buf.push(en);
+                if is_executable_file(&buf) {
+                    results[idx] = Some(buf.to_string_lossy().into_owned());
+                    *remaining -= 1;
+                    buf.pop();
+                    break;
+                }
+                buf.pop();
             }
         }
     };
 
     // 1. Check ~/.dakun/tools/bin and ~/.dakun/tools/<name>
-    scan_dir(&dakun_bin_dir(), false, &mut results, &mut remaining);
+    probe_dir(&dakun_bin_dir(), false, &mut results, &mut remaining);
     let tools_dir = dakun_tools_dir();
-    if tools_dir.is_dir() && remaining > 0 {
+    if remaining > 0 && tools_dir.is_dir() {
         for (idx, &tool) in tools.iter().enumerate() {
             if results[idx].is_some() {
                 continue;
             }
             let sub = tools_dir.join(tool);
-            if sub.is_dir() {
-                let exe_names: Vec<String> = if cfg!(target_os = "windows") {
-                    vec![
-                        format!("{tool}.exe"),
-                        format!("{tool}.cmd"),
-                        format!("{tool}.bat"),
-                        tool.to_string(),
-                    ]
-                } else {
-                    vec![tool.to_string()]
-                };
-                if let Some(found) = find_exe_recursive(&sub, &exe_names, 4) {
-                    results[idx] = Some(found.to_string_lossy().into_owned());
-                    remaining -= 1;
-                }
+            if sub.is_dir()
+                && let Some(found) = find_exe_recursive(&sub, &candidates[idx], 4)
+            {
+                results[idx] = Some(found.to_string_lossy().into_owned());
+                remaining -= 1;
             }
         }
     }
 
-    // 2. Scan each unique PATH directory once
+    // 2. Probe each unique PATH directory once
+    let mut seen: Vec<String> = Vec::new();
     if let Some(pv) = path_var {
         let sep = if cfg!(target_os = "windows") { ';' } else { ':' };
         #[cfg(target_os = "linux")]
         let skip_wsl_win = is_wsl_env();
-        let mut seen: Vec<String> = Vec::new();
         for raw_dir in pv.split(sep) {
             if remaining == 0 {
                 break;
@@ -368,21 +408,30 @@ fn scan_many_tools(tools: &[&str], path_var: Option<&str>) -> Vec<Option<String>
             #[cfg(not(target_os = "windows"))]
             let skip_py = false;
             seen.push(key);
-            scan_dir(Path::new(dir), skip_py, &mut results, &mut remaining);
+            probe_dir(Path::new(dir), skip_py, &mut results, &mut remaining);
         }
     }
 
-    // 3. Common fallback locations
+    // 3. Common fallback locations (skip if already probed from PATH)
     #[cfg(target_os = "macos")]
     for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
-        scan_dir(Path::new(dir), false, &mut results, &mut remaining);
+        if remaining == 0 {
+            break;
+        }
+        if !seen.iter().any(|s| s == dir) {
+            probe_dir(Path::new(dir), false, &mut results, &mut remaining);
+        }
     }
     #[cfg(target_os = "windows")]
     if remaining > 0
-        && let Some(local_app) = crate::cli::env_var_nonempty("LOCALAPPDATA") {
-            let winget_links = PathBuf::from(&local_app).join("Microsoft\\WinGet\\Links");
-            scan_dir(&winget_links, false, &mut results, &mut remaining);
+        && let Some(local_app) = crate::cli::env_var_nonempty("LOCALAPPDATA")
+    {
+        let winget_links = PathBuf::from(&local_app).join("Microsoft\\WinGet\\Links");
+        let key = winget_links.to_string_lossy().to_ascii_lowercase();
+        if !seen.contains(&key) {
+            probe_dir(&winget_links, false, &mut results, &mut remaining);
         }
+    }
 
     results
 }
@@ -450,19 +499,27 @@ fn cmd_path(args: &Args) -> Result<(), String> {
 
 fn cmd_ensure(args: &Args) -> Result<(), String> {
     let tool = args.req_pos(0, "tool")?;
-    if !args.has("force")
-        && let Some(existing) = resolve_tool(tool) {
-            print_json(
-                &Value::obj(vec![
-                    ("ok", Value::Bool(true)),
-                    ("tool", Value::str_val(tool)),
-                    ("action", Value::str_val("already_available")),
-                    ("path", Value::str_val(existing)),
-                ]),
-                !args.has("minify"),
-            );
-            return Ok(());
-        }
+    let (action, path) = ensure_tool(tool, args.has("force"))?;
+    print_json(
+        &Value::obj(vec![
+            ("ok", Value::Bool(true)),
+            ("tool", Value::str_val(tool)),
+            ("action", Value::str_val(action)),
+            ("path", path.map(Value::String).unwrap_or(Value::Null)),
+        ]),
+        !args.has("minify"),
+    );
+    Ok(())
+}
+
+/// Ensure a tool is available, downloading a verified portable binary into `~/.dakun/tools`
+/// or falling back to the OS package manager. Returns `(action, resolved_path)`.
+pub fn ensure_tool(tool: &str, force: bool) -> Result<(&'static str, Option<String>), String> {
+    if !force
+        && let Some(existing) = resolve_tool(tool)
+    {
+        return Ok(("already_available", Some(existing)));
+    }
 
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
@@ -485,6 +542,12 @@ fn cmd_ensure(args: &Args) -> Result<(), String> {
         ("rg", "linux", "x86_64") => Some("https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-x86_64-unknown-linux-musl.tar.gz"),
         ("rg", "linux", "aarch64") if cfg!(target_env = "gnu") => Some("https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-aarch64-unknown-linux-gnu.tar.gz"),
         ("sqlite3", "linux", "x86_64") if cfg!(target_env = "gnu") => Some("https://www.sqlite.org/2025/sqlite-tools-linux-x64-3490100.zip"),
+        ("resvg", "macos", "aarch64") => Some("https://github.com/linebender/resvg/releases/download/v0.51.0/resvg-macos-aarch64.zip"),
+        ("resvg", "macos", "x86_64") => Some("https://github.com/linebender/resvg/releases/download/v0.51.0/resvg-macos-x86_64.zip"),
+        ("resvg", "windows", "x86_64") => Some("https://github.com/linebender/resvg/releases/download/v0.51.0/resvg-win-x86_64.zip"),
+        ("resvg", "windows", "aarch64") => Some("https://github.com/linebender/resvg/releases/download/v0.51.0/resvg-win-aarch64.zip"),
+        ("resvg", "linux", "x86_64") if cfg!(target_env = "gnu") => Some("https://github.com/linebender/resvg/releases/download/v0.51.0/resvg-linux-x86_64.tar.gz"),
+        ("resvg", "linux", "aarch64") if cfg!(target_env = "gnu") => Some("https://github.com/linebender/resvg/releases/download/v0.51.0/resvg-linux-aarch64.tar.gz"),
         _ => None,
     };
 
@@ -534,16 +597,7 @@ fn cmd_ensure(args: &Args) -> Result<(), String> {
             }
         }
         let resolved = resolve_tool(tool).unwrap_or_else(|| dest.to_string_lossy().into_owned());
-        print_json(
-            &Value::obj(vec![
-                ("ok", Value::Bool(true)),
-                ("tool", Value::str_val(tool)),
-                ("action", Value::str_val("downloaded_portable")),
-                ("path", Value::str_val(resolved)),
-            ]),
-            !args.has("minify"),
-        );
-        return Ok(());
+        return Ok(("downloaded_portable", Some(resolved)));
     }
 
     // Fallback to OS package manager (Homebrew on macOS, WinGet on Windows, apt/dnf/apk/pacman on Linux)
@@ -552,22 +606,14 @@ fn cmd_ensure(args: &Args) -> Result<(), String> {
         let brew_pkg = match tool {
             "7z" => "sevenzip",
             "rg" => "ripgrep",
+            "rsvg-convert" => "librsvg",
             other => other,
         };
         let (code, _, stderr) = run_cmd_capture("brew", &["install", brew_pkg])?;
         if code != 0 {
             return Err(format!("brew install {brew_pkg} failed: {}", stderr.trim()));
         }
-        print_json(
-            &Value::obj(vec![
-                ("ok", Value::Bool(true)),
-                ("tool", Value::str_val(tool)),
-                ("action", Value::str_val("installed_brew")),
-                ("path", resolve_tool(tool).map(Value::String).unwrap_or(Value::Null)),
-            ]),
-            !args.has("minify"),
-        );
-        Ok(())
+        Ok(("installed_brew", resolve_tool(tool)))
     }
     #[cfg(target_os = "windows")]
     {
@@ -586,27 +632,18 @@ fn cmd_ensure(args: &Args) -> Result<(), String> {
         if code != 0 {
             return Err(format!("winget install {wg_id} failed: {}", stderr.trim()));
         }
-        print_json(
-            &Value::obj(vec![
-                ("ok", Value::Bool(true)),
-                ("tool", Value::str_val(tool)),
-                ("action", Value::str_val("installed_winget")),
-                ("path", resolve_tool(tool).map(Value::String).unwrap_or(Value::Null)),
-            ]),
-            !args.has("minify"),
-        );
-        Ok(())
+        Ok(("installed_winget", resolve_tool(tool)))
     }
     #[cfg(target_os = "linux")]
     {
-        ensure_linux_pkgmgr(tool, args)
+        ensure_linux_pkgmgr(tool)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     Err(format!("no portable recipe configured for '{tool}' on {os}/{arch}"))
 }
 
 #[cfg(target_os = "linux")]
-fn ensure_linux_pkgmgr(tool: &str, args: &Args) -> Result<(), String> {
+fn ensure_linux_pkgmgr(tool: &str) -> Result<(&'static str, Option<String>), String> {
     unsafe extern "C" {
         fn geteuid() -> u32;
     }
@@ -618,7 +655,7 @@ fn ensure_linux_pkgmgr(tool: &str, args: &Args) -> Result<(), String> {
             .and_then(|s| run_cmd_capture(s, &["-n", "true"]).ok())
             .is_some_and(|(c, _, _)| c == 0);
 
-    let (mgr, action, pkg, install_args, hint_cmd): (&str, &str, &str, Vec<&str>, String) =
+    let (mgr, action, pkg, install_args, hint_cmd): (&str, &'static str, &str, Vec<&str>, String) =
         if let Some(apt) = resolve_tool("apt-get") {
             let pkg = match tool {
                 "rg" => "ripgrep",
@@ -634,7 +671,6 @@ fn ensure_linux_pkgmgr(tool: &str, args: &Args) -> Result<(), String> {
             } else {
                 format!("sudo apt-get update && sudo apt-get install -y {pkg}")
             };
-            // Store leaked or static? Keep owned strings cleanly below.
             let _ = apt;
             ("apt-get", "installed_apt", pkg, vec!["install", "-y", pkg], hint)
         } else if resolve_tool("dnf").is_some() {
@@ -656,6 +692,7 @@ fn ensure_linux_pkgmgr(tool: &str, args: &Args) -> Result<(), String> {
                 "adb" => "android-tools",
                 "ffmpeg" | "ffprobe" => "ffmpeg",
                 "sqlite3" => "sqlite",
+                "rsvg-convert" => "rsvg-convert",
                 other => other,
             };
             let hint = if is_root { format!("apk add {pkg}") } else { format!("sudo apk add {pkg}") };
@@ -707,16 +744,7 @@ fn ensure_linux_pkgmgr(tool: &str, args: &Args) -> Result<(), String> {
     if code != 0 {
         return Err(format!("{mgr} failed installing '{pkg}': {} (try: {hint_cmd})", stderr.trim()));
     }
-    print_json(
-        &Value::obj(vec![
-            ("ok", Value::Bool(true)),
-            ("tool", Value::str_val(tool)),
-            ("action", Value::str_val(action)),
-            ("path", resolve_tool(tool).map(Value::String).unwrap_or(Value::Null)),
-        ]),
-        !args.has("minify"),
-    );
-    Ok(())
+    Ok((action, resolve_tool(tool)))
 }
 
 pub fn cmd_doctor(args: &Args) -> Result<(), String> {
@@ -874,7 +902,7 @@ mod tests {
         }
 
         let pv = dir.to_string_lossy().into_owned();
-        let many = scan_many_tools(&["x", "y", "z"], Some(&pv));
+        let many = resolve_many_tools(&["x", "y", "z"], Some(&pv));
         let wx = resolve_tool_with_path("x", Some(&pv), false);
         let wy = resolve_tool_with_path("y", Some(&pv), false);
         let wz = resolve_tool_with_path("z", Some(&pv), false);

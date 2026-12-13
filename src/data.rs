@@ -771,7 +771,271 @@ fn xml_escape(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
-// --- SQLite Quick Inspector ---
+// --- SQLite Quick Inspector (Lazy Native Shared-Library FFI + CLI Fallback) ---
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+mod sqlite_ffi {
+    use crate::json::Value;
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
+    use std::sync::atomic::{AtomicPtr, Ordering};
+
+    const SQLITE_OK: c_int = 0;
+    const SQLITE_ROW: c_int = 100;
+    const SQLITE_DONE: c_int = 101;
+    pub(super) const SQLITE_OPEN_READONLY: c_int = 1;
+
+    const SQLITE_INTEGER: c_int = 1;
+    const SQLITE_FLOAT: c_int = 2;
+    const SQLITE_TEXT: c_int = 3;
+    const SQLITE_BLOB: c_int = 4;
+
+    pub(super) struct SqliteFns {
+        pub(super) open_v2: unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int,
+        pub(super) close: unsafe extern "C" fn(*mut c_void) -> c_int,
+        pub(super) prepare_v2: unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut *mut c_void, *mut *const c_char) -> c_int,
+        pub(super) step: unsafe extern "C" fn(*mut c_void) -> c_int,
+        pub(super) finalize: unsafe extern "C" fn(*mut c_void) -> c_int,
+        column_count: unsafe extern "C" fn(*mut c_void) -> c_int,
+        column_name: unsafe extern "C" fn(*mut c_void, c_int) -> *const c_char,
+        column_type: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
+        column_int64: unsafe extern "C" fn(*mut c_void, c_int) -> i64,
+        column_double: unsafe extern "C" fn(*mut c_void, c_int) -> f64,
+        column_text: unsafe extern "C" fn(*mut c_void, c_int) -> *const u8,
+        column_bytes: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
+        errmsg: unsafe extern "C" fn(*mut c_void) -> *const c_char,
+    }
+
+    static SQLITE_API: AtomicPtr<SqliteFns> = AtomicPtr::new(std::ptr::null_mut());
+
+    const SQLITE_SYMS: [&[u8]; 13] = [
+        b"sqlite3_open_v2\0",
+        b"sqlite3_close\0",
+        b"sqlite3_prepare_v2\0",
+        b"sqlite3_step\0",
+        b"sqlite3_finalize\0",
+        b"sqlite3_column_count\0",
+        b"sqlite3_column_name\0",
+        b"sqlite3_column_type\0",
+        b"sqlite3_column_int64\0",
+        b"sqlite3_column_double\0",
+        b"sqlite3_column_text\0",
+        b"sqlite3_column_bytes\0",
+        b"sqlite3_errmsg\0",
+    ];
+
+    #[cfg(target_os = "macos")]
+    fn load_raw_syms() -> Result<[*mut c_void; 13], String> {
+        let lib = crate::dylib::Lib::open("/usr/lib/libsqlite3.dylib")
+            .or_else(|_| crate::dylib::Lib::open("libsqlite3.dylib"))?;
+        let mut out = [std::ptr::null_mut(); 13];
+        for (slot, &name) in out.iter_mut().zip(&SQLITE_SYMS) {
+            *slot = unsafe { lib.sym::<*mut c_void>(name)? };
+        }
+        Ok(out)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn load_raw_syms() -> Result<[*mut c_void; 13], String> {
+        let lib = crate::linux_dylib::Lib::open_any(&["libsqlite3.so.0", "libsqlite3.so"])?;
+        lib.load_syms(&SQLITE_SYMS)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn load_raw_syms() -> Result<[*mut c_void; 13], String> {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LoadLibraryA(name: *const u8) -> *mut c_void;
+            fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+        }
+        let mut h = unsafe { LoadLibraryA(c"winsqlite3.dll".as_ptr().cast()) };
+        if h.is_null() {
+            h = unsafe { LoadLibraryA(c"sqlite3.dll".as_ptr().cast()) };
+        }
+        if h.is_null() {
+            return Err("failed to load winsqlite3.dll or sqlite3.dll".to_string());
+        }
+        let mut out = [std::ptr::null_mut(); 13];
+        for (slot, &name) in out.iter_mut().zip(&SQLITE_SYMS) {
+            let p = unsafe { GetProcAddress(h, name.as_ptr()) };
+            if p.is_null() {
+                return Err("missing sqlite3 symbol".to_string());
+            }
+            *slot = p;
+        }
+        Ok(out)
+    }
+
+    #[inline(always)]
+    unsafe fn fn_cast<T>(p: *mut c_void) -> T {
+        unsafe { std::mem::transmute_copy(&p) }
+    }
+
+    pub(super) fn load() -> Result<&'static SqliteFns, String> {
+        let p = SQLITE_API.load(Ordering::Acquire);
+        if !p.is_null() {
+            return Ok(unsafe { &*p });
+        }
+        let s = load_raw_syms()?;
+        let fns = Box::into_raw(Box::new(unsafe {
+            SqliteFns {
+                open_v2: fn_cast(s[0]),
+                close: fn_cast(s[1]),
+                prepare_v2: fn_cast(s[2]),
+                step: fn_cast(s[3]),
+                finalize: fn_cast(s[4]),
+                column_count: fn_cast(s[5]),
+                column_name: fn_cast(s[6]),
+                column_type: fn_cast(s[7]),
+                column_int64: fn_cast(s[8]),
+                column_double: fn_cast(s[9]),
+                column_text: fn_cast(s[10]),
+                column_bytes: fn_cast(s[11]),
+                errmsg: fn_cast(s[12]),
+            }
+        }));
+        match SQLITE_API.compare_exchange(std::ptr::null_mut(), fns, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => Ok(unsafe { &*fns }),
+            Err(existing) => {
+                drop(unsafe { Box::from_raw(fns) });
+                Ok(unsafe { &*existing })
+            }
+        }
+    }
+
+    struct DbGuard {
+        api: &'static SqliteFns,
+        db: *mut c_void,
+    }
+    impl Drop for DbGuard {
+        fn drop(&mut self) {
+            if !self.db.is_null() {
+                unsafe { (self.api.close)(self.db) };
+            }
+        }
+    }
+
+    struct StmtGuard {
+        api: &'static SqliteFns,
+        stmt: *mut c_void,
+    }
+    impl Drop for StmtGuard {
+        fn drop(&mut self) {
+            if !self.stmt.is_null() {
+                unsafe { (self.api.finalize)(self.stmt) };
+            }
+        }
+    }
+
+    fn errmsg(api: &SqliteFns, db: *mut c_void) -> String {
+        if db.is_null() {
+            return "out of memory".to_string();
+        }
+        let p = unsafe { (api.errmsg)(db) };
+        if p.is_null() {
+            "unknown error".to_string()
+        } else {
+            unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+        }
+    }
+
+    pub(super) fn query_readonly(api: &'static SqliteFns, db_path: &str, sql: &str) -> Result<Value, String> {
+        let cpath = CString::new(db_path).map_err(|_| "invalid database path".to_string())?;
+        let csql = CString::new(sql).map_err(|_| "SQL query contains interior NUL byte".to_string())?;
+        let mut db: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe { (api.open_v2)(cpath.as_ptr(), &mut db, SQLITE_OPEN_READONLY, std::ptr::null()) };
+        let _db_guard = DbGuard { api, db };
+        if rc != SQLITE_OK {
+            return Err(format!("sqlite3 error: {}", errmsg(api, db)));
+        }
+
+        let mut ptr = csql.as_ptr();
+        let mut last_rows: Vec<Value> = Vec::new();
+        while unsafe { *ptr } != 0 {
+            let mut stmt: *mut c_void = std::ptr::null_mut();
+            let mut tail: *const c_char = std::ptr::null();
+            let prc = unsafe { (api.prepare_v2)(db, ptr, -1, &mut stmt, &mut tail) };
+            if prc != SQLITE_OK {
+                return Err(format!("sqlite3 error: {}", errmsg(api, db)));
+            }
+            if !stmt.is_null() {
+                let _stmt_guard = StmtGuard { api, stmt };
+                let col_count = unsafe { (api.column_count)(stmt) };
+                let mut col_names = Vec::with_capacity(col_count.max(0) as usize);
+                for c in 0..col_count {
+                    let np = unsafe { (api.column_name)(stmt, c) };
+                    let name = if np.is_null() {
+                        String::new()
+                    } else {
+                        unsafe { CStr::from_ptr(np) }.to_string_lossy().into_owned()
+                    };
+                    col_names.push(name);
+                }
+                let mut rows = Vec::new();
+                loop {
+                    let src = unsafe { (api.step)(stmt) };
+                    if src == SQLITE_ROW {
+                        let mut entries = Vec::with_capacity(col_names.len());
+                        for (i, name) in col_names.iter().enumerate() {
+                            let c = i as c_int;
+                            let val = match unsafe { (api.column_type)(stmt, c) } {
+                                SQLITE_INTEGER => Value::int(unsafe { (api.column_int64)(stmt, c) }),
+                                SQLITE_FLOAT => Value::num(unsafe { (api.column_double)(stmt, c) }),
+                                SQLITE_TEXT => {
+                                    let p = unsafe { (api.column_text)(stmt, c) };
+                                    let n = unsafe { (api.column_bytes)(stmt, c) }.max(0) as usize;
+                                    if p.is_null() || n == 0 {
+                                        Value::String(String::new())
+                                    } else {
+                                        let bytes = unsafe { std::slice::from_raw_parts(p, n) };
+                                        Value::String(String::from_utf8_lossy(bytes).into_owned())
+                                    }
+                                }
+                                SQLITE_BLOB => {
+                                    let p = unsafe { (api.column_text)(stmt, c) };
+                                    let n = unsafe { (api.column_bytes)(stmt, c) }.max(0) as usize;
+                                    if p.is_null() || n == 0 {
+                                        Value::String(String::new())
+                                    } else {
+                                        let bytes = unsafe { std::slice::from_raw_parts(p, n) };
+                                        Value::String(crate::crypto::to_hex(bytes))
+                                    }
+                                }
+                                _ => Value::Null,
+                            };
+                            entries.push((name.clone(), val));
+                        }
+                        rows.push(Value::Object(entries));
+                    } else if src == SQLITE_DONE {
+                        break;
+                    } else {
+                        return Err(format!("sqlite3 error: {}", errmsg(api, db)));
+                    }
+                }
+                if col_count > 0 || !rows.is_empty() {
+                    last_rows = rows;
+                }
+            }
+            if tail.is_null() || tail == ptr {
+                break;
+            }
+            ptr = tail;
+        }
+        Ok(Value::Array(last_rows))
+    }
+}
+
+fn sqlite_query_native(db_path: &str, sql: &str) -> Option<Result<Value, String>> {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    {
+        let api = sqlite_ffi::load().ok()?;
+        Some(sqlite_ffi::query_readonly(api, db_path, sql))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (db_path, sql);
+        None
+    }
+}
 
 fn cmd_sqlite(args: &Args) -> Result<(), String> {
     let db_path = args.req_pos(0, "db.sqlite")?;
@@ -809,10 +1073,14 @@ fn cmd_sqlite(args: &Args) -> Result<(), String> {
         _ => "unknown",
     };
 
-    let sqlite_bin = resolve_tool("sqlite3");
     if let Some(query) = sql {
-        let bin = sqlite_bin.ok_or_else(|| {
-            "sqlite3 binary not found (run 'dakun env ensure sqlite3')".to_string()
+        if let Some(native_res) = sqlite_query_native(db_path, query) {
+            let rows = native_res?;
+            print_json(&rows, !args.has("minify"));
+            return Ok(());
+        }
+        let bin = resolve_tool("sqlite3").ok_or_else(|| {
+            "sqlite3 library and CLI binary not found (run 'dakun env ensure sqlite3')".to_string()
         })?;
         let (code, stdout, stderr) =
             run_cmd_capture(&bin, &["-readonly", "-json", db_path, query])?;
@@ -830,23 +1098,26 @@ fn cmd_sqlite(args: &Args) -> Result<(), String> {
     }
 
     // Default: schema & table summary
+    const SCHEMA_SQL: &str =
+        "SELECT type, name, sql FROM sqlite_master WHERE type IN ('table','view') ORDER BY name;";
     let mut tables = Value::Array(Vec::new());
-    let has_sqlite = sqlite_bin.is_some();
-    if let Some(bin) = sqlite_bin {
-        let (code, stdout, _) = run_cmd_capture(
-            &bin,
-            &[
-                "-readonly",
-                "-json",
-                db_path,
-                "SELECT type, name, sql FROM sqlite_master WHERE type IN ('table','view') ORDER BY name;",
-            ],
-        )?;
-        if code == 0 && !stdout.trim().is_empty()
-            && let Ok(v) = json::parse(stdout.trim()) {
-                tables = v;
-            }
-    }
+    let has_sqlite = if let Some(native_res) = sqlite_query_native(db_path, SCHEMA_SQL) {
+        if let Ok(v) = native_res {
+            tables = v;
+        }
+        true
+    } else if let Some(bin) = resolve_tool("sqlite3") {
+        let (code, stdout, _) = run_cmd_capture(&bin, &["-readonly", "-json", db_path, SCHEMA_SQL])?;
+        if code == 0
+            && !stdout.trim().is_empty()
+            && let Ok(v) = json::parse(stdout.trim())
+        {
+            tables = v;
+        }
+        true
+    } else {
+        false
+    };
 
     let mut pairs = vec![
         ("path", Value::str_val(db_path)),
@@ -859,7 +1130,7 @@ fn cmd_sqlite(args: &Args) -> Result<(), String> {
     if !has_sqlite {
         pairs.push((
             "note",
-            Value::str_val("sqlite3 CLI not found; run 'dakun env ensure sqlite3' to inspect tables and run queries"),
+            Value::str_val("sqlite3 library/CLI not found; run 'dakun env ensure sqlite3' to inspect tables and run queries"),
         ));
     }
     print_json(&Value::obj(pairs), !args.has("minify"));
@@ -1401,5 +1672,119 @@ impl<'a> MathParser<'a> {
             };
         }
         Ok(val)
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+mod sqlite_tests {
+    use super::*;
+    use std::ffi::{CString, c_char, c_void};
+
+    fn create_test_db(api: &sqlite_ffi::SqliteFns, path: &str, stmts: &[&str]) {
+        const SQLITE_OPEN_READWRITE_CREATE: std::ffi::c_int = 6;
+        let cpath = CString::new(path).unwrap();
+        let mut db: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            (api.open_v2)(cpath.as_ptr(), &mut db, SQLITE_OPEN_READWRITE_CREATE, std::ptr::null())
+        };
+        assert_eq!(rc, 0, "open_v2 failed");
+        for sql in stmts {
+            let csql = CString::new(*sql).unwrap();
+            let mut stmt: *mut c_void = std::ptr::null_mut();
+            let mut tail: *const c_char = std::ptr::null();
+            let prc = unsafe { (api.prepare_v2)(db, csql.as_ptr(), -1, &mut stmt, &mut tail) };
+            assert_eq!(prc, 0, "prepare_v2 failed for {sql}");
+            let src = unsafe { (api.step)(stmt) };
+            assert!(src == 101 || src == 100, "step failed ({src}) for {sql}");
+            unsafe { (api.finalize)(stmt) };
+        }
+        unsafe { (api.close)(db) };
+    }
+
+    #[test]
+    fn native_sqlite_queries_schema_and_readonly() {
+        let api = match sqlite_ffi::load() {
+            Ok(a) => a,
+            Err(e) => {
+                if cfg!(any(target_os = "macos", target_os = "windows")) {
+                    panic!("expected system sqlite3 library on this OS: {e}");
+                }
+                return;
+            }
+        };
+
+        let db_path = std::env::temp_dir().join(format!("dakun_sqlite_test_{}.db", crate::cli::get_pid()));
+        let _ = std::fs::remove_file(&db_path);
+        let db_str = db_path.to_string_lossy().into_owned();
+
+        create_test_db(
+            api,
+            &db_str,
+            &[
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, score REAL, raw BLOB, note TEXT)",
+                "CREATE VIEW top_items AS SELECT name, score FROM items WHERE score > 50",
+                "INSERT INTO items VALUES (1, 'alpha', 98.5, X'DE00ADBEEF', NULL)",
+                "INSERT INTO items VALUES (2, 'beta', 42.0, X'', 'ok')",
+            ],
+        );
+
+        // 1. All column types (INTEGER, TEXT, FLOAT, BLOB with embedded NUL, NULL)
+        let rows = sqlite_ffi::query_readonly(api, &db_str, "SELECT * FROM items ORDER BY id;")
+            .expect("select should succeed");
+        let arr = rows.as_array().expect("rows should be array");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0].get("id").and_then(Value::as_f64), Some(1.0));
+        assert_eq!(arr[0].get("name").and_then(Value::as_str), Some("alpha"));
+        assert_eq!(arr[0].get("score").and_then(Value::as_f64), Some(98.5));
+        assert_eq!(arr[0].get("raw").and_then(Value::as_str), Some("de00adbeef"));
+        assert_eq!(arr[0].get("note"), Some(&Value::Null));
+        assert_eq!(arr[1].get("raw").and_then(Value::as_str), Some(""));
+        assert_eq!(arr[1].get("note").and_then(Value::as_str), Some("ok"));
+
+        // 2. Multi-statement SQL returns last statement yielding columns/rows, ignoring trailing comments
+        let multi = sqlite_ffi::query_readonly(
+            api,
+            &db_str,
+            "SELECT 1 AS first; SELECT name FROM top_items; /* trailing */  ",
+        )
+        .expect("multi-statement should succeed");
+        let marr = multi.as_array().unwrap();
+        assert_eq!(marr.len(), 1);
+        assert_eq!(marr[0].get("name").and_then(Value::as_str), Some("alpha"));
+
+        // 3. Empty result set
+        let empty = sqlite_ffi::query_readonly(api, &db_str, "SELECT * FROM items WHERE id = 999;")
+            .expect("empty select should succeed");
+        assert_eq!(empty.as_array().unwrap().len(), 0);
+
+        // 4. Schema summary query
+        let schema = sqlite_ffi::query_readonly(
+            api,
+            &db_str,
+            "SELECT type, name, sql FROM sqlite_master WHERE type IN ('table','view') ORDER BY name;",
+        )
+        .expect("schema query should succeed");
+        let sarr = schema.as_array().unwrap();
+        assert_eq!(sarr.len(), 2);
+        assert_eq!(sarr[0].get("name").and_then(Value::as_str), Some("items"));
+        assert_eq!(sarr[1].get("name").and_then(Value::as_str), Some("top_items"));
+
+        // 5. Read-only safety blocks writes
+        let write_err = sqlite_ffi::query_readonly(api, &db_str, "INSERT INTO items (id) VALUES (3);")
+            .expect_err("write must fail on readonly connection");
+        assert!(
+            write_err.to_ascii_lowercase().contains("readonly"),
+            "unexpected readonly error: {write_err}"
+        );
+
+        // 6. Syntax error reported cleanly
+        let syn_err = sqlite_ffi::query_readonly(api, &db_str, "SELEC * FROM items;")
+            .expect_err("syntax error must fail");
+        assert!(
+            syn_err.contains("sqlite3 error"),
+            "unexpected syntax error: {syn_err}"
+        );
+
+        let _ = std::fs::remove_file(&db_path);
     }
 }
