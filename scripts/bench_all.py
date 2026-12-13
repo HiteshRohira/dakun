@@ -43,7 +43,7 @@ def parse_args():
 
 ARGS = parse_args()
 SCRATCH = ARGS.work_dir
-BINARY = ARGS.dakun_binary
+BINARY = str(Path(ARGS.dakun_binary).resolve())
 OUT_JSON = ARGS.out_json
 RUNS = ARGS.runs
 INCLUDE_LIVE_SCREEN = ARGS.include_live_screen

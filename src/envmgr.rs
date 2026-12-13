@@ -113,34 +113,7 @@ fn is_executable_file(p: &Path) -> bool {
     }
 }
 
-#[cfg(target_os = "windows")]
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn GetFileAttributesW(lp_file_name: *const u16) -> u32;
-}
-
-#[cfg(target_os = "windows")]
-const WIN_INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
-#[cfg(target_os = "windows")]
-const WIN_FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-#[cfg(target_os = "windows")]
-const WIN_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-
-#[cfg(target_os = "windows")]
-fn is_executable_file(p: &Path) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    let wide: Vec<u16> = p.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
-    if attrs == WIN_INVALID_FILE_ATTRIBUTES || (attrs & WIN_FILE_ATTRIBUTE_DIRECTORY) != 0 {
-        false
-    } else if (attrs & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-        p.is_file()
-    } else {
-        true
-    }
-}
-
-#[cfg(not(any(unix, target_os = "windows")))]
+#[cfg(not(unix))]
 fn is_executable_file(p: &Path) -> bool {
     p.is_file()
 }
@@ -262,9 +235,20 @@ fn find_exe_recursive(dir: &Path, names: &[String], depth: usize) -> Option<Path
     None
 }
 
-/// Batch-resolve a list of tools by directly probing candidate paths per unique directory.
-/// Avoids enumerating huge PATH directories (like `C:\Windows\System32` or `/usr/bin`) via `read_dir`,
-/// while preserving Windows `.exe` > `.cmd` > `.bat` > bare precedence and `WindowsApps` stub skipping.
+/// Batch-resolve a list of tools per unique directory.
+/// On Windows, listing each directory once via `read_dir` beats ~1,000+ per-candidate NTFS/Defender
+/// stat calls across `.exe`/`.cmd`/`.bat`. On Unix, direct candidate probing avoids enumerating huge
+/// directories like `/usr/bin` and Homebrew's `bin`.
+/// Resolve the first available tool from `tools` in a single batch PATH scan on Windows.
+#[cfg(target_os = "windows")]
+pub fn resolve_any_tool(tools: &[&str]) -> Option<(usize, String)> {
+    let path_var = crate::cli::env_var("PATH");
+    resolve_many_tools(tools, path_var.as_deref())
+        .into_iter()
+        .enumerate()
+        .find_map(|(i, p)| p.map(|bin| (i, bin)))
+}
+
 fn resolve_many_tools(tools: &[&str], path_var: Option<&str>) -> Vec<Option<String>> {
     let mut results: Vec<Option<String>> = vec![None; tools.len()];
     let mut remaining = tools.len();
@@ -290,45 +274,44 @@ fn resolve_many_tools(tools: &[&str], path_var: Option<&str>) -> Vec<Option<Stri
 
     #[cfg(target_os = "windows")]
     let probe_dir = |dir: &Path, skip_py_stub: bool, results: &mut [Option<String>], remaining: &mut usize| {
-        use std::os::windows::ffi::OsStrExt;
         if *remaining == 0 {
             return;
         }
-        let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
-        if wide.is_empty() {
+        let Ok(rd) = std::fs::read_dir(dir) else {
             return;
-        }
-        wide.push(0);
-        let dir_attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
-        if dir_attrs == WIN_INVALID_FILE_ATTRIBUTES || (dir_attrs & WIN_FILE_ATTRIBUTE_DIRECTORY) == 0 {
-            return;
-        }
-        wide.pop();
-        if !matches!(wide.last(), Some(&0x5C | &0x2F)) {
-            wide.push(b'\\' as u16);
-        }
-        let base_len = wide.len();
-        for (idx, &tool) in tools.iter().enumerate() {
-            if results[idx].is_some() {
+        };
+        let mut best: Vec<Option<(u8, String)>> = vec![None; tools.len()];
+        for ent in rd.flatten() {
+            let fname_os = ent.file_name();
+            let Some(fname) = fname_os.to_str() else {
                 continue;
-            }
-            if skip_py_stub && matches!(tool, "python" | "python3") {
-                continue;
-            }
-            for en in &candidates[idx] {
-                wide.truncate(base_len);
-                wide.extend(en.encode_utf16());
-                wide.push(0);
-                let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
-                if attrs != WIN_INVALID_FILE_ATTRIBUTES && (attrs & WIN_FILE_ATTRIBUTE_DIRECTORY) == 0 {
-                    let cand = dir.join(en);
-                    if (attrs & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0 && !cand.is_file() {
-                        continue;
-                    }
-                    results[idx] = Some(cand.to_string_lossy().into_owned());
-                    *remaining -= 1;
-                    break;
+            };
+            let b = fname.as_bytes();
+            let (stem, rank): (&str, u8) = if b.len() > 4 && b[b.len() - 4..].eq_ignore_ascii_case(b".exe") {
+                (&fname[..b.len() - 4], 0)
+            } else if b.len() > 4 && b[b.len() - 4..].eq_ignore_ascii_case(b".cmd") {
+                (&fname[..b.len() - 4], 1)
+            } else if b.len() > 4 && b[b.len() - 4..].eq_ignore_ascii_case(b".bat") {
+                (&fname[..b.len() - 4], 2)
+            } else {
+                (fname, 3)
+            };
+            for (idx, &tool) in tools.iter().enumerate() {
+                if results[idx].is_some()
+                    || (skip_py_stub && matches!(tool, "python" | "python3"))
+                    || best[idx].as_ref().is_some_and(|(r, _)| *r <= rank)
+                {
+                    continue;
                 }
+                if stem.eq_ignore_ascii_case(tool) && is_executable_file(&ent.path()) {
+                    best[idx] = Some((rank, ent.path().to_string_lossy().into_owned()));
+                }
+            }
+        }
+        for (idx, slot) in best.into_iter().enumerate() {
+            if let Some((_, path)) = slot {
+                results[idx] = Some(path);
+                *remaining -= 1;
             }
         }
     };

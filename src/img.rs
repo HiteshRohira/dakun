@@ -1223,20 +1223,39 @@ fn cmd_raster(args: &Args) -> Result<(), String> {
         return run_raster_tool("sips", "sips", &["-s", "format", "png", "-Z", &size_s, inp, "--out", out_path], inp, out_path, args);
     }
 
-    if let Some(resvg) = crate::envmgr::resolve_tool("resvg") {
-        return run_raster_tool("resvg", &resvg, &["-w", &size_s, inp, out_path], inp, out_path, args);
+    #[cfg(target_os = "windows")]
+    if let Some((idx, bin)) = crate::envmgr::resolve_any_tool(&["resvg", "rsvg-convert", "magick", "inkscape"]) {
+        return match idx {
+            0 => run_raster_tool("resvg", &bin, &["-w", &size_s, inp, out_path], inp, out_path, args),
+            1 => run_raster_tool("rsvg-convert", &bin, &["-w", &size_s, "-o", out_path, inp], inp, out_path, args),
+            2 => {
+                let geom = format!("{size_s}x");
+                run_raster_tool("magick", &bin, &["-background", "none", inp, "-resize", &geom, out_path], inp, out_path, args)
+            }
+            _ => {
+                let w_arg = format!("--export-width={size_s}");
+                let out_arg = format!("--export-filename={out_path}");
+                run_raster_tool("inkscape", &bin, &[inp, "--export-type=png", &w_arg, &out_arg], inp, out_path, args)
+            }
+        };
     }
-    if let Some(rsvg) = crate::envmgr::resolve_tool("rsvg-convert") {
-        return run_raster_tool("rsvg-convert", &rsvg, &["-w", &size_s, "-o", out_path, inp], inp, out_path, args);
-    }
-    if let Some(magick) = crate::envmgr::resolve_tool("magick") {
-        let geom = format!("{size_s}x");
-        return run_raster_tool("magick", &magick, &["-background", "none", inp, "-resize", &geom, out_path], inp, out_path, args);
-    }
-    if let Some(inkscape) = crate::envmgr::resolve_tool("inkscape") {
-        let w_arg = format!("--export-width={size_s}");
-        let out_arg = format!("--export-filename={out_path}");
-        return run_raster_tool("inkscape", &inkscape, &[inp, "--export-type=png", &w_arg, &out_arg], inp, out_path, args);
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(resvg) = crate::envmgr::resolve_tool("resvg") {
+            return run_raster_tool("resvg", &resvg, &["-w", &size_s, inp, out_path], inp, out_path, args);
+        }
+        if let Some(rsvg) = crate::envmgr::resolve_tool("rsvg-convert") {
+            return run_raster_tool("rsvg-convert", &rsvg, &["-w", &size_s, "-o", out_path, inp], inp, out_path, args);
+        }
+        if let Some(magick) = crate::envmgr::resolve_tool("magick") {
+            let geom = format!("{size_s}x");
+            return run_raster_tool("magick", &magick, &["-background", "none", inp, "-resize", &geom, out_path], inp, out_path, args);
+        }
+        if let Some(inkscape) = crate::envmgr::resolve_tool("inkscape") {
+            let w_arg = format!("--export-width={size_s}");
+            let out_arg = format!("--export-filename={out_path}");
+            return run_raster_tool("inkscape", &inkscape, &[inp, "--export-type=png", &w_arg, &out_arg], inp, out_path, args);
+        }
     }
 
     #[cfg(target_os = "macos")]

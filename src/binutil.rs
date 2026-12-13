@@ -1271,7 +1271,7 @@ mod mac_sign {
 /// Scan a dpkg info directory (`*.list` files) for an exact line matching any candidate path.
 /// Returns `Ok(Some((pkg_raw, matched_path)))`, `Ok(None)` if directory was readable with no match,
 /// or `Err(())` if the directory could not be read (caller should fall back to `dpkg -S`).
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(unix, test)))]
 fn scan_dpkg_info_lists(info_dir: &Path, candidates: &[String]) -> Result<Option<(String, String)>, ()> {
     let rd = std::fs::read_dir(info_dir).map_err(|_| ())?;
     let cand_bytes: Vec<&[u8]> = candidates.iter().map(|s| s.as_bytes()).collect();
@@ -1673,6 +1673,7 @@ mod tests {
         assert_eq!(libs, vec!["REAL.DLL".to_string()]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn scan_dpkg_info_lists_matches_exact_path_only() {
         let dir = std::env::temp_dir().join(format!("dakun_dpkg_test_{}", std::process::id()));
