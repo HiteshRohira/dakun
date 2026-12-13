@@ -34,7 +34,7 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
             );
             Ok(())
         }
-        other => Err(format!("unknown net subcommand '{other}' (try 'dakun net help')")),
+        other => Err(crate::cli::unknown_sub("net", other)),
     }
 }
 
@@ -387,7 +387,7 @@ fn cmd_fetch(args: &Args) -> Result<(), String> {
         if !http_ok {
             pairs.push(("error", Value::str_val(&http_err)));
         }
-        print_json(&Value::obj(pairs), !args.has("minify"));
+        args.emit_obj(pairs);
         if fail {
             return Err(crate::cli::REPORTED);
         }
@@ -403,7 +403,7 @@ fn cmd_fetch(args: &Args) -> Result<(), String> {
         if !http_ok {
             pairs.push(("error", Value::str_val(&http_err)));
         }
-        print_json(&Value::obj(pairs), !args.has("minify"));
+        args.emit_obj(pairs);
         if fail {
             return Err(crate::cli::REPORTED);
         }
@@ -431,8 +431,7 @@ fn cmd_probe(args: &Args) -> Result<(), String> {
         .header("accept-ranges")
         .map(|v| v.eq_ignore_ascii_case("bytes"))
         .unwrap_or(false);
-    print_json(
-        &Value::obj(vec![
+    args.emit_obj(vec![
             ("url", Value::str_val(url)),
             ("final_url", Value::str_val(&resp.final_url)),
             ("status", Value::uint(resp.status as u64)),
@@ -448,9 +447,7 @@ fn cmd_probe(args: &Args) -> Result<(), String> {
                 ]),
             ),
             ("headers", hdr_obj),
-        ]),
-        !args.has("minify"),
-    );
+        ]);
     Ok(())
 }
 
@@ -502,8 +499,7 @@ fn cmd_extract(args: &Args) -> Result<(), String> {
     let max_text = args.opt_usize("limit", 4000)?;
     let snippet: String = text.chars().take(max_text).collect();
 
-    print_json(
-        &Value::obj(vec![
+    args.emit_obj(vec![
             ("source", Value::str_val(target)),
             ("title", Value::str_val(title.trim())),
             ("meta", Value::Object(meta_og)),
@@ -511,9 +507,7 @@ fn cmd_extract(args: &Args) -> Result<(), String> {
             ("link_count", Value::uint(links.len() as u64)),
             ("links", Value::Array(links)),
             ("text", Value::str_val(snippet)),
-        ]),
-        !args.has("minify"),
-    );
+        ]);
     Ok(())
 }
 
@@ -772,14 +766,11 @@ fn cmd_wait(args: &Args) -> Result<(), String> {
 
     loop {
         if probe_ready_once(target) {
-            print_json(
-                &Value::obj(vec![
+            args.emit_obj(vec![
                     ("ready", Value::Bool(true)),
                     ("target", Value::str_val(target)),
                     ("elapsed_ms", Value::num((start.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0)),
-                ]),
-                !args.has("minify"),
-            );
+                ]);
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -799,7 +790,7 @@ fn cmd_cdp(args: &Args) -> Result<(), String> {
     let targets = json::parse(&String::from_utf8_lossy(&resp.body))?;
 
     if op == "list" {
-        print_json(&targets, !args.has("minify"));
+        args.emit_json(&targets);
         return Ok(());
     }
 
@@ -814,7 +805,7 @@ fn cmd_cdp(args: &Args) -> Result<(), String> {
             .ok_or_else(|| "no inspectable CDP target with webSocketDebuggerUrl found".to_string())?;
         let reply = ws_cdp_eval(ws_url, expr)?;
         let parsed = json::parse(&reply).unwrap_or_else(|_| Value::str_val(reply));
-        print_json(&parsed, !args.has("minify"));
+        args.emit_json(&parsed);
         return Ok(());
     }
 

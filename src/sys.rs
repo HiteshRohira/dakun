@@ -2,7 +2,7 @@
 
 #[cfg(not(target_os = "windows"))]
 use crate::cli::run_cmd_capture;
-use crate::cli::{Args, print_json};
+use crate::cli::Args;
 use crate::envmgr;
 use crate::json::Value;
 
@@ -32,7 +32,7 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
             );
             Ok(())
         }
-        other => Err(format!("unknown sys subcommand '{other}' (try 'dakun sys help')")),
+        other => Err(crate::cli::unknown_sub("sys", other)),
     }
 }
 
@@ -46,7 +46,7 @@ fn cmd_free_port(args: &Args) -> Result<(), String> {
     if args.has("raw") {
         crate::cli::write_stdout_line(&port.to_string());
     } else {
-        print_json(&Value::obj(vec![("port", Value::uint(port as u64))]), !args.has("minify"));
+        args.emit_obj(vec![("port", Value::uint(port as u64))]);
     }
     Ok(())
 }
@@ -108,7 +108,6 @@ pub fn list_ports(filter_port: Option<u16>) -> Result<Vec<Value>, String> {
 /// Linux: read listening TCP sockets straight from /proc (no lsof/ss needed, works in minimal containers).
 #[cfg(target_os = "linux")]
 fn linux_listeners(filter_port: Option<u16>) -> Vec<Value> {
-    use std::collections::HashMap;
     // inode -> (address, port)
     let mut socks: Vec<(u64, String, u16)> = Vec::new();
     for (file, v6) in [("/proc/net/tcp", false), ("/proc/net/tcp6", true)] {
@@ -144,9 +143,11 @@ fn linux_listeners(filter_port: Option<u16>) -> Vec<Value> {
             }
         }
     }
-    let mut owners: HashMap<u64, (u64, String)> = HashMap::new();
+    // (inode, pid, comm)
+    let mut owners: Vec<(u64, u64, String)> = Vec::new();
     if !socks.is_empty() {
-        let wanted: std::collections::HashSet<u64> = socks.iter().map(|(i, ..)| *i).collect();
+        let mut wanted: Vec<u64> = socks.iter().map(|(i, ..)| *i).collect();
+        crate::cli::sort_by(&mut wanted, |a, b| a.cmp(b));
         if let Ok(procs) = std::fs::read_dir("/proc") {
             'outer: for e in procs.flatten() {
                 let Ok(pid) = e.file_name().to_string_lossy().parse::<u64>() else { continue };
@@ -158,11 +159,11 @@ fn linux_listeners(filter_port: Option<u16>) -> Vec<Value> {
                     let t = target.to_string_lossy();
                     let Some(ino) = t.strip_prefix("socket:[").and_then(|r| r.strip_suffix(']')) else { continue };
                     let Ok(ino) = ino.parse::<u64>() else { continue };
-                    if wanted.contains(&ino) && !owners.contains_key(&ino) {
+                    if wanted.binary_search(&ino).is_ok() && !owners.iter().any(|(i, ..)| *i == ino) {
                         let comm = comm_cache.get_or_insert_with(|| {
                             std::fs::read_to_string(pdir.join("comm")).unwrap_or_default().trim().to_string()
                         });
-                        owners.insert(ino, (pid, comm.clone()));
+                        owners.push((ino, pid, comm.clone()));
                         if owners.len() == wanted.len() {
                             break 'outer;
                         }
@@ -175,11 +176,11 @@ fn linux_listeners(filter_port: Option<u16>) -> Vec<Value> {
         .into_iter()
         .map(|(ino, addr, port)| {
             // pid/process are null when the socket belongs to another user's process we cannot inspect.
-            let owner = owners.get(&ino);
+            let owner = owners.iter().find(|(i, ..)| *i == ino);
             Value::obj(vec![
-                ("pid", owner.map(|o| Value::uint(o.0)).unwrap_or(Value::Null)),
-                ("process", owner.map(|o| Value::str_val(&o.1)).unwrap_or(Value::Null)),
-                ("address", Value::str_val(&addr)),
+                ("pid", owner.map(|o| Value::uint(o.1)).unwrap_or(Value::Null)),
+                ("process", owner.map(|o| Value::str_val(&o.2)).unwrap_or(Value::Null)),
+                ("address", Value::String(addr)),
                 ("port", Value::uint(port as u64)),
             ])
         })
@@ -196,13 +197,10 @@ fn cmd_ports(args: &Args) -> Result<(), String> {
         None => None,
     };
     let rows = list_ports(filter_port)?;
-    print_json(
-        &Value::obj(vec![
+    args.emit_obj(vec![
             ("count", Value::uint(rows.len() as u64)),
             ("listeners", Value::Array(rows)),
-        ]),
-        !args.has("minify"),
-    );
+        ]);
     Ok(())
 }
 
@@ -301,13 +299,10 @@ fn cmd_ps(args: &Args) -> Result<(), String> {
         }
     }
 
-    print_json(
-        &Value::obj(vec![
+    args.emit_obj(vec![
             ("count", Value::uint(procs.len() as u64)),
             ("processes", Value::Array(procs)),
-        ]),
-        !args.has("minify"),
-    );
+        ]);
     Ok(())
 }
 
@@ -408,16 +403,13 @@ fn cmd_du(args: &Args) -> Result<(), String> {
         })
         .collect();
 
-    print_json(
-        &Value::obj(vec![
+    args.emit_obj(vec![
             ("path", Value::str_val(root.to_string_lossy())),
             ("total_bytes", Value::uint(grand_total)),
             ("total_size", Value::str_val(human_bytes(grand_total))),
             ("total_files", Value::uint(grand_files)),
             ("entries", Value::Array(items)),
-        ]),
-        !args.has("minify"),
-    );
+        ]);
     Ok(())
 }
 
@@ -551,13 +543,10 @@ fn cmd_kill(args: &Args) -> Result<(), String> {
         }
     }
 
-    print_json(
-        &Value::obj(vec![
+    args.emit_obj(vec![
             ("target", Value::str_val(target)),
             ("killed_pids", Value::Array(killed)),
-        ]),
-        !args.has("minify"),
-    );
+        ]);
     Ok(())
 }
 
@@ -641,7 +630,7 @@ fn cmd_info(args: &Args) -> Result<(), String> {
         }
     }
 
-    print_json(&Value::obj(pairs), !args.has("minify"));
+    args.emit_obj(pairs);
     Ok(())
 }
 
@@ -658,27 +647,21 @@ fn cmd_settings(args: &Args) -> Result<(), String> {
         if code != 0 {
             return Err(format!("defaults read failed: {}", stderr.trim()));
         }
-        print_json(
-            &Value::obj(vec![
+        args.emit_obj(vec![
                 ("domain", Value::str_val(domain)),
                 ("key", key.map(Value::str_val).unwrap_or(Value::Null)),
                 ("value", Value::str_val(stdout.trim())),
-            ]),
-            !args.has("minify"),
-        );
+            ]);
         Ok(())
     }
     #[cfg(target_os = "windows")]
     {
         let val = crate::winapi::reg_query(domain, key)?;
-        print_json(
-            &Value::obj(vec![
+        args.emit_obj(vec![
                 ("domain", Value::str_val(domain)),
                 ("key", key.map(Value::str_val).unwrap_or(Value::Null)),
                 ("value", val),
-            ]),
-            !args.has("minify"),
-        );
+            ]);
         Ok(())
     }
     #[cfg(target_os = "linux")]
@@ -695,14 +678,11 @@ fn cmd_settings(args: &Args) -> Result<(), String> {
             if code != 0 {
                 return Err(format!("dconf {sub} failed: {}", stderr.trim()));
             }
-            print_json(
-                &Value::obj(vec![
+            args.emit_obj(vec![
                     ("domain", Value::str_val(domain)),
                     ("key", key.map(Value::str_val).unwrap_or(Value::Null)),
                     ("value", Value::str_val(stdout.trim())),
-                ]),
-                !args.has("minify"),
-            );
+                ]);
             return Ok(());
         }
         let gsettings = crate::envmgr::resolve_tool("gsettings").ok_or_else(|| {
@@ -713,14 +693,11 @@ fn cmd_settings(args: &Args) -> Result<(), String> {
             if code != 0 {
                 return Err(format!("gsettings get failed: {}", stderr.trim()));
             }
-            print_json(
-                &Value::obj(vec![
+            args.emit_obj(vec![
                     ("domain", Value::str_val(domain)),
                     ("key", Value::str_val(k)),
                     ("value", Value::str_val(stdout.trim())),
-                ]),
-                !args.has("minify"),
-            );
+                ]);
             return Ok(());
         }
         let (code, stdout, stderr) = run_cmd_capture(&gsettings, &["list-recursively", domain])?;
@@ -735,15 +712,12 @@ fn cmd_settings(args: &Args) -> Result<(), String> {
                 entries.push((k.to_string(), Value::str_val(v.trim())));
             }
         }
-        print_json(
-            &Value::obj(vec![
+        args.emit_obj(vec![
                 ("domain", Value::str_val(domain)),
                 ("key", Value::Null),
                 ("value", Value::str_val(stdout.trim())),
                 ("entries", Value::Object(entries)),
-            ]),
-            !args.has("minify"),
-        );
+            ]);
         Ok(())
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -942,7 +916,6 @@ mod mac_proc {
     }
 
     unsafe extern "C" {
-        fn proc_listallpids(buffer: *mut c_void, buffersize: c_int) -> c_int;
         fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *mut c_void, buffersize: c_int) -> c_int;
         fn proc_pidfdinfo(pid: c_int, fd: c_int, flavor: c_int, buffer: *mut c_void, buffersize: c_int) -> c_int;
         fn proc_name(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
@@ -958,16 +931,11 @@ mod mac_proc {
         fn mach_timebase_info(info: *mut MachTimebaseInfo) -> c_int;
     }
 
-    fn cstr_lossy(buf: &[u8]) -> String {
-        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        String::from_utf8_lossy(&buf[..end]).into_owned()
-    }
-
     fn get_proc_name(pid: i32) -> String {
         let mut buf = [0u8; 256];
         let n = unsafe { proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
         if n > 0 {
-            let s = cstr_lossy(&buf);
+            let s = crate::dylib::cstr_lossy(&buf);
             if !s.is_empty() {
                 return s;
             }
@@ -975,7 +943,7 @@ mod mac_proc {
         let mut pbuf = [0u8; 4096];
         let pn = unsafe { proc_pidpath(pid, pbuf.as_mut_ptr().cast(), pbuf.len() as u32) };
         if pn > 0 {
-            let p = cstr_lossy(&pbuf);
+            let p = crate::dylib::cstr_lossy(&pbuf);
             return p.rsplit('/').next().unwrap_or(&p).to_string();
         }
         String::new()
@@ -983,22 +951,11 @@ mod mac_proc {
 
     /// List listening TCP sockets natively via `libproc` (matches `lsof -nP -iTCP -sTCP:LISTEN`).
     pub fn listeners(filter_port: Option<u16>) -> Vec<Value> {
-        let est = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
-        if est <= 0 {
+        let mut pids = crate::dylib::list_all_pids();
+        if pids.is_empty() {
             return Vec::new();
         }
-        let mut pids = vec![0i32; (est as usize) + 128];
-        let npids = unsafe {
-            proc_listallpids(
-                pids.as_mut_ptr().cast(),
-                (pids.len() * std::mem::size_of::<i32>()) as c_int,
-            )
-        };
-        if npids <= 0 {
-            return Vec::new();
-        }
-        pids.truncate((npids as usize).min(pids.len()));
-        pids.sort_unstable();
+        crate::cli::sort_by(&mut pids, |a, b| a.cmp(b));
 
         let fd_sz = std::mem::size_of::<ProcFdInfo>();
         let sock_sz = std::mem::size_of::<SocketFdInfo>() as c_int;
@@ -1067,7 +1024,7 @@ mod mac_proc {
                 out.push(Value::obj(vec![
                     ("pid", Value::uint(pid as u64)),
                     ("process", Value::str_val(proc_str.as_str())),
-                    ("address", Value::str_val(addr)),
+                    ("address", Value::String(addr)),
                     ("port", Value::uint(port as u64)),
                 ]));
             }
@@ -1088,7 +1045,7 @@ mod mac_proc {
             let mut actual = cap * elem_sz;
             if unsafe { sysctl(mib.as_ptr(), 3, buf.as_mut_ptr().cast(), &mut actual, std::ptr::null(), 0) } == 0 {
                 buf.truncate((actual / elem_sz).min(buf.len()));
-                buf.sort_unstable_by_key(|k| k.p_pid);
+                crate::cli::sort_by(&mut buf, |a, b| a.p_pid.cmp(&b.p_pid));
                 return buf;
             }
         }
@@ -1136,7 +1093,7 @@ mod mac_proc {
         }
         let pn = unsafe { proc_pidpath(pid, path_buf.as_mut_ptr().cast(), path_buf.len() as u32) };
         if pn > 0 {
-            let p = cstr_lossy(path_buf);
+            let p = crate::dylib::cstr_lossy(path_buf);
             if !p.is_empty() {
                 return (Some(p.clone()), p);
             }
@@ -1159,15 +1116,25 @@ mod mac_proc {
         if pn.len() > comm.len() { pn } else { comm.to_string() }
     }
 
-    pub fn procs(me: u64, filter: Option<&str>, in_args: bool, limit: usize) -> Vec<ProcRow> {
+    fn collect_procs(
+        me: u64,
+        filter: Option<&str>,
+        in_args: bool,
+        limit: usize,
+        with_metrics: bool,
+    ) -> Vec<ProcRow> {
         let kinfos = all_kinfo_procs();
-        let mut tb = MachTimebaseInfo { numer: 1, denom: 1 };
-        unsafe { mach_timebase_info(&mut tb) };
-        let ns_per_tick = tb.numer as f64 / tb.denom.max(1) as f64;
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0);
+        let (ns_per_tick, now_secs) = if with_metrics {
+            let mut tb = MachTimebaseInfo { numer: 1, denom: 1 };
+            unsafe { mach_timebase_info(&mut tb) };
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0);
+            (tb.numer as f64 / tb.denom.max(1) as f64, now)
+        } else {
+            (0.0, 0.0)
+        };
 
         let task_sz = std::mem::size_of::<ProcTaskInfo>() as c_int;
         let mut args_buf = vec![0u8; 8192];
@@ -1183,7 +1150,7 @@ mod mac_proc {
             if me != 0 && (pid == me || ppid == me) {
                 continue;
             }
-            let comm = cstr_lossy(&kp.p_comm);
+            let comm = crate::dylib::cstr_lossy(&kp.p_comm);
 
             // Fast pre-filter by process name before expensive per-PID syscalls when `--args` is off.
             if let Some(f) = filter
@@ -1210,17 +1177,21 @@ mod mac_proc {
                 }
             }
 
-            let mut ti: ProcTaskInfo = unsafe { std::mem::zeroed() };
-            let got = unsafe {
-                proc_pidinfo(kp.p_pid, PROC_PIDTASKINFO, 0, (&mut ti as *mut ProcTaskInfo).cast(), task_sz)
-            };
-            let (rss_kb, cpu) = if got == task_sz {
-                let rss = ti.pti_resident_size / 1024;
-                let cpu_secs = ti.pti_total_user.saturating_add(ti.pti_total_system) as f64 * ns_per_tick / 1e9;
-                let start_secs = kp.start_tv_sec as f64 + kp.start_tv_usec as f64 / 1e6;
-                let elapsed = now_secs - start_secs;
-                let pct = if elapsed > 0.0 { (cpu_secs / elapsed * 1000.0).round() / 10.0 } else { 0.0 };
-                (rss, pct)
+            let (rss_kb, cpu) = if with_metrics {
+                let mut ti: ProcTaskInfo = unsafe { std::mem::zeroed() };
+                let got = unsafe {
+                    proc_pidinfo(kp.p_pid, PROC_PIDTASKINFO, 0, (&mut ti as *mut ProcTaskInfo).cast(), task_sz)
+                };
+                if got == task_sz {
+                    let rss = ti.pti_resident_size / 1024;
+                    let cpu_secs = ti.pti_total_user.saturating_add(ti.pti_total_system) as f64 * ns_per_tick / 1e9;
+                    let start_secs = kp.start_tv_sec as f64 + kp.start_tv_usec as f64 / 1e6;
+                    let elapsed = now_secs - start_secs;
+                    let pct = if elapsed > 0.0 { (cpu_secs / elapsed * 1000.0).round() / 10.0 } else { 0.0 };
+                    (rss, pct)
+                } else {
+                    (0, 0.0)
+                }
             } else {
                 (0, 0.0)
             };
@@ -1241,29 +1212,12 @@ mod mac_proc {
         out
     }
 
+    pub fn procs(me: u64, filter: Option<&str>, in_args: bool, limit: usize) -> Vec<ProcRow> {
+        collect_procs(me, filter, in_args, limit, true)
+    }
+
     pub fn procs_for_kill() -> Vec<ProcRow> {
-        let kinfos = all_kinfo_procs();
-        let mut args_buf = vec![0u8; 8192];
-        let mut path_buf = [0u8; 4096];
-        let mut out = Vec::with_capacity(kinfos.len());
-        for kp in &kinfos {
-            if kp.p_pid <= 0 {
-                continue;
-            }
-            let comm = cstr_lossy(&kp.p_comm);
-            let (exec_path, cmd) = fetch_cmd(kp.p_pid, &comm, &mut args_buf, &mut path_buf);
-            let name = resolve_full_name(kp.p_pid, &comm, exec_path.as_deref());
-            out.push(ProcRow {
-                pid: kp.p_pid as u64,
-                ppid: kp.e_ppid.max(0) as u64,
-                starttime: kp.start_tv_sec.max(0) as u64,
-                rss_kb: 0,
-                cpu: 0.0,
-                name,
-                cmd,
-            });
-        }
-        out
+        collect_procs(0, None, false, usize::MAX, false)
     }
 
     #[cfg(test)]
@@ -1364,7 +1318,7 @@ fn linux_procs() -> Vec<ProcRow> {
         let cmd = if cmd.is_empty() { format!("[{name}]") } else { cmd };
         out.push(ProcRow { pid, ppid: num(1), starttime: num(19), rss_kb: num(21) * page_kb, cpu, name, cmd });
     }
-    out.sort_by_key(|p| p.pid);
+    crate::cli::sort_by(&mut out, |a, b| a.pid.cmp(&b.pid));
     out
 }
 

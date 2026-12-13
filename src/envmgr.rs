@@ -2,7 +2,7 @@
 //! Eliminates missing-CLI errors (rg, ffmpeg, 7z, gh, adb, jadx, innoextract, sqlite3) and Windows PATH staleness.
 
 use crate::binutil;
-use crate::cli::{Args, print_json, run_cmd_capture};
+use crate::cli::{Args, run_cmd_capture};
 use crate::json::Value;
 use crate::net;
 use std::path::{Path, PathBuf};
@@ -43,7 +43,7 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
             );
             Ok(())
         }
-        other => Err(format!("unknown env subcommand '{other}' (try 'dakun env help')")),
+        other => Err(crate::cli::unknown_sub("env", other)),
     }
 }
 
@@ -452,13 +452,10 @@ fn cmd_list(args: &Args) -> Result<(), String> {
             ("path", resolved.map(Value::String).unwrap_or(Value::Null)),
         ]));
     }
-    print_json(
-        &Value::obj(vec![
+    args.emit_obj(vec![
             ("cache_dir", Value::str_val(dakun_tools_dir().to_string_lossy())),
             ("tools", Value::Array(rows)),
-        ]),
-        !args.has("minify"),
-    );
+        ]);
     Ok(())
 }
 
@@ -472,14 +469,11 @@ fn cmd_which(args: &Args) -> Result<(), String> {
             if args.has("raw") {
                 crate::cli::write_stdout_line(&p);
             } else {
-                print_json(
-                    &Value::obj(vec![
+                args.emit_obj(vec![
                         ("tool", Value::str_val(name)),
                         ("found", Value::Bool(true)),
                         ("path", Value::str_val(p)),
-                    ]),
-                    !args.has("minify"),
-                );
+                    ]);
             }
             Ok(())
         }
@@ -490,7 +484,7 @@ fn cmd_which(args: &Args) -> Result<(), String> {
 fn cmd_path(args: &Args) -> Result<(), String> {
     let p = dakun_bin_dir();
     if args.has("json") {
-        print_json(&Value::obj(vec![("bin_dir", Value::str_val(p.to_string_lossy()))]), !args.has("minify"));
+        args.emit_obj(vec![("bin_dir", Value::str_val(p.to_string_lossy()))]);
     } else {
         crate::cli::write_stdout_line(&p.to_string_lossy());
     }
@@ -500,15 +494,12 @@ fn cmd_path(args: &Args) -> Result<(), String> {
 fn cmd_ensure(args: &Args) -> Result<(), String> {
     let tool = args.req_pos(0, "tool")?;
     let (action, path) = ensure_tool(tool, args.has("force"))?;
-    print_json(
-        &Value::obj(vec![
+    args.emit_obj(vec![
             ("ok", Value::Bool(true)),
             ("tool", Value::str_val(tool)),
             ("action", Value::str_val(action)),
             ("path", path.map(Value::String).unwrap_or(Value::Null)),
-        ]),
-        !args.has("minify"),
-    );
+        ]);
     Ok(())
 }
 
@@ -784,7 +775,7 @@ pub fn cmd_doctor(args: &Args) -> Result<(), String> {
         ("missing", Value::Array(missing)),
         ("warnings", Value::Array(warnings)),
     ]);
-    print_json(&out, !args.has("minify"));
+    args.emit_json(&out);
     Ok(())
 }
 
@@ -843,7 +834,7 @@ fn cmd_dotenv(args: &Args) -> Result<(), String> {
         pairs.push(("not_in_example", Value::Array(extra)));
     }
     pairs.push(("keys", Value::Array(keys_out)));
-    print_json(&Value::obj(pairs), !args.has("minify"));
+    args.emit_obj(pairs);
     Ok(())
 }
 

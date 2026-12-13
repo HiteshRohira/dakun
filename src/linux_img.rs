@@ -1631,10 +1631,13 @@ fn gif_quantize(rgba: &[u8]) -> (Vec<[u8; 3]>, Vec<u8>, bool) {
         }
         let Some(bi) = best_bi else { break };
         let (s, e) = boxes[bi];
-        buckets[s..e].sort_unstable_by_key(|&k| match best_ch {
-            0 => (k >> 10) & 31,
-            1 => (k >> 5) & 31,
-            _ => k & 31,
+        crate::cli::sort_by(&mut buckets[s..e], |&a, &b| {
+            let key = |k: u16| match best_ch {
+                0 => (k >> 10) & 31,
+                1 => (k >> 5) & 31,
+                _ => k & 31,
+            };
+            key(a).cmp(&key(b))
         });
         let total: u64 = buckets[s..e].iter().map(|&k| counts[k as usize] as u64).sum();
         let half = total / 2;

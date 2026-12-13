@@ -60,8 +60,7 @@ pub fn cmd_bench(raw: &[String]) -> Result<(), String> {
     };
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
 
-    print_json(
-        &Value::obj(vec![
+    args.emit_obj(vec![
             ("command", Value::str_val(cmd_slice.join(" "))),
             ("runs", Value::uint(runs as u64)),
             ("warmup", Value::uint(warmup as u64)),
@@ -74,9 +73,7 @@ pub fn cmd_bench(raw: &[String]) -> Result<(), String> {
             ("max_ms", Value::num(r2(*times_ms.last().unwrap()))),
             ("mean_ms", Value::num(r2(mean))),
             ("stddev_ms", Value::num(r2(var.sqrt()))),
-        ]),
-        !args.has("minify"),
-    );
+        ]);
     Ok(())
 }
 
@@ -242,21 +239,18 @@ pub fn cmd_run(raw: &[String]) -> Result<(), String> {
             if failed {
                 pairs.push(("error", Value::String(run_err_msg("--then command", timed_out, timeout_sec, code))));
             }
-            print_json(&Value::obj(pairs), !args.has("minify"));
+            args.emit_obj(pairs);
             if failed {
                 return Err(crate::cli::REPORTED);
             }
         } else {
-            print_json(
-                &Value::obj(vec![
+            args.emit_obj(vec![
                     ("ok", Value::Bool(true)),
                     ("ready", Value::Bool(true)),
                     ("target", Value::str_val(wait_target)),
                     ("ready_ms", Value::num(ready_ms)),
                     ("server_torn_down", Value::Bool(true)),
-                ]),
-                !args.has("minify"),
-            );
+                ]);
         }
         return Ok(());
     }
@@ -947,16 +941,13 @@ pub fn cmd_log(args: &Args) -> Result<(), String> {
         })
         .collect();
 
-    print_json(
-        &Value::obj(vec![
+    args.emit_obj(vec![
             ("source", Value::str_val(file.unwrap_or("stdin"))),
             ("total_lines", Value::uint(lines.len() as u64)),
             ("matched_lines", Value::uint(total_matches)),
             ("unique_errors", Value::uint(items.len() as u64)),
             ("errors", Value::Array(items)),
-        ]),
-        !args.has("minify"),
-    );
+        ]);
     Ok(())
 }
 

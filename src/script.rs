@@ -2,7 +2,7 @@
 //! Lets an AI agent save a reusable script once and run it by name with declared args,
 //! hard timeouts, and automatic JSON stdout parsing.
 
-use crate::cli::{Args, env_var_nonempty, print_help, print_json, read_input_string};
+use crate::cli::{Args, env_var_nonempty, print_help, read_input_string};
 use crate::crypto::{sha256, to_hex};
 use crate::envmgr::resolve_tool;
 use crate::json::{self, Value};
@@ -89,7 +89,7 @@ impl Obj {
     }
     #[inline(never)]
     fn print(self, args: &Args) {
-        print_json(&Value::Object(self.0), !args.has("minify"));
+        args.emit_json(&Value::Object(self.0));
     }
 }
 

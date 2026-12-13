@@ -19,24 +19,197 @@ unsafe impl Send for Lib {}
 unsafe impl Sync for Lib {}
 
 impl Lib {
+    #[inline(never)]
     pub fn open(path: &str) -> Result<Self, String> {
         let cpath = CString::new(path).map_err(|_| "invalid dylib path".to_string())?;
         let h = unsafe { dlopen(cpath.as_ptr(), RTLD_LAZY) };
         if h.is_null() {
-            Err(format!("failed to dlopen {path}"))
+            let mut msg = String::from("failed to dlopen ");
+            msg.push_str(path);
+            Err(msg)
         } else {
             Ok(Self(h))
         }
     }
 
-    pub unsafe fn sym<T>(&self, name: &[u8]) -> Result<T, String> {
-        let p = unsafe { dlsym(self.0, name.as_ptr() as *const c_char) };
-        if p.is_null() {
-            let s = std::str::from_utf8(&name[..name.len().saturating_sub(1)]).unwrap_or("?");
-            return Err(format!("missing symbol {s}"));
+    /// Resolve NUL-separated symbol names in `packed` into `out` (every resolved pointer is non-null).
+    #[inline(never)]
+    pub fn load_packed(&self, packed: &[u8], out: &mut [*mut c_void]) -> Result<(), String> {
+        let mut idx = 0;
+        let mut start = 0;
+        while idx < out.len() && start < packed.len() {
+            let p = unsafe { dlsym(self.0, packed.as_ptr().add(start) as *const c_char) };
+            if p.is_null() {
+                return Err("missing dylib symbol".to_string());
+            }
+            out[idx] = p;
+            idx += 1;
+            while start < packed.len() && packed[start] != 0 {
+                start += 1;
+            }
+            start += 1;
         }
-        Ok(unsafe { std::mem::transmute_copy(&p) })
+        if idx != out.len() {
+            return Err("symbol table mismatch".to_string());
+        }
+        Ok(())
     }
+}
+
+/// Lazily load and cache a `#[repr(C)]` table of function/data pointers from a single dylib.
+#[inline(never)]
+pub fn load_cached_table(
+    slot: &AtomicPtr<c_void>,
+    paths: &[&str],
+    packed_syms: &[u8],
+    count: usize,
+) -> Result<*const c_void, String> {
+    let p = slot.load(Ordering::Acquire);
+    if !p.is_null() {
+        return Ok(p);
+    }
+    let mut lib_res = Err(String::new());
+    for &path in paths {
+        lib_res = Lib::open(path);
+        if lib_res.is_ok() {
+            break;
+        }
+    }
+    let lib = lib_res?;
+    let mut table = vec![std::ptr::null_mut::<c_void>(); count].into_boxed_slice();
+    lib.load_packed(packed_syms, &mut table)?;
+    let raw = Box::into_raw(table) as *mut c_void;
+    match slot.compare_exchange(std::ptr::null_mut(), raw, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => Ok(raw),
+        Err(existing) => {
+            let _ = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(raw as *mut *mut c_void, count)) };
+            Ok(existing)
+        }
+    }
+}
+
+/// Shared lazy CoreFoundation API + helpers (used by ImageIO, CoreGraphics, Accessibility, and Security).
+#[repr(C)]
+pub struct CfFns {
+    pub data_create: unsafe extern "C" fn(*const c_void, *const u8, isize) -> *const c_void,
+    pub data_create_mutable: unsafe extern "C" fn(*const c_void, isize) -> *mut c_void,
+    pub data_get_length: unsafe extern "C" fn(*const c_void) -> isize,
+    pub data_get_byte_ptr: unsafe extern "C" fn(*const c_void) -> *const u8,
+    pub str_create: unsafe extern "C" fn(*const c_void, *const u8, isize, u32, u8) -> *const c_void,
+    pub str_get_cstr: unsafe extern "C" fn(*const c_void, *mut u8, isize, u32) -> u8,
+    pub dict_get: unsafe extern "C" fn(*const c_void, *const c_void) -> *const c_void,
+    pub array_count: unsafe extern "C" fn(*const c_void) -> isize,
+    pub array_at: unsafe extern "C" fn(*const c_void, isize) -> *const c_void,
+    pub num_get_val: unsafe extern "C" fn(*const c_void, isize, *mut c_void) -> u8,
+    pub url_from_fs: unsafe extern "C" fn(*const c_void, *const u8, isize, u8) -> *const c_void,
+    pub release: unsafe extern "C" fn(*const c_void),
+    pub bool_true_ptr: *const *const c_void,
+}
+
+const _: () = assert!(std::mem::size_of::<CfFns>() == 13 * std::mem::size_of::<*mut c_void>());
+
+static CF_API: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+pub fn cf() -> Result<&'static CfFns, String> {
+    let p = load_cached_table(
+        &CF_API,
+        &["/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"],
+        b"CFDataCreate\0CFDataCreateMutable\0CFDataGetLength\0CFDataGetBytePtr\0\
+CFStringCreateWithBytes\0CFStringGetCString\0CFDictionaryGetValue\0\
+CFArrayGetCount\0CFArrayGetValueAtIndex\0CFNumberGetValue\0\
+CFURLCreateFromFileSystemRepresentation\0CFRelease\0kCFBooleanTrue\0",
+        13,
+    )?;
+    Ok(unsafe { &*(p as *const CfFns) })
+}
+
+const K_CF_UTF8: u32 = 0x0800_0100;
+const K_CF_NUM_SINT64: isize = 4;
+const K_CF_NUM_FLOAT64: isize = 6;
+
+impl CfFns {
+    #[inline(never)]
+    pub fn cf_str(&self, s: &str) -> *const c_void {
+        unsafe { (self.str_create)(std::ptr::null(), s.as_ptr(), s.len() as isize, K_CF_UTF8, 0) }
+    }
+
+    #[inline(never)]
+    pub fn read_str(&self, ptr: *const c_void) -> Option<String> {
+        if ptr.is_null() {
+            return None;
+        }
+        let mut buf = [0u8; 512];
+        if unsafe { (self.str_get_cstr)(ptr, buf.as_mut_ptr(), buf.len() as isize, K_CF_UTF8) } == 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        Some(String::from_utf8_lossy(&buf[..end]).into_owned())
+    }
+
+    #[inline(never)]
+    pub fn read_i64(&self, ptr: *const c_void) -> Option<i64> {
+        if ptr.is_null() {
+            return None;
+        }
+        let mut out = 0i64;
+        let ok = unsafe { (self.num_get_val)(ptr, K_CF_NUM_SINT64, (&mut out as *mut i64).cast()) };
+        (ok != 0).then_some(out)
+    }
+
+    #[inline(never)]
+    pub fn read_f64(&self, ptr: *const c_void) -> Option<f64> {
+        if ptr.is_null() {
+            return None;
+        }
+        let mut out = 0.0f64;
+        let ok = unsafe { (self.num_get_val)(ptr, K_CF_NUM_FLOAT64, (&mut out as *mut f64).cast()) };
+        (ok != 0).then_some(out)
+    }
+
+    #[inline(never)]
+    pub fn release_all(&self, ptrs: &[*const c_void]) {
+        for &p in ptrs {
+            if !p.is_null() {
+                unsafe { (self.release)(p) };
+            }
+        }
+    }
+}
+
+/// Extract a UTF-8 string up to the first NUL byte in `buf`.
+pub fn cstr_from_buf(buf: &[u8]) -> &str {
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    std::str::from_utf8(&buf[..end]).unwrap_or("")
+}
+
+/// Extract a lossy UTF-8 `String` up to the first NUL byte in `buf`.
+pub fn cstr_lossy(buf: &[u8]) -> String {
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+/// Shared `libproc::proc_listallpids` wrapper (used by `screen` and `sys`).
+#[inline(never)]
+pub fn list_all_pids() -> Vec<i32> {
+    unsafe extern "C" {
+        fn proc_listallpids(buffer: *mut c_void, buffersize: c_int) -> c_int;
+    }
+    let est = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
+    if est <= 0 {
+        return Vec::new();
+    }
+    let mut pids = vec![0i32; (est as usize) + 128];
+    let count = unsafe {
+        proc_listallpids(
+            pids.as_mut_ptr().cast(),
+            (pids.len() * std::mem::size_of::<i32>()) as c_int,
+        )
+    };
+    if count <= 0 {
+        return Vec::new();
+    }
+    pids.truncate((count as usize).min(pids.len()));
+    pids
 }
 
 // --- Lazy /usr/lib/libz.1.dylib (replaces miniz_oxide / flate2 / zlib-rs on macOS) ---
@@ -59,6 +232,7 @@ struct ZStream {
     reserved: usize,
 }
 
+#[repr(C)]
 struct ZlibFns {
     inflate_init2: unsafe extern "C" fn(*mut ZStream, c_int, *const c_char, c_int) -> c_int,
     inflate: unsafe extern "C" fn(*mut ZStream, c_int) -> c_int,
@@ -68,26 +242,18 @@ struct ZlibFns {
     deflate_end: unsafe extern "C" fn(*mut ZStream) -> c_int,
 }
 
-static ZLIB: AtomicPtr<ZlibFns> = AtomicPtr::new(std::ptr::null_mut());
+const _: () = assert!(std::mem::size_of::<ZlibFns>() == 6 * std::mem::size_of::<*mut c_void>());
+
+static ZLIB: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 fn zlib() -> Result<&'static ZlibFns, String> {
-    let p = ZLIB.load(Ordering::Acquire);
-    if !p.is_null() {
-        return Ok(unsafe { &*p });
-    }
-    let lib = Lib::open("/usr/lib/libz.1.dylib")?;
-    let fns = Box::into_raw(Box::new(unsafe {
-        ZlibFns {
-            inflate_init2: lib.sym(b"inflateInit2_\0")?,
-            inflate: lib.sym(b"inflate\0")?,
-            inflate_end: lib.sym(b"inflateEnd\0")?,
-            deflate_init2: lib.sym(b"deflateInit2_\0")?,
-            deflate: lib.sym(b"deflate\0")?,
-            deflate_end: lib.sym(b"deflateEnd\0")?,
-        }
-    }));
-    ZLIB.store(fns, Ordering::Release);
-    Ok(unsafe { &*fns })
+    let p = load_cached_table(
+        &ZLIB,
+        &["/usr/lib/libz.1.dylib"],
+        b"inflateInit2_\0inflate\0inflateEnd\0deflateInit2_\0deflate\0deflateEnd\0",
+        6,
+    )?;
+    Ok(unsafe { &*(p as *const ZlibFns) })
 }
 
 const Z_OK: c_int = 0;
@@ -214,6 +380,7 @@ pub fn zlib_deflate(input: &[u8], level: c_int, window_bits: c_int) -> Result<Ve
 
 // --- Lazy /usr/lib/libcurl.4.dylib for HTTPS (eliminates Security.framework + native-tls) ---
 
+#[repr(C)]
 struct CurlFns {
     easy_init: unsafe extern "C" fn() -> *mut c_void,
     easy_cleanup: unsafe extern "C" fn(*mut c_void),
@@ -224,27 +391,19 @@ struct CurlFns {
     slist_free_all: unsafe extern "C" fn(*mut c_void),
 }
 
-static CURL: AtomicPtr<CurlFns> = AtomicPtr::new(std::ptr::null_mut());
+const _: () = assert!(std::mem::size_of::<CurlFns>() == 7 * std::mem::size_of::<*mut c_void>());
+
+static CURL: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 fn curl() -> Result<&'static CurlFns, String> {
-    let p = CURL.load(Ordering::Acquire);
-    if !p.is_null() {
-        return Ok(unsafe { &*p });
-    }
-    let lib = Lib::open("/usr/lib/libcurl.4.dylib")?;
-    let fns = Box::into_raw(Box::new(unsafe {
-        CurlFns {
-            easy_init: lib.sym(b"curl_easy_init\0")?,
-            easy_cleanup: lib.sym(b"curl_easy_cleanup\0")?,
-            easy_perform: lib.sym(b"curl_easy_perform\0")?,
-            easy_setopt: lib.sym(b"curl_easy_setopt\0")?,
-            easy_getinfo: lib.sym(b"curl_easy_getinfo\0")?,
-            slist_append: lib.sym(b"curl_slist_append\0")?,
-            slist_free_all: lib.sym(b"curl_slist_free_all\0")?,
-        }
-    }));
-    CURL.store(fns, Ordering::Release);
-    Ok(unsafe { &*fns })
+    let p = load_cached_table(
+        &CURL,
+        &["/usr/lib/libcurl.4.dylib"],
+        b"curl_easy_init\0curl_easy_cleanup\0curl_easy_perform\0curl_easy_setopt\0\
+curl_easy_getinfo\0curl_slist_append\0curl_slist_free_all\0",
+        7,
+    )?;
+    Ok(unsafe { &*(p as *const CurlFns) })
 }
 
 unsafe extern "C" fn curl_write_cb(ptr: *const u8, size: usize, nmemb: usize, userdata: *mut c_void) -> usize {
@@ -394,107 +553,90 @@ struct CGRect {
     h: f64,
 }
 
-struct ImageIoFns {
-    cf_data_create: unsafe extern "C" fn(*const c_void, *const u8, isize) -> *const c_void,
-    cf_data_create_mutable: unsafe extern "C" fn(*const c_void, isize) -> *mut c_void,
-    cf_data_get_length: unsafe extern "C" fn(*const c_void) -> isize,
-    cf_data_get_byte_ptr: unsafe extern "C" fn(*const c_void) -> *const u8,
-    cf_string_create: unsafe extern "C" fn(*const c_void, *const u8, isize, u32, u8) -> *const c_void,
-    cf_release: unsafe extern "C" fn(*const c_void),
-
-    cg_color_space_rgb: unsafe extern "C" fn() -> *const c_void,
-    cg_color_space_release: unsafe extern "C" fn(*const c_void),
-    cg_image_get_width: unsafe extern "C" fn(*const c_void) -> usize,
-    cg_image_get_height: unsafe extern "C" fn(*const c_void) -> usize,
-    cg_image_release: unsafe extern "C" fn(*const c_void),
-    cg_bitmap_ctx_create: unsafe extern "C" fn(*mut u8, usize, usize, usize, usize, *const c_void, u32) -> *const c_void,
-    cg_bitmap_ctx_create_image: unsafe extern "C" fn(*const c_void) -> *const c_void,
-    cg_ctx_draw_image: unsafe extern "C" fn(*const c_void, CGRect, *const c_void),
-    cg_ctx_release: unsafe extern "C" fn(*const c_void),
-
-    iio_src_create: unsafe extern "C" fn(*const c_void, *const c_void) -> *const c_void,
-    iio_src_create_image: unsafe extern "C" fn(*const c_void, usize, *const c_void) -> *const c_void,
-    iio_dest_create: unsafe extern "C" fn(*mut c_void, *const c_void, usize, *const c_void) -> *const c_void,
-    iio_dest_add: unsafe extern "C" fn(*const c_void, *const c_void, *const c_void),
-    iio_dest_finalize: unsafe extern "C" fn(*const c_void) -> u8,
+#[repr(C)]
+struct CgImgFns {
+    color_space_rgb: unsafe extern "C" fn() -> *const c_void,
+    color_space_release: unsafe extern "C" fn(*const c_void),
+    image_get_width: unsafe extern "C" fn(*const c_void) -> usize,
+    image_get_height: unsafe extern "C" fn(*const c_void) -> usize,
+    image_release: unsafe extern "C" fn(*const c_void),
+    bitmap_ctx_create: unsafe extern "C" fn(*mut u8, usize, usize, usize, usize, *const c_void, u32) -> *const c_void,
+    bitmap_ctx_create_image: unsafe extern "C" fn(*const c_void) -> *const c_void,
+    ctx_draw_image: unsafe extern "C" fn(*const c_void, CGRect, *const c_void),
+    ctx_release: unsafe extern "C" fn(*const c_void),
 }
 
-static IIO: AtomicPtr<ImageIoFns> = AtomicPtr::new(std::ptr::null_mut());
+const _: () = assert!(std::mem::size_of::<CgImgFns>() == 9 * std::mem::size_of::<*mut c_void>());
 
-fn iio() -> Result<&'static ImageIoFns, String> {
-    let p = IIO.load(Ordering::Acquire);
-    if !p.is_null() {
-        return Ok(unsafe { &*p });
-    }
-    let cf = Lib::open("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")?;
-    let cg = Lib::open("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")?;
-    let io = Lib::open("/System/Library/Frameworks/ImageIO.framework/ImageIO")?;
-    let fns = Box::into_raw(Box::new(unsafe {
-        ImageIoFns {
-            cf_data_create: cf.sym(b"CFDataCreate\0")?,
-            cf_data_create_mutable: cf.sym(b"CFDataCreateMutable\0")?,
-            cf_data_get_length: cf.sym(b"CFDataGetLength\0")?,
-            cf_data_get_byte_ptr: cf.sym(b"CFDataGetBytePtr\0")?,
-            cf_string_create: cf.sym(b"CFStringCreateWithBytes\0")?,
-            cf_release: cf.sym(b"CFRelease\0")?,
+#[repr(C)]
+struct IoFns {
+    src_create: unsafe extern "C" fn(*const c_void, *const c_void) -> *const c_void,
+    src_create_image: unsafe extern "C" fn(*const c_void, usize, *const c_void) -> *const c_void,
+    dest_create: unsafe extern "C" fn(*mut c_void, *const c_void, usize, *const c_void) -> *const c_void,
+    dest_add: unsafe extern "C" fn(*const c_void, *const c_void, *const c_void),
+    dest_finalize: unsafe extern "C" fn(*const c_void) -> u8,
+}
 
-            cg_color_space_rgb: cg.sym(b"CGColorSpaceCreateDeviceRGB\0")?,
-            cg_color_space_release: cg.sym(b"CGColorSpaceRelease\0")?,
-            cg_image_get_width: cg.sym(b"CGImageGetWidth\0")?,
-            cg_image_get_height: cg.sym(b"CGImageGetHeight\0")?,
-            cg_image_release: cg.sym(b"CGImageRelease\0")?,
-            cg_bitmap_ctx_create: cg.sym(b"CGBitmapContextCreate\0")?,
-            cg_bitmap_ctx_create_image: cg.sym(b"CGBitmapContextCreateImage\0")?,
-            cg_ctx_draw_image: cg.sym(b"CGContextDrawImage\0")?,
-            cg_ctx_release: cg.sym(b"CGContextRelease\0")?,
+const _: () = assert!(std::mem::size_of::<IoFns>() == 5 * std::mem::size_of::<*mut c_void>());
 
-            iio_src_create: io.sym(b"CGImageSourceCreateWithData\0")?,
-            iio_src_create_image: io.sym(b"CGImageSourceCreateImageAtIndex\0")?,
-            iio_dest_create: io.sym(b"CGImageDestinationCreateWithData\0")?,
-            iio_dest_add: io.sym(b"CGImageDestinationAddImage\0")?,
-            iio_dest_finalize: io.sym(b"CGImageDestinationFinalize\0")?,
-        }
-    }));
-    IIO.store(fns, Ordering::Release);
-    Ok(unsafe { &*fns })
+static CG_IMG: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static IO_API: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+fn iio() -> Result<(&'static CfFns, &'static CgImgFns, &'static IoFns), String> {
+    let c = cf()?;
+    let g = load_cached_table(
+        &CG_IMG,
+        &["/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"],
+        b"CGColorSpaceCreateDeviceRGB\0CGColorSpaceRelease\0CGImageGetWidth\0CGImageGetHeight\0\
+CGImageRelease\0CGBitmapContextCreate\0CGBitmapContextCreateImage\0CGContextDrawImage\0CGContextRelease\0",
+        9,
+    )?;
+    let o = load_cached_table(
+        &IO_API,
+        &["/System/Library/Frameworks/ImageIO.framework/ImageIO"],
+        b"CGImageSourceCreateWithData\0CGImageSourceCreateImageAtIndex\0\
+CGImageDestinationCreateWithData\0CGImageDestinationAddImage\0CGImageDestinationFinalize\0",
+        5,
+    )?;
+    Ok((c, unsafe { &*(g as *const CgImgFns) }, unsafe { &*(o as *const IoFns) }))
 }
 
 /// Decode any image format supported by Apple ImageIO (JPEG, WebP, PNG, GIF, BMP, ICO, TIFF, HEIC) into straight RGBA8.
 pub fn imageio_decode(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-    let f = iio()?;
+    let (c, g, o) = iio()?;
     unsafe {
-        let cf_data = (f.cf_data_create)(std::ptr::null(), bytes.as_ptr(), bytes.len() as isize);
+        let cf_data = (c.data_create)(std::ptr::null(), bytes.as_ptr(), bytes.len() as isize);
         if cf_data.is_null() {
             return Err("CFDataCreate failed".to_string());
         }
-        let src = (f.iio_src_create)(cf_data, std::ptr::null());
-        (f.cf_release)(cf_data);
+        let src = (o.src_create)(cf_data, std::ptr::null());
+        (c.release)(cf_data);
         if src.is_null() {
             return Err("CGImageSourceCreateWithData failed".to_string());
         }
-        let cg_img = (f.iio_src_create_image)(src, 0, std::ptr::null());
-        (f.cf_release)(src);
+        let cg_img = (o.src_create_image)(src, 0, std::ptr::null());
+        (c.release)(src);
         if cg_img.is_null() {
             return Err("unsupported or corrupt image data".to_string());
         }
-        let w = (f.cg_image_get_width)(cg_img);
-        let h = (f.cg_image_get_height)(cg_img);
+        let w = (g.image_get_width)(cg_img);
+        let h = (g.image_get_height)(cg_img);
         if w == 0 || h == 0 {
-            (f.cg_image_release)(cg_img);
+            (g.image_release)(cg_img);
             return Err("empty image".to_string());
         }
         let mut rgba = vec![0u8; w * h * 4];
-        let cs = (f.cg_color_space_rgb)();
+        let cs = (g.color_space_rgb)();
         // kCGImageAlphaPremultipliedLast (1) | kCGBitmapByteOrder32Big (4 << 12 = 0x4000)
-        let ctx = (f.cg_bitmap_ctx_create)(rgba.as_mut_ptr(), w, h, 8, w * 4, cs, 1 | 0x4000);
-        (f.cg_color_space_release)(cs);
+        let ctx = (g.bitmap_ctx_create)(rgba.as_mut_ptr(), w, h, 8, w * 4, cs, 1 | 0x4000);
+        (g.color_space_release)(cs);
         if ctx.is_null() {
-            (f.cg_image_release)(cg_img);
+            (g.image_release)(cg_img);
             return Err("CGBitmapContextCreate failed".to_string());
         }
-        (f.cg_ctx_draw_image)(ctx, CGRect { x: 0.0, y: 0.0, w: w as f64, h: h as f64 }, cg_img);
-        (f.cg_ctx_release)(ctx);
-        (f.cg_image_release)(cg_img);
+        (g.ctx_draw_image)(ctx, CGRect { x: 0.0, y: 0.0, w: w as f64, h: h as f64 }, cg_img);
+        (g.ctx_release)(ctx);
+        (g.image_release)(cg_img);
 
         // Un-premultiply alpha for pixels where 0 < a < 255
         for px in rgba.as_chunks_mut::<4>().0 {
@@ -511,7 +653,7 @@ pub fn imageio_decode(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 
 /// Encode straight RGBA8 into a format supported by Apple ImageIO (e.g. "public.jpeg", "public.png", "com.compuserve.gif", "com.microsoft.bmp").
 pub fn imageio_encode(w: u32, h: u32, rgba: &[u8], uti: &str, opaque: bool) -> Result<Vec<u8>, String> {
-    let f = iio()?;
+    let (c, g, o) = iio()?;
     let mut premul = rgba.to_vec();
     if opaque {
         for px in premul.as_chunks_mut::<4>().0 {
@@ -529,43 +671,43 @@ pub fn imageio_encode(w: u32, h: u32, rgba: &[u8], uti: &str, opaque: bool) -> R
     }
 
     unsafe {
-        let cs = (f.cg_color_space_rgb)();
+        let cs = (g.color_space_rgb)();
         let bitmap_info = if opaque { 5 | 0x4000 } else { 1 | 0x4000 }; // kCGImageAlphaNoneSkipLast (5) vs PremultipliedLast (1)
-        let ctx = (f.cg_bitmap_ctx_create)(premul.as_mut_ptr(), w as usize, h as usize, 8, w as usize * 4, cs, bitmap_info);
-        (f.cg_color_space_release)(cs);
+        let ctx = (g.bitmap_ctx_create)(premul.as_mut_ptr(), w as usize, h as usize, 8, w as usize * 4, cs, bitmap_info);
+        (g.color_space_release)(cs);
         if ctx.is_null() {
             return Err("CGBitmapContextCreate failed".to_string());
         }
-        let cg_img = (f.cg_bitmap_ctx_create_image)(ctx);
-        (f.cg_ctx_release)(ctx);
+        let cg_img = (g.bitmap_ctx_create_image)(ctx);
+        (g.ctx_release)(ctx);
         if cg_img.is_null() {
             return Err("CGBitmapContextCreateImage failed".to_string());
         }
-        let out_data = (f.cf_data_create_mutable)(std::ptr::null(), 0);
-        let cf_uti = (f.cf_string_create)(std::ptr::null(), uti.as_ptr(), uti.len() as isize, 0x0800_0100, 0);
-        let dest = (f.iio_dest_create)(out_data, cf_uti, 1, std::ptr::null());
-        (f.cf_release)(cf_uti);
+        let out_data = (c.data_create_mutable)(std::ptr::null(), 0);
+        let cf_uti = c.cf_str(uti);
+        let dest = (o.dest_create)(out_data, cf_uti, 1, std::ptr::null());
+        (c.release)(cf_uti);
         if dest.is_null() {
-            (f.cf_release)(out_data);
-            (f.cg_image_release)(cg_img);
+            (c.release)(out_data);
+            (g.image_release)(cg_img);
             return Err(format!("CGImageDestinationCreateWithData failed for {uti}"));
         }
-        (f.iio_dest_add)(dest, cg_img, std::ptr::null());
-        let ok = (f.iio_dest_finalize)(dest);
-        (f.cf_release)(dest);
-        (f.cg_image_release)(cg_img);
+        (o.dest_add)(dest, cg_img, std::ptr::null());
+        let ok = (o.dest_finalize)(dest);
+        (c.release)(dest);
+        (g.image_release)(cg_img);
         if ok == 0 {
-            (f.cf_release)(out_data);
+            (c.release)(out_data);
             return Err(format!("CGImageDestinationFinalize failed for {uti}"));
         }
-        let len = (f.cf_data_get_length)(out_data) as usize;
-        let ptr = (f.cf_data_get_byte_ptr)(out_data);
+        let len = (c.data_get_length)(out_data) as usize;
+        let ptr = (c.data_get_byte_ptr)(out_data);
         let res = if len > 0 && !ptr.is_null() {
             std::slice::from_raw_parts(ptr, len).to_vec()
         } else {
             Vec::new()
         };
-        (f.cf_release)(out_data);
+        (c.release)(out_data);
         Ok(res)
     }
 }

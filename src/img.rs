@@ -2,7 +2,7 @@
 //! Fast native PNG/JPEG/WebP/BMP/GIF/ICO ops: info, resize, convert, crop, diff, blank-check,
 //! contact-sheet grid stitching, and box/crosshair/label annotation with built-in 5x7 bitmap font.
 
-use crate::cli::{Args, print_json};
+use crate::cli::Args;
 use crate::json::Value;
 use std::path::Path;
 
@@ -30,7 +30,7 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
             );
             Ok(())
         }
-        other => Err(format!("unknown img subcommand '{other}' (try 'dakun img help')")),
+        other => Err(crate::cli::unknown_sub("img", other)),
     }
 }
 
@@ -842,7 +842,7 @@ fn cmd_info(args: &Args) -> Result<(), String> {
             ("luma_stddev", Value::num((stddev * 100.0).round() / 100.0)),
             (
                 "avg_hex",
-                Value::str_val(format!("#{:02x}{:02x}{:02x}", avg[0], avg[1], avg[2])),
+                Value::String(format!("#{:02x}{:02x}{:02x}", avg[0], avg[1], avg[2])),
             ),
         ]));
     }
@@ -851,13 +851,13 @@ fn cmd_info(args: &Args) -> Result<(), String> {
     } else {
         Value::Array(results)
     };
-    print_json(&out, !args.has("minify"));
+    args.emit_json(&out);
     Ok(())
 }
 
 fn cmd_resize(args: &Args) -> Result<(), String> {
     let inp = args.req_pos(0, "input")?;
-    let out_path = args.opt("out").ok_or_else(|| "missing --out <path>".to_string())?;
+    let out_path = args.req_opt("out", "path")?;
     let img = load_img(inp)?;
     let (w, h) = (img.w, img.h);
 
@@ -890,23 +890,20 @@ fn cmd_resize(args: &Args) -> Result<(), String> {
     };
     save_img(&resized, out_path)?;
     let size = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
-    print_json(
-        &Value::obj(vec![
+    args.emit_obj(vec![
             ("ok", Value::Bool(true)),
             ("in", Value::str_val(inp)),
             ("out", Value::str_val(out_path)),
             ("old_dims", Value::Array(vec![Value::uint(w as u64), Value::uint(h as u64)])),
             ("new_dims", Value::Array(vec![Value::uint(nw as u64), Value::uint(nh as u64)])),
             ("size_bytes", Value::uint(size)),
-        ]),
-        !args.has("minify"),
-    );
+        ]);
     Ok(())
 }
 
 fn cmd_crop(args: &Args) -> Result<(), String> {
     let inp = args.req_pos(0, "input")?;
-    let out_path = args.opt("out").ok_or_else(|| "missing --out <path>".to_string())?;
+    let out_path = args.req_opt("out", "path")?;
     let box_str = args
         .opt("box")
         .or_else(|| args.pos(1))
@@ -941,7 +938,7 @@ fn cmd_crop(args: &Args) -> Result<(), String> {
         pairs.push(("requested", bx(x, y, rw, rh)));
         pairs.push(("image_size", Value::Array(vec![Value::uint(iw as u64), Value::uint(ih as u64)])));
     }
-    print_json(&Value::obj(pairs), !args.has("minify"));
+    args.emit_obj(pairs);
     Ok(())
 }
 
@@ -1013,8 +1010,7 @@ fn cmd_diff(args: &Args) -> Result<(), String> {
         Value::Null
     };
 
-    print_json(
-        &Value::obj(vec![
+    args.emit_obj(vec![
             ("identical", Value::Bool(changed_pixels == 0)),
             ("same_dimensions", Value::Bool(same_dims)),
             ("changed_pixels", Value::uint(changed_pixels)),
@@ -1023,9 +1019,7 @@ fn cmd_diff(args: &Args) -> Result<(), String> {
             ("mean_abs_error", Value::num((mae * 1000.0).round() / 1000.0)),
             ("diff_bbox", bbox),
             ("diff_image", args.opt("out").map(Value::str_val).unwrap_or(Value::Null)),
-        ]),
-        !args.has("minify"),
-    );
+        ]);
     Ok(())
 }
 
@@ -1054,7 +1048,7 @@ fn cmd_blank(args: &Args) -> Result<(), String> {
             ("classification", Value::str_val(classification)),
             ("mean_luma", Value::num((luma * 100.0).round() / 100.0)),
             ("luma_stddev", Value::num((stddev * 100.0).round() / 100.0)),
-            ("avg_hex", Value::str_val(format!("#{:02x}{:02x}{:02x}", avg[0], avg[1], avg[2]))),
+            ("avg_hex", Value::String(format!("#{:02x}{:02x}{:02x}", avg[0], avg[1], avg[2]))),
         ]));
     }
     let out = if rows.len() == 1 {
@@ -1062,12 +1056,12 @@ fn cmd_blank(args: &Args) -> Result<(), String> {
     } else {
         Value::Array(rows)
     };
-    print_json(&out, !args.has("minify"));
+    args.emit_json(&out);
     Ok(())
 }
 
 fn cmd_grid(args: &Args) -> Result<(), String> {
-    let out_path = args.opt("out").ok_or_else(|| "missing --out <grid.png>".to_string())?;
+    let out_path = args.req_opt("out", "grid.png")?;
     if args.positionals.is_empty() {
         return Err("provide at least one input image".to_string());
     }
@@ -1085,16 +1079,13 @@ fn cmd_grid(args: &Args) -> Result<(), String> {
         })
         .collect();
     let (gw, gh) = make_grid(&paths, &labels, cols, tile_w, out_path)?;
-    print_json(
-        &Value::obj(vec![
+    args.emit_obj(vec![
             ("ok", Value::Bool(true)),
             ("out", Value::str_val(out_path)),
             ("tiles", Value::uint(paths.len() as u64)),
             ("width", Value::uint(gw as u64)),
             ("height", Value::uint(gh as u64)),
-        ]),
-        !args.has("minify"),
-    );
+        ]);
     Ok(())
 }
 
@@ -1150,7 +1141,7 @@ pub fn make_grid(
 
 fn cmd_annotate(args: &Args) -> Result<(), String> {
     let inp = args.req_pos(0, "input")?;
-    let out_path = args.opt("out").ok_or_else(|| "missing --out <path>".to_string())?;
+    let out_path = args.req_opt("out", "path")?;
     let mut rgba = load_img(inp)?;
     let color = [255, 64, 64, 255];
 
@@ -1180,16 +1171,29 @@ fn cmd_annotate(args: &Args) -> Result<(), String> {
     }
 
     save_img(&rgba, out_path)?;
-    print_json(
-        &Value::obj(vec![("ok", Value::Bool(true)), ("out", Value::str_val(out_path))]),
-        !args.has("minify"),
-    );
+    args.emit_obj(vec![("ok", Value::Bool(true)), ("out", Value::str_val(out_path))]);
     Ok(())
+}
+
+#[inline(never)]
+fn run_raster_tool(
+    tool: &str,
+    bin: &str,
+    cmd_args: &[&str],
+    inp: &str,
+    out_path: &str,
+    args: &Args,
+) -> Result<(), String> {
+    let (code, _, err) = crate::cli::run_cmd_capture(bin, cmd_args)?;
+    if code == 0 {
+        return finish_raster(inp, out_path, tool, args);
+    }
+    Err(format!("{tool} failed: {}", err.trim()))
 }
 
 fn cmd_raster(args: &Args) -> Result<(), String> {
     let inp = args.req_pos(0, "svg_or_icon")?;
-    let out_path = args.opt("out").ok_or_else(|| "missing --out <out.png>".to_string())?;
+    let out_path = args.req_opt("out", "out.png")?;
     let size_px = args.opt_u32("size", 512)?.max(1);
     let size_s = size_px.to_string();
     let ext = Path::new(inp)
@@ -1216,52 +1220,23 @@ fn cmd_raster(args: &Args) -> Result<(), String> {
 
     #[cfg(target_os = "macos")]
     if matches!(ext.as_str(), "icns" | "pdf") {
-        let (code, _, err) = crate::cli::run_cmd_capture(
-            "sips",
-            &["-s", "format", "png", "-Z", &size_s, inp, "--out", out_path],
-        )?;
-        if code == 0 {
-            return finish_raster(inp, out_path, "sips", args);
-        }
-        return Err(format!("sips raster failed: {}", err.trim()));
+        return run_raster_tool("sips", "sips", &["-s", "format", "png", "-Z", &size_s, inp, "--out", out_path], inp, out_path, args);
     }
 
     if let Some(resvg) = crate::envmgr::resolve_tool("resvg") {
-        let (code, _, err) = crate::cli::run_cmd_capture(&resvg, &["-w", &size_s, inp, out_path])?;
-        if code == 0 {
-            return finish_raster(inp, out_path, "resvg", args);
-        }
-        return Err(format!("resvg failed: {}", err.trim()));
+        return run_raster_tool("resvg", &resvg, &["-w", &size_s, inp, out_path], inp, out_path, args);
     }
     if let Some(rsvg) = crate::envmgr::resolve_tool("rsvg-convert") {
-        let (code, _, err) = crate::cli::run_cmd_capture(&rsvg, &["-w", &size_s, "-o", out_path, inp])?;
-        if code == 0 {
-            return finish_raster(inp, out_path, "rsvg-convert", args);
-        }
-        return Err(format!("rsvg-convert failed: {}", err.trim()));
+        return run_raster_tool("rsvg-convert", &rsvg, &["-w", &size_s, "-o", out_path, inp], inp, out_path, args);
     }
     if let Some(magick) = crate::envmgr::resolve_tool("magick") {
         let geom = format!("{size_s}x");
-        let (code, _, err) = crate::cli::run_cmd_capture(
-            &magick,
-            &["-background", "none", inp, "-resize", &geom, out_path],
-        )?;
-        if code == 0 {
-            return finish_raster(inp, out_path, "magick", args);
-        }
-        return Err(format!("magick failed: {}", err.trim()));
+        return run_raster_tool("magick", &magick, &["-background", "none", inp, "-resize", &geom, out_path], inp, out_path, args);
     }
     if let Some(inkscape) = crate::envmgr::resolve_tool("inkscape") {
         let w_arg = format!("--export-width={size_s}");
         let out_arg = format!("--export-filename={out_path}");
-        let (code, _, err) = crate::cli::run_cmd_capture(
-            &inkscape,
-            &[inp, "--export-type=png", &w_arg, &out_arg],
-        )?;
-        if code == 0 {
-            return finish_raster(inp, out_path, "inkscape", args);
-        }
-        return Err(format!("inkscape failed: {}", err.trim()));
+        return run_raster_tool("inkscape", &inkscape, &[inp, "--export-type=png", &w_arg, &out_arg], inp, out_path, args);
     }
 
     #[cfg(target_os = "macos")]
@@ -1293,11 +1268,7 @@ fn cmd_raster(args: &Args) -> Result<(), String> {
         let resvg = path_opt
             .or_else(|| crate::envmgr::resolve_tool("resvg"))
             .ok_or_else(|| "resvg was ensured but could not be resolved on PATH".to_string())?;
-        let (code, _, err) = crate::cli::run_cmd_capture(&resvg, &["-w", &size_s, inp, out_path])?;
-        if code == 0 {
-            return finish_raster(inp, out_path, "resvg", args);
-        }
-        return Err(format!("resvg failed: {}", err.trim()));
+        return run_raster_tool("resvg", &resvg, &["-w", &size_s, inp, out_path], inp, out_path, args);
     }
 
     // Strict built-in fallback for simple geometric SVGs when no external renderer is installed.
@@ -1344,9 +1315,18 @@ impl Default for SvgStyle {
     }
 }
 
+enum SvgShape<'a> {
+    Rect { cx: f64, cy: f64, hx: f64, hy: f64, r: f64 },
+    Circle { cx: f64, cy: f64, r: f64 },
+    Ellipse { cx: f64, cy: f64, rx: f64, ry: f64 },
+    Line { x1: f64, y1: f64, x2: f64, y2: f64 },
+    Poly { pts: &'a [(f64, f64)], closed: bool },
+}
+
 /// Strict pure-Rust rasterizer for basic geometric SVGs (`rect`, `circle`, `ellipse`, `line`,
 /// `polygon`, `polyline`, `g`). Refuses advanced elements (`path`, `text`, gradients, `transform`,
 /// `url(...)`) instead of misrendering them.
+#[inline(never)]
 fn rasterize_basic_svg_str(svg: &str, size_px: u32) -> Result<RgbaImg, String> {
     let mut img: Option<RgbaImg> = None;
     let mut vb = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
@@ -1358,32 +1338,31 @@ fn rasterize_basic_svg_str(svg: &str, size_px: u32) -> Result<RgbaImg, String> {
     while let Some(rel) = svg[pos..].find('<') {
         let start = pos + rel;
         let rest = &svg[start..];
-        if rest.starts_with("<!--") {
-            let Some(end) = rest.find("-->") else { break };
-            pos = start + end + 3;
-            continue;
-        }
-        if rest.starts_with("<?") {
-            let Some(end) = rest.find("?>") else { break };
-            pos = start + end + 2;
-            continue;
-        }
-        if rest.starts_with("<!") {
-            let Some(end) = rest.find('>') else { break };
-            pos = start + end + 1;
+        let skip_pat = if rest.starts_with("<!--") {
+            Some("-->")
+        } else if rest.starts_with("<?") {
+            Some("?>")
+        } else if rest.starts_with("<!") {
+            Some(">")
+        } else {
+            None
+        };
+        if let Some(pat) = skip_pat {
+            let Some(end) = rest.find(pat) else { break };
+            pos = start + end + pat.len();
             continue;
         }
         // Find closing '>' outside quotes
         let mut i = start + 1;
-        let mut q: Option<u8> = None;
+        let mut q = 0u8;
         while i < bytes.len() {
             let b = bytes[i];
-            if let Some(qc) = q {
-                if b == qc {
-                    q = None;
+            if q != 0 {
+                if b == q {
+                    q = 0;
                 }
             } else if b == b'"' || b == b'\'' {
-                q = Some(b);
+                q = b;
             } else if b == b'>' {
                 break;
             }
@@ -1398,8 +1377,8 @@ fn rasterize_basic_svg_str(svg: &str, size_px: u32) -> Result<RgbaImg, String> {
             continue;
         }
         if let Some(closing) = inner.strip_prefix('/') {
-            let tag = closing.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-            if tag == "g" && styles.len() > 1 {
+            let tag = closing.split_whitespace().next().unwrap_or("");
+            if tag.eq_ignore_ascii_case("g") && styles.len() > 1 {
                 styles.pop();
             }
             continue;
@@ -1430,8 +1409,7 @@ fn rasterize_basic_svg_str(svg: &str, size_px: u32) -> Result<RgbaImg, String> {
                     }
                     (nums[0], nums[1], nums[2], nums[3])
                 } else {
-                    let w = svg_attr(&attrs, "width").and_then(parse_svg_len).unwrap_or(0.0);
-                    let h = svg_attr(&attrs, "height").and_then(parse_svg_len).unwrap_or(0.0);
+                    let (w, h) = (svg_len(&attrs, "width"), svg_len(&attrs, "height"));
                     if w <= 0.0 || h <= 0.0 {
                         return Err("SVG missing valid width/height or viewBox".to_string());
                     }
@@ -1459,59 +1437,35 @@ fn rasterize_basic_svg_str(svg: &str, size_px: u32) -> Result<RgbaImg, String> {
                 let st = apply_svg_style(*styles.last().unwrap(), &attrs)?;
                 match tag.as_str() {
                     "rect" => {
-                        let x = svg_attr(&attrs, "x").and_then(parse_svg_len).unwrap_or(0.0);
-                        let y = svg_attr(&attrs, "y").and_then(parse_svg_len).unwrap_or(0.0);
-                        let w = svg_attr(&attrs, "width").and_then(parse_svg_len).unwrap_or(0.0);
-                        let h = svg_attr(&attrs, "height").and_then(parse_svg_len).unwrap_or(0.0);
+                        let (x, y, w, h) = (svg_len(&attrs, "x"), svg_len(&attrs, "y"), svg_len(&attrs, "width"), svg_len(&attrs, "height"));
                         if w > 0.0 && h > 0.0 {
                             let rx_a = svg_attr(&attrs, "rx").and_then(parse_svg_len);
                             let ry_a = svg_attr(&attrs, "ry").and_then(parse_svg_len);
                             let r = rx_a.or(ry_a).unwrap_or(0.0).min(ry_a.or(rx_a).unwrap_or(0.0)).clamp(0.0, (w * 0.5).min(h * 0.5));
-                            let (cx, cy, hx, hy) = (x + w * 0.5, y + h * 0.5, w * 0.5, h * 0.5);
-                            let sw_half = st.stroke_width * 0.5;
-                            render_svg_shape(canvas, vb, scale, (x, y, x + w, y + h), st, &|ux, uy| {
-                                let qx = (ux - cx).abs() - (hx - r);
-                                let qy = (uy - cy).abs() - (hy - r);
-                                let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
-                                (d <= 0.0, d.abs() <= sw_half)
-                            });
+                            render_svg_shape(
+                                canvas,
+                                vb,
+                                scale,
+                                (x, y, x + w, y + h),
+                                st,
+                                &SvgShape::Rect { cx: x + w * 0.5, cy: y + h * 0.5, hx: w * 0.5, hy: h * 0.5, r },
+                            );
                         }
                     }
                     "circle" => {
-                        let cx = svg_attr(&attrs, "cx").and_then(parse_svg_len).unwrap_or(0.0);
-                        let cy = svg_attr(&attrs, "cy").and_then(parse_svg_len).unwrap_or(0.0);
-                        let r = svg_attr(&attrs, "r").and_then(parse_svg_len).unwrap_or(0.0);
+                        let (cx, cy, r) = (svg_len(&attrs, "cx"), svg_len(&attrs, "cy"), svg_len(&attrs, "r"));
                         if r > 0.0 {
-                            let sw_half = st.stroke_width * 0.5;
-                            render_svg_shape(canvas, vb, scale, (cx - r, cy - r, cx + r, cy + r), st, &|ux, uy| {
-                                let d = (ux - cx).hypot(uy - cy) - r;
-                                (d <= 0.0, d.abs() <= sw_half)
-                            });
+                            render_svg_shape(canvas, vb, scale, (cx - r, cy - r, cx + r, cy + r), st, &SvgShape::Circle { cx, cy, r });
                         }
                     }
                     "ellipse" => {
-                        let cx = svg_attr(&attrs, "cx").and_then(parse_svg_len).unwrap_or(0.0);
-                        let cy = svg_attr(&attrs, "cy").and_then(parse_svg_len).unwrap_or(0.0);
-                        let rx = svg_attr(&attrs, "rx").and_then(parse_svg_len).unwrap_or(0.0);
-                        let ry = svg_attr(&attrs, "ry").and_then(parse_svg_len).unwrap_or(0.0);
+                        let (cx, cy, rx, ry) = (svg_len(&attrs, "cx"), svg_len(&attrs, "cy"), svg_len(&attrs, "rx"), svg_len(&attrs, "ry"));
                         if rx > 0.0 && ry > 0.0 {
-                            let sw_half = st.stroke_width * 0.5;
-                            render_svg_shape(canvas, vb, scale, (cx - rx, cy - ry, cx + rx, cy + ry), st, &|ux, uy| {
-                                let nx = (ux - cx) / rx;
-                                let ny = (uy - cy) / ry;
-                                let q = nx * nx + ny * ny;
-                                let grad = (2.0 * (nx / rx).hypot(ny / ry)).max(1e-9);
-                                let d = (q - 1.0) / grad;
-                                (q <= 1.0, d.abs() <= sw_half)
-                            });
+                            render_svg_shape(canvas, vb, scale, (cx - rx, cy - ry, cx + rx, cy + ry), st, &SvgShape::Ellipse { cx, cy, rx, ry });
                         }
                     }
                     "line" => {
-                        let x1 = svg_attr(&attrs, "x1").and_then(parse_svg_len).unwrap_or(0.0);
-                        let y1 = svg_attr(&attrs, "y1").and_then(parse_svg_len).unwrap_or(0.0);
-                        let x2 = svg_attr(&attrs, "x2").and_then(parse_svg_len).unwrap_or(0.0);
-                        let y2 = svg_attr(&attrs, "y2").and_then(parse_svg_len).unwrap_or(0.0);
-                        let sw_half = st.stroke_width * 0.5;
+                        let (x1, y1, x2, y2) = (svg_len(&attrs, "x1"), svg_len(&attrs, "y1"), svg_len(&attrs, "x2"), svg_len(&attrs, "y2"));
                         let line_st = SvgStyle { fill: None, ..st };
                         render_svg_shape(
                             canvas,
@@ -1519,10 +1473,10 @@ fn rasterize_basic_svg_str(svg: &str, size_px: u32) -> Result<RgbaImg, String> {
                             scale,
                             (x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2)),
                             line_st,
-                            &|ux, uy| (false, point_seg_dist(ux, uy, x1, y1, x2, y2) <= sw_half),
+                            &SvgShape::Line { x1, y1, x2, y2 },
                         );
                     }
-                    "polygon" | "polyline" => {
+                    _ => {
                         let nums = svg_attr(&attrs, "points").map(parse_svg_nums).unwrap_or_default();
                         let pts: Vec<(f64, f64)> = nums.as_chunks::<2>().0.iter().map(|c| (c[0], c[1])).collect();
                         if pts.len() >= 2 {
@@ -1534,23 +1488,10 @@ fn rasterize_basic_svg_str(svg: &str, size_px: u32) -> Result<RgbaImg, String> {
                                 max_x = max_x.max(px);
                                 max_y = max_y.max(py);
                             }
-                            let sw_half = st.stroke_width * 0.5;
                             let eff_st = if closed { st } else { SvgStyle { fill: None, ..st } };
-                            render_svg_shape(canvas, vb, scale, (min_x, min_y, max_x, max_y), eff_st, &|ux, uy| {
-                                let in_fill = closed && pts.len() >= 3 && point_in_poly(ux, uy, &pts);
-                                let mut min_d = f64::MAX;
-                                for k in 0..pts.len() - 1 {
-                                    min_d = min_d.min(point_seg_dist(ux, uy, pts[k].0, pts[k].1, pts[k + 1].0, pts[k + 1].1));
-                                }
-                                if closed {
-                                    let last = pts[pts.len() - 1];
-                                    min_d = min_d.min(point_seg_dist(ux, uy, last.0, last.1, pts[0].0, pts[0].1));
-                                }
-                                (in_fill, min_d <= sw_half)
-                            });
+                            render_svg_shape(canvas, vb, scale, (min_x, min_y, max_x, max_y), eff_st, &SvgShape::Poly { pts: &pts, closed });
                         }
                     }
-                    _ => {}
                 }
             }
             other => {
@@ -1562,7 +1503,8 @@ fn rasterize_basic_svg_str(svg: &str, size_px: u32) -> Result<RgbaImg, String> {
     img.ok_or_else(|| "invalid SVG: missing <svg> root element".to_string())
 }
 
-fn parse_svg_attrs(s: &str) -> Vec<(String, String)> {
+#[inline(never)]
+fn parse_svg_attrs(s: &str) -> Vec<(&str, &str)> {
     let mut out = Vec::new();
     let bytes = s.as_bytes();
     let mut i = 0usize;
@@ -1608,21 +1550,27 @@ fn parse_svg_attrs(s: &str) -> Vec<(String, String)> {
             &s[v_start..i]
         };
         if !key.is_empty() {
-            out.push((key.to_string(), val.to_string()));
+            out.push((key, val));
         }
     }
     out
 }
 
-fn svg_attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+fn svg_attr<'a>(attrs: &[(&str, &'a str)], name: &str) -> Option<&'a str> {
+    attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| *v)
+}
+
+#[inline(never)]
+fn svg_len(attrs: &[(&str, &str)], name: &str) -> f64 {
+    svg_attr(attrs, name).and_then(parse_svg_len).unwrap_or(0.0)
 }
 
 fn parse_svg_len(s: &str) -> Option<f64> {
-    let t = s.trim().strip_suffix("px").unwrap_or(s.trim()).trim();
-    t.parse::<f64>().ok().filter(|v| v.is_finite())
+    let t = s.trim();
+    t.strip_suffix("px").unwrap_or(t).trim().parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+#[inline(never)]
 fn parse_svg_nums(s: &str) -> Vec<f64> {
     s.split(|c: char| c == ',' || c.is_ascii_whitespace())
         .filter(|tok| !tok.is_empty())
@@ -1630,48 +1578,44 @@ fn parse_svg_nums(s: &str) -> Vec<f64> {
         .collect()
 }
 
-fn apply_svg_style(base: SvgStyle, attrs: &[(String, String)]) -> Result<SvgStyle, String> {
-    let mut st = base;
-    let mut fill_op = 1.0f64;
-    let mut stroke_op = 1.0f64;
-    let mut apply_prop = |k: &str, v: &str| -> Result<(), String> {
-        let vt = v.trim();
-        match k {
-            "fill" => st.fill = parse_svg_color(vt)?,
-            "stroke" => st.stroke = parse_svg_color(vt)?,
-            "stroke-width" => {
-                if let Some(w) = parse_svg_len(vt) {
-                    st.stroke_width = w.max(0.0);
-                }
-            }
-            "opacity" => {
-                if let Ok(o) = vt.parse::<f64>() {
-                    st.opacity = (st.opacity * o).clamp(0.0, 1.0);
-                }
-            }
-            "fill-opacity" => {
-                if let Ok(o) = vt.parse::<f64>() {
-                    fill_op = o.clamp(0.0, 1.0);
-                }
-            }
-            "stroke-opacity" => {
-                if let Ok(o) = vt.parse::<f64>() {
-                    stroke_op = o.clamp(0.0, 1.0);
-                }
-            }
-            _ => {}
+fn apply_svg_prop(st: &mut SvgStyle, fill_op: &mut f64, stroke_op: &mut f64, k: &str, v: &str) -> Result<(), String> {
+    let vt = v.trim();
+    if k.eq_ignore_ascii_case("fill") {
+        st.fill = parse_svg_color(vt)?;
+    } else if k.eq_ignore_ascii_case("stroke") {
+        st.stroke = parse_svg_color(vt)?;
+    } else if k.eq_ignore_ascii_case("stroke-width") {
+        if let Some(w) = parse_svg_len(vt) {
+            st.stroke_width = w.max(0.0);
         }
-        Ok(())
-    };
-    for (k, v) in attrs {
+    } else if k.eq_ignore_ascii_case("opacity") {
+        if let Ok(o) = vt.parse::<f64>() {
+            st.opacity = (st.opacity * o).clamp(0.0, 1.0);
+        }
+    } else if k.eq_ignore_ascii_case("fill-opacity") {
+        if let Ok(o) = vt.parse::<f64>() {
+            *fill_op = o.clamp(0.0, 1.0);
+        }
+    } else if k.eq_ignore_ascii_case("stroke-opacity")
+        && let Ok(o) = vt.parse::<f64>()
+    {
+        *stroke_op = o.clamp(0.0, 1.0);
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn apply_svg_style(mut st: SvgStyle, attrs: &[(&str, &str)]) -> Result<SvgStyle, String> {
+    let (mut fill_op, mut stroke_op) = (1.0f64, 1.0f64);
+    for &(k, v) in attrs {
         if k.eq_ignore_ascii_case("style") {
             for decl in v.split(';') {
                 if let Some((sk, sv)) = decl.split_once(':') {
-                    apply_prop(&sk.trim().to_ascii_lowercase(), sv)?;
+                    apply_svg_prop(&mut st, &mut fill_op, &mut stroke_op, sk.trim(), sv)?;
                 }
             }
         } else {
-            apply_prop(&k.to_ascii_lowercase(), v)?;
+            apply_svg_prop(&mut st, &mut fill_op, &mut stroke_op, k, v)?;
         }
     }
     if let Some(ref mut c) = st.fill {
@@ -1683,58 +1627,71 @@ fn apply_svg_style(base: SvgStyle, attrs: &[(String, String)]) -> Result<SvgStyl
     Ok(st)
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_hex_color(hex: &[u8]) -> Option<[u8; 4]> {
+    let mut c = [0u8, 0, 0, 255];
+    match hex.len() {
+        3 | 4 => {
+            for i in 0..hex.len() {
+                c[i] = hex_nibble(hex[i])? * 17;
+            }
+            Some(c)
+        }
+        6 | 8 => {
+            for i in 0..(hex.len() / 2) {
+                c[i] = (hex_nibble(hex[i * 2])? << 4) | hex_nibble(hex[i * 2 + 1])?;
+            }
+            Some(c)
+        }
+        _ => None,
+    }
+}
+
+#[inline(never)]
 fn parse_svg_color(raw: &str) -> Result<Option<[u8; 4]>, String> {
-    let s = raw.trim().to_ascii_lowercase();
-    if s.is_empty() || s == "none" || s == "transparent" {
+    const NAMED: &str = "black#000;white#fff;red#f00;green#008000;lime#0f0;blue#00f;yellow#ff0;\
+cyan#0ff;aqua#0ff;magenta#f0f;fuchsia#f0f;gray#808080;grey#808080;silver#c0c0c0;orange#ffa500;\
+purple#800080;pink#ffc0cb;navy#000080;teal#008080;maroon#800000;olive#808000";
+
+    let t = raw.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("transparent") {
         return Ok(None);
     }
-    if s.starts_with("url(") {
+    if t.len() >= 4 && t[..4].eq_ignore_ascii_case("url(") {
         return Err("SVG uses paint server url(...) which requires resvg or rsvg-convert".to_string());
     }
-    if let Some(hex) = s.strip_prefix('#') {
-        let parse_hex = || -> Option<[u8; 4]> {
-            let h = |a: &str| u8::from_str_radix(a, 16).ok();
-            match hex.len() {
-                3 => Some([h(&hex[0..1])? * 17, h(&hex[1..2])? * 17, h(&hex[2..3])? * 17, 255]),
-                4 => Some([h(&hex[0..1])? * 17, h(&hex[1..2])? * 17, h(&hex[2..3])? * 17, h(&hex[3..4])? * 17]),
-                6 => Some([h(&hex[0..2])?, h(&hex[2..4])?, h(&hex[4..6])?, 255]),
-                8 => Some([h(&hex[0..2])?, h(&hex[2..4])?, h(&hex[4..6])?, h(&hex[6..8])?]),
-                _ => None,
-            }
-        };
-        return parse_hex()
+    if let Some(hex) = t.strip_prefix('#') {
+        return parse_hex_color(hex.as_bytes())
             .map(Some)
             .ok_or_else(|| format!("unsupported SVG color '{raw}'"));
     }
-    if let Some(inner) = s.strip_prefix("rgb(").or_else(|| s.strip_prefix("rgba(")).and_then(|t| t.strip_suffix(')')) {
+    if let Some(inner) = t
+        .strip_suffix(')')
+        .and_then(|s| s.get(4..).filter(|_| s[..4].eq_ignore_ascii_case("rgb("))
+            .or_else(|| s.get(5..).filter(|_| s[..5].eq_ignore_ascii_case("rgba("))))
+    {
         let n = parse_svg_nums(inner);
         if n.len() >= 3 {
             let a = if n.len() >= 4 { (n[3] * 255.0).round().clamp(0.0, 255.0) as u8 } else { 255 };
             return Ok(Some([n[0].clamp(0.0, 255.0) as u8, n[1].clamp(0.0, 255.0) as u8, n[2].clamp(0.0, 255.0) as u8, a]));
         }
     }
-    let named = match s.as_str() {
-        "black" => [0, 0, 0, 255],
-        "white" => [255, 255, 255, 255],
-        "red" => [255, 0, 0, 255],
-        "green" => [0, 128, 0, 255],
-        "lime" => [0, 255, 0, 255],
-        "blue" => [0, 0, 255, 255],
-        "yellow" => [255, 255, 0, 255],
-        "cyan" | "aqua" => [0, 255, 255, 255],
-        "magenta" | "fuchsia" => [255, 0, 255, 255],
-        "gray" | "grey" => [128, 128, 128, 255],
-        "silver" => [192, 192, 192, 255],
-        "orange" => [255, 165, 0, 255],
-        "purple" => [128, 0, 128, 255],
-        "pink" => [255, 192, 203, 255],
-        "navy" => [0, 0, 128, 255],
-        "teal" => [0, 128, 128, 255],
-        "maroon" => [128, 0, 0, 255],
-        "olive" => [128, 128, 0, 255],
-        _ => return Err(format!("unsupported SVG color '{raw}'")),
-    };
-    Ok(Some(named))
+    for entry in NAMED.split(';') {
+        if let Some((name, hex)) = entry.split_once('#')
+            && name.eq_ignore_ascii_case(t)
+        {
+            return Ok(parse_hex_color(hex.as_bytes()));
+        }
+    }
+    Err(format!("unsupported SVG color '{raw}'"))
 }
 
 fn point_seg_dist(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
@@ -1770,9 +1727,7 @@ fn blend_pixel(canvas: &mut RgbaImg, x: u32, y: u32, color: [u8; 4], cov: f64) {
     }
     let idx = (y as usize * canvas.w as usize + x as usize) * 4;
     if sa == 255 {
-        canvas.data[idx] = color[0];
-        canvas.data[idx + 1] = color[1];
-        canvas.data[idx + 2] = color[2];
+        canvas.data[idx..idx + 3].copy_from_slice(&color[..3]);
         canvas.data[idx + 3] = 255;
         return;
     }
@@ -1796,14 +1751,15 @@ fn render_svg_shape(
     scale: (f64, f64),
     bounds: (f64, f64, f64, f64),
     st: SvgStyle,
-    hit: &dyn Fn(f64, f64) -> (bool, bool),
+    shape: &SvgShape<'_>,
 ) {
     let has_fill = st.fill.is_some_and(|c| c[3] > 0);
     let has_stroke = st.stroke.is_some_and(|c| c[3] > 0) && st.stroke_width > 0.0;
     if !has_fill && !has_stroke {
         return;
     }
-    let pad = if has_stroke { st.stroke_width * 0.5 } else { 0.0 };
+    let sw_half = st.stroke_width * 0.5;
+    let pad = if has_stroke { sw_half } else { 0.0 };
     let x0 = (((bounds.0 - pad - vb.0) * scale.0).floor() as i64 - 1).clamp(0, canvas.w as i64) as u32;
     let y0 = (((bounds.1 - pad - vb.1) * scale.1).floor() as i64 - 1).clamp(0, canvas.h as i64) as u32;
     let x1 = (((bounds.2 + pad - vb.0) * scale.0).ceil() as i64 + 1).clamp(0, canvas.w as i64) as u32;
@@ -1816,7 +1772,39 @@ fn render_svg_shape(
             for &(ox, oy) in &SUB {
                 let ux = vb.0 + (px as f64 + ox) / scale.0;
                 let uy = vb.1 + (py as f64 + oy) / scale.1;
-                let (f, s) = hit(ux, uy);
+                let (f, s) = match *shape {
+                    SvgShape::Rect { cx, cy, hx, hy, r } => {
+                        let qx = (ux - cx).abs() - (hx - r);
+                        let qy = (uy - cy).abs() - (hy - r);
+                        let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+                        (d <= 0.0, d.abs() <= sw_half)
+                    }
+                    SvgShape::Circle { cx, cy, r } => {
+                        let d = (ux - cx).hypot(uy - cy) - r;
+                        (d <= 0.0, d.abs() <= sw_half)
+                    }
+                    SvgShape::Ellipse { cx, cy, rx, ry } => {
+                        let (nx, ny) = ((ux - cx) / rx, (uy - cy) / ry);
+                        let q = nx * nx + ny * ny;
+                        let grad = (2.0 * (nx / rx).hypot(ny / ry)).max(1e-9);
+                        (q <= 1.0, ((q - 1.0) / grad).abs() <= sw_half)
+                    }
+                    SvgShape::Line { x1, y1, x2, y2 } => {
+                        (false, point_seg_dist(ux, uy, x1, y1, x2, y2) <= sw_half)
+                    }
+                    SvgShape::Poly { pts, closed } => {
+                        let in_fill = closed && pts.len() >= 3 && point_in_poly(ux, uy, pts);
+                        let mut min_d = f64::MAX;
+                        for k in 0..pts.len() - 1 {
+                            min_d = min_d.min(point_seg_dist(ux, uy, pts[k].0, pts[k].1, pts[k + 1].0, pts[k + 1].1));
+                        }
+                        if closed {
+                            let last = pts[pts.len() - 1];
+                            min_d = min_d.min(point_seg_dist(ux, uy, last.0, last.1, pts[0].0, pts[0].1));
+                        }
+                        (in_fill, min_d <= sw_half)
+                    }
+                };
                 if has_fill && f {
                     fh += 1;
                 }
@@ -1841,8 +1829,7 @@ fn render_svg_shape(
 fn finish_raster(inp: &str, out_path: &str, backend: &str, args: &Args) -> Result<(), String> {
     let bytes = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
     let dims = load_img(out_path).map(|i| (i.w, i.h)).unwrap_or((0, 0));
-    print_json(
-        &Value::obj(vec![
+    args.emit_obj(vec![
             ("ok", Value::Bool(true)),
             ("in", Value::str_val(inp)),
             ("out", Value::str_val(out_path)),
@@ -1850,9 +1837,7 @@ fn finish_raster(inp: &str, out_path: &str, backend: &str, args: &Args) -> Resul
             ("width", Value::uint(dims.0 as u64)),
             ("height", Value::uint(dims.1 as u64)),
             ("size_bytes", Value::uint(bytes)),
-        ]),
-        !args.has("minify"),
-    );
+        ]);
     Ok(())
 }
 

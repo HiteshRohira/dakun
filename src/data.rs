@@ -27,7 +27,7 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
             );
             Ok(())
         }
-        other => Err(format!("unknown data subcommand '{other}' (try 'dakun data help')")),
+        other => Err(crate::cli::unknown_sub("data", other)),
     }
 }
 
@@ -100,7 +100,7 @@ fn cmd_diff(args: &Args) -> Result<(), String> {
         ("count", Value::uint(diffs.len() as u64)),
         ("changes", Value::Array(diffs)),
     ]);
-    print_json(&out, !args.has("minify"));
+    args.emit_json(&out);
     Ok(())
 }
 
@@ -777,6 +777,9 @@ fn xml_escape(s: &str) -> String {
 mod sqlite_ffi {
     use crate::json::Value;
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
+    #[cfg(target_os = "macos")]
+    use std::sync::atomic::AtomicPtr;
+    #[cfg(not(target_os = "macos"))]
     use std::sync::atomic::{AtomicPtr, Ordering};
 
     const SQLITE_OK: c_int = 0;
@@ -789,6 +792,7 @@ mod sqlite_ffi {
     const SQLITE_TEXT: c_int = 3;
     const SQLITE_BLOB: c_int = 4;
 
+    #[repr(C)]
     pub(super) struct SqliteFns {
         pub(super) open_v2: unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int,
         pub(super) close: unsafe extern "C" fn(*mut c_void) -> c_int,
@@ -805,8 +809,14 @@ mod sqlite_ffi {
         errmsg: unsafe extern "C" fn(*mut c_void) -> *const c_char,
     }
 
+    const _: () = assert!(std::mem::size_of::<SqliteFns>() == 13 * std::mem::size_of::<*mut c_void>());
+
+    #[cfg(target_os = "macos")]
+    static SQLITE_API: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+    #[cfg(not(target_os = "macos"))]
     static SQLITE_API: AtomicPtr<SqliteFns> = AtomicPtr::new(std::ptr::null_mut());
 
+    #[cfg(not(target_os = "macos"))]
     const SQLITE_SYMS: [&[u8]; 13] = [
         b"sqlite3_open_v2\0",
         b"sqlite3_close\0",
@@ -822,17 +832,6 @@ mod sqlite_ffi {
         b"sqlite3_column_bytes\0",
         b"sqlite3_errmsg\0",
     ];
-
-    #[cfg(target_os = "macos")]
-    fn load_raw_syms() -> Result<[*mut c_void; 13], String> {
-        let lib = crate::dylib::Lib::open("/usr/lib/libsqlite3.dylib")
-            .or_else(|_| crate::dylib::Lib::open("libsqlite3.dylib"))?;
-        let mut out = [std::ptr::null_mut(); 13];
-        for (slot, &name) in out.iter_mut().zip(&SQLITE_SYMS) {
-            *slot = unsafe { lib.sym::<*mut c_void>(name)? };
-        }
-        Ok(out)
-    }
 
     #[cfg(target_os = "linux")]
     fn load_raw_syms() -> Result<[*mut c_void; 13], String> {
@@ -865,11 +864,26 @@ mod sqlite_ffi {
         Ok(out)
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[inline(always)]
     unsafe fn fn_cast<T>(p: *mut c_void) -> T {
         unsafe { std::mem::transmute_copy(&p) }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn load() -> Result<&'static SqliteFns, String> {
+        let p = crate::dylib::load_cached_table(
+            &SQLITE_API,
+            &["/usr/lib/libsqlite3.dylib", "libsqlite3.dylib"],
+            b"sqlite3_open_v2\0sqlite3_close\0sqlite3_prepare_v2\0sqlite3_step\0sqlite3_finalize\0\
+sqlite3_column_count\0sqlite3_column_name\0sqlite3_column_type\0sqlite3_column_int64\0\
+sqlite3_column_double\0sqlite3_column_text\0sqlite3_column_bytes\0sqlite3_errmsg\0",
+            13,
+        )?;
+        Ok(unsafe { &*(p as *const SqliteFns) })
+    }
+
+    #[cfg(not(target_os = "macos"))]
     pub(super) fn load() -> Result<&'static SqliteFns, String> {
         let p = SQLITE_API.load(Ordering::Acquire);
         if !p.is_null() {
@@ -1076,7 +1090,7 @@ fn cmd_sqlite(args: &Args) -> Result<(), String> {
     if let Some(query) = sql {
         if let Some(native_res) = sqlite_query_native(db_path, query) {
             let rows = native_res?;
-            print_json(&rows, !args.has("minify"));
+            args.emit_json(&rows);
             return Ok(());
         }
         let bin = resolve_tool("sqlite3").ok_or_else(|| {
@@ -1093,7 +1107,7 @@ fn cmd_sqlite(args: &Args) -> Result<(), String> {
         } else {
             json::parse(trimmed)?
         };
-        print_json(&rows, !args.has("minify"));
+        args.emit_json(&rows);
         return Ok(());
     }
 
@@ -1133,7 +1147,7 @@ fn cmd_sqlite(args: &Args) -> Result<(), String> {
             Value::str_val("sqlite3 library/CLI not found; run 'dakun env ensure sqlite3' to inspect tables and run queries"),
         ));
     }
-    print_json(&Value::obj(pairs), !args.has("minify"));
+    args.emit_obj(pairs);
     Ok(())
 }
 
@@ -1181,7 +1195,7 @@ fn cmd_utf8(args: &Args) -> Result<(), String> {
         ("clean_utf8_no_bom", Value::Bool(encoding == "utf-8" && !has_bom)),
         ("written", Value::Bool(fixed)),
     ]);
-    print_json(&report, !args.has("minify"));
+    args.emit_json(&report);
     Ok(())
 }
 
@@ -1291,7 +1305,7 @@ fn cmd_calc(args: &Args) -> Result<(), String> {
             ("p95", Value::num(pct(95.0))),
             ("p99", Value::num(pct(99.0))),
         ]);
-        print_json(&out, !args.has("minify"));
+        args.emit_json(&out);
         return Ok(());
     }
 
@@ -1309,10 +1323,10 @@ fn cmd_calc(args: &Args) -> Result<(), String> {
         let mut pairs = vec![("expr", Value::str_val(expr)), ("result", Value::num(val))];
         if val.fract() == 0.0 && val >= 0.0 && val <= u64::MAX as f64 {
             let u = val as u64;
-            pairs.push(("hex", Value::str_val(format!("0x{u:x}"))));
-            pairs.push(("bin", Value::str_val(format!("0b{u:b}"))));
+            pairs.push(("hex", Value::String(format!("0x{u:x}"))));
+            pairs.push(("bin", Value::String(format!("0b{u:b}"))));
         }
-        print_json(&Value::obj(pairs), !args.has("minify"));
+        args.emit_obj(pairs);
     }
     Ok(())
 }
@@ -1331,6 +1345,7 @@ fn split_conversion(expr: &str) -> Option<(&str, &str)> {
     Some((lhs, target))
 }
 
+#[repr(u8)]
 #[derive(Clone, Copy, PartialEq)]
 enum Dim {
     Length,
@@ -1344,55 +1359,45 @@ enum Dim {
 }
 
 /// (dimension, factor to base unit). Temperatures use the factor as an id (C=0, F=1, K=2).
+#[inline(never)]
 fn unit_info(u: &str) -> Option<(Dim, f64)> {
     use Dim::*;
-    let lu = u.to_ascii_lowercase();
-    let r = match lu.as_str() {
-        "m" | "meter" | "meters" | "metre" | "metres" => (Length, 1.0),
-        "km" | "kilometer" | "kilometers" => (Length, 1000.0),
-        "cm" => (Length, 0.01),
-        "mm" => (Length, 0.001),
-        "um" | "micron" | "microns" => (Length, 1e-6),
-        "nm" => (Length, 1e-9),
-        "mi" | "mile" | "miles" => (Length, 1609.344),
-        "yd" | "yard" | "yards" => (Length, 0.9144),
-        "ft" | "foot" | "feet" => (Length, 0.3048),
-        "inch" | "inches" => (Length, 0.0254),
-        "nmi" => (Length, 1852.0),
-        "kg" | "kilogram" | "kilograms" => (Mass, 1.0),
-        "g" | "gram" | "grams" => (Mass, 0.001),
-        "mg" => (Mass, 1e-6),
-        "lb" | "lbs" | "pound" | "pounds" => (Mass, 0.453_592_37),
-        "oz" | "ounce" | "ounces" => (Mass, 0.028_349_523_125),
-        "s" | "sec" | "secs" | "second" | "seconds" => (Time, 1.0),
-        "ms" => (Time, 1e-3),
-        "us" => (Time, 1e-6),
-        "ns" => (Time, 1e-9),
-        "min" | "mins" | "minute" | "minutes" => (Time, 60.0),
-        "h" | "hr" | "hrs" | "hour" | "hours" => (Time, 3600.0),
-        "d" | "day" | "days" => (Time, 86400.0),
-        "wk" | "week" | "weeks" => (Time, 604_800.0),
-        "c" | "celsius" => (Temp, 0.0),
-        "f" | "fahrenheit" => (Temp, 1.0),
-        "k" | "kelvin" => (Temp, 2.0),
-        "b" | "byte" | "bytes" => (Bytes, 1.0),
-        "kb" | "kib" => (Bytes, 1024.0),
-        "mb" | "mib" => (Bytes, 1024.0 * 1024.0),
-        "gb" | "gib" => (Bytes, 1024.0 * 1024.0 * 1024.0),
-        "tb" | "tib" => (Bytes, 1024.0 * 1024.0 * 1024.0 * 1024.0),
-        "l" | "liter" | "liters" | "litre" | "litres" => (Volume, 1.0),
-        "ml" => (Volume, 0.001),
-        "gal" | "gallon" | "gallons" => (Volume, 3.785_411_784),
-        "floz" => (Volume, 0.029_573_529_562_5),
-        "mps" => (Speed, 1.0),
-        "kph" | "kmh" => (Speed, 1.0 / 3.6),
-        "mph" => (Speed, 0.447_04),
-        "knot" | "knots" | "kn" => (Speed, 0.514_444),
-        "deg" | "degree" | "degrees" => (Angle, std::f64::consts::PI / 180.0),
-        "rad" | "radian" | "radians" => (Angle, 1.0),
-        _ => return None,
-    };
-    Some(r)
+    const NAMES: &str = "\
+m|meter|meters|metre|metres;km|kilometer|kilometers;cm;mm;um|micron|microns;nm;\
+mi|mile|miles;yd|yard|yards;ft|foot|feet;inch|inches;nmi;\
+kg|kilogram|kilograms;g|gram|grams;mg;lb|lbs|pound|pounds;oz|ounce|ounces;\
+s|sec|secs|second|seconds;ms;us;ns;min|mins|minute|minutes;h|hr|hrs|hour|hours;d|day|days;wk|week|weeks;\
+c|celsius;f|fahrenheit;k|kelvin;\
+b|byte|bytes;kb|kib;mb|mib;gb|gib;tb|tib;\
+l|liter|liters|litre|litres;ml;gal|gallon|gallons;floz;\
+mps;kph|kmh;mph;knot|knots|kn;\
+deg|degree|degrees;rad|radian|radians";
+    const DIMS: [Dim; 42] = [
+        Length, Length, Length, Length, Length, Length, Length, Length, Length, Length, Length,
+        Mass, Mass, Mass, Mass, Mass,
+        Time, Time, Time, Time, Time, Time, Time, Time,
+        Temp, Temp, Temp,
+        Bytes, Bytes, Bytes, Bytes, Bytes,
+        Volume, Volume, Volume, Volume,
+        Speed, Speed, Speed, Speed,
+        Angle, Angle,
+    ];
+    const FACTORS: [f64; 42] = [
+        1.0, 1000.0, 0.01, 0.001, 1e-6, 1e-9, 1609.344, 0.9144, 0.3048, 0.0254, 1852.0,
+        1.0, 0.001, 1e-6, 0.453_592_37, 0.028_349_523_125,
+        1.0, 1e-3, 1e-6, 1e-9, 60.0, 3600.0, 86400.0, 604_800.0,
+        0.0, 1.0, 2.0,
+        1.0, 1024.0, 1024.0 * 1024.0, 1024.0 * 1024.0 * 1024.0, 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        1.0, 0.001, 3.785_411_784, 0.029_573_529_562_5,
+        1.0, 1.0 / 3.6, 0.447_04, 0.514_444,
+        std::f64::consts::PI / 180.0, 1.0,
+    ];
+    for (idx, group) in NAMES.split(';').enumerate() {
+        if group.split('|').any(|n| n.eq_ignore_ascii_case(u)) {
+            return Some((DIMS[idx], FACTORS[idx]));
+        }
+    }
+    None
 }
 
 fn temp_to_k(v: f64, id: f64) -> f64 {
@@ -1439,10 +1444,7 @@ fn cmd_convert_units(args: &Args, expr: &str, lhs: &str, target: &str) -> Result
         if args.has("raw") {
             crate::cli::write_stdout_line(&s);
         } else {
-            print_json(
-                &Value::obj(vec![("expr", Value::str_val(expr)), ("value", Value::num(v)), ("result", Value::str_val(s))]),
-                !args.has("minify"),
-            );
+            args.emit_obj(vec![("expr", Value::str_val(expr)), ("value", Value::num(v)), ("result", Value::str_val(s))]);
         }
         return Ok(());
     }
@@ -1467,15 +1469,12 @@ fn cmd_convert_units(args: &Args, expr: &str, lhs: &str, target: &str) -> Result
     if args.has("raw") {
         crate::cli::write_stdout_line(&out.to_string());
     } else {
-        print_json(
-            &Value::obj(vec![
+        args.emit_obj(vec![
                 ("expr", Value::str_val(expr)),
                 ("result", Value::num(out)),
                 ("from", Value::str_val(from_unit)),
                 ("unit", Value::str_val(target)),
-            ]),
-            !args.has("minify"),
-        );
+            ]);
     }
     Ok(())
 }

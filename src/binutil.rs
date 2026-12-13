@@ -1,6 +1,6 @@
 //! Domain 7: Universal Archives, Installers (ZIP/TAR.GZ/ASAR/APK/7z/Inno/DMG) & Binary Forensics.
 
-use crate::cli::{Args, print_json, run_cmd_capture};
+use crate::cli::{Args, run_cmd_capture};
 use crate::crypto::{crc32, md5, sha1, sha256, shannon_entropy, to_hex};
 use crate::envmgr::resolve_tool;
 use crate::json::{self, Value};
@@ -28,7 +28,7 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
             );
             Ok(())
         }
-        other => Err(format!("unknown bin subcommand '{other}' (try 'dakun bin help')")),
+        other => Err(crate::cli::unknown_sub("bin", other)),
     }
 }
 
@@ -411,7 +411,7 @@ fn cmd_archive_list(args: &Args) -> Result<(), String> {
                     ("name", Value::str_val(&e.name)),
                     ("size", Value::uint(e.uncompressed_size as u64)),
                     ("compressed", Value::uint(e.compressed_size as u64)),
-                    ("crc32", Value::str_val(format!("{:08x}", e.crc))),
+                    ("crc32", Value::String(format!("{:08x}", e.crc))),
                 ])
             })
             .collect();
@@ -450,15 +450,12 @@ fn cmd_archive_list(args: &Args) -> Result<(), String> {
         return Err("unrecognized archive format (try 'dakun env ensure 7z')".to_string());
     };
 
-    print_json(
-        &Value::obj(vec![
+    args.emit_obj(vec![
             ("path", Value::str_val(path)),
             ("format", Value::str_val(kind)),
             ("shown", Value::uint(items.len() as u64)),
             ("entries", Value::Array(items)),
-        ]),
-        !args.has("minify"),
-    );
+        ]);
     Ok(())
 }
 
@@ -469,30 +466,24 @@ fn cmd_unpack(args: &Args) -> Result<(), String> {
 
     if data.starts_with(b"PK\x03\x04") {
         let count = zip_extract_all(&data, &out_dir)?;
-        print_json(
-            &Value::obj(vec![
+        args.emit_obj(vec![
                 ("ok", Value::Bool(true)),
                 ("format", Value::str_val("zip")),
                 ("files_extracted", Value::uint(count as u64)),
                 ("out", Value::str_val(out_dir.to_string_lossy())),
-            ]),
-            !args.has("minify"),
-        );
+            ]);
         return Ok(());
     }
     if data.starts_with(&[0x1f, 0x8b]) {
         let tar = gunzip(&data)?;
         std::fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir failed: {e}"))?;
         let entries = tar_extract_or_list(&tar, Some(&out_dir))?;
-        print_json(
-            &Value::obj(vec![
+        args.emit_obj(vec![
                 ("ok", Value::Bool(true)),
                 ("format", Value::str_val("tar.gz")),
                 ("entries_extracted", Value::uint(entries.len() as u64)),
                 ("out", Value::str_val(out_dir.to_string_lossy())),
-            ]),
-            !args.has("minify"),
-        );
+            ]);
         return Ok(());
     }
     if path.ends_with(".asar") {
@@ -513,15 +504,12 @@ fn cmd_unpack(args: &Args) -> Result<(), String> {
                     .map_err(|e| format!("asar write failed: {e}"))?;
             }
         }
-        print_json(
-            &Value::obj(vec![
+        args.emit_obj(vec![
                 ("ok", Value::Bool(true)),
                 ("format", Value::str_val("asar")),
                 ("files_extracted", Value::uint(files.len() as u64)),
                 ("out", Value::str_val(out_dir.to_string_lossy())),
-            ]),
-            !args.has("minify"),
-        );
+            ]);
         return Ok(());
     }
     if let Some(bin7z) = resolve_tool("7z") {
@@ -530,38 +518,30 @@ fn cmd_unpack(args: &Args) -> Result<(), String> {
         if code != 0 {
             return Err(format!("7z unpack failed: {}", stderr.trim()));
         }
-        print_json(
-            &Value::obj(vec![
+        args.emit_obj(vec![
                 ("ok", Value::Bool(true)),
                 ("format", Value::str_val("7z-delegated")),
                 ("out", Value::str_val(out_dir.to_string_lossy())),
-            ]),
-            !args.has("minify"),
-        );
+            ]);
         return Ok(());
     }
     Err("unsupported archive format (install 7z via 'dakun env ensure 7z')".to_string())
 }
 
 fn cmd_pack(args: &Args) -> Result<(), String> {
-    let out_path = args
-        .opt("out")
-        .ok_or_else(|| "missing --out <archive.zip>".to_string())?;
+    let out_path = args.req_opt("out", "archive.zip")?;
     if args.positionals.is_empty() {
         return Err("provide at least one file or directory to pack".to_string());
     }
     let inputs: Vec<&str> = args.positionals.iter().map(|s| s.as_str()).collect();
     let count = zip_create(&inputs, out_path)?;
     let size = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
-    print_json(
-        &Value::obj(vec![
+    args.emit_obj(vec![
             ("ok", Value::Bool(true)),
             ("out", Value::str_val(out_path)),
             ("files_packed", Value::uint(count as u64)),
             ("size_bytes", Value::uint(size)),
-        ]),
-        !args.has("minify"),
-    );
+        ]);
     Ok(())
 }
 
@@ -701,7 +681,7 @@ fn cmd_binary_info(args: &Args) -> Result<(), String> {
         pairs.push(("format", Value::str_val("unknown")));
     }
 
-    print_json(&Value::obj(pairs), !args.has("minify"));
+    args.emit_obj(pairs);
     Ok(())
 }
 
@@ -763,14 +743,11 @@ fn cmd_strings(args: &Args) -> Result<(), String> {
     }
 
     if args.has("json") {
-        print_json(
-            &Value::obj(vec![
+        args.emit_obj(vec![
                 ("path", Value::str_val(path)),
                 ("count", Value::uint(found.len() as u64)),
                 ("strings", Value::Array(found.into_iter().map(Value::String).collect())),
-            ]),
-            !args.has("minify"),
-        );
+            ]);
     } else {
         for s in found {
             crate::cli::write_stdout_line(&s);
@@ -994,21 +971,18 @@ fn cmd_hash(args: &Args) -> Result<(), String> {
         if !matched {
             pairs.push(("error", Value::str_val("checksum mismatch")));
         }
-        print_json(&Value::obj(pairs), !args.has("minify"));
+        args.emit_obj(pairs);
         return if matched { Ok(()) } else { Err(crate::cli::REPORTED) };
     }
 
-    print_json(
-        &Value::obj(vec![
+    args.emit_obj(vec![
             ("path", Value::str_val(path)),
             ("size_bytes", Value::uint(data.len() as u64)),
             ("sha256", Value::str_val(s256)),
             ("sha1", Value::str_val(s1)),
             ("md5", Value::str_val(m5)),
             ("crc32", Value::str_val(c32)),
-        ]),
-        !args.has("minify"),
-    );
+        ]);
     Ok(())
 }
 
@@ -1030,10 +1004,10 @@ fn cmd_sign(args: &Args) -> Result<(), String> {
             ("path", Value::str_val(path)),
             ("os", Value::str_val("macos")),
             ("signed", Value::Bool(signed)),
-            ("details", Value::str_val(details)),
-            ("xattrs", Value::str_val(xattr_out)),
+            ("details", Value::String(details)),
+            ("xattrs", Value::String(xattr_out)),
         ]);
-        print_json(&out, !args.has("minify"));
+        args.emit_json(&out);
         Ok(())
     }
     #[cfg(target_os = "windows")]
@@ -1048,16 +1022,13 @@ fn cmd_sign(args: &Args) -> Result<(), String> {
             ("subject", subject.map(Value::String).unwrap_or(Value::Null)),
             ("issuer", issuer.map(Value::String).unwrap_or(Value::Null)),
         ]);
-        print_json(
-            &Value::obj(vec![
+        args.emit_obj(vec![
                 ("path", Value::str_val(path)),
                 ("os", Value::str_val("windows")),
                 ("signed", Value::Bool(signed)),
                 ("signature", sig),
                 ("zone_identifier", motw.map(Value::String).unwrap_or(Value::Null)),
-            ]),
-            !args.has("minify"),
-        );
+            ]);
         Ok(())
     }
     #[cfg(target_os = "linux")]
@@ -1066,15 +1037,12 @@ fn cmd_sign(args: &Args) -> Result<(), String> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
-        print_json(
-            &Value::obj(vec![
+        args.emit_obj(vec![
                 ("path", Value::str_val(path)),
                 ("os", Value::str_val(std::env::consts::OS)),
                 ("signed", Value::Bool(false)),
                 ("details", Value::str_val("signature check is not supported on this OS")),
-            ]),
-            !args.has("minify"),
-        );
+            ]);
         Ok(())
     }
 }
@@ -1082,10 +1050,10 @@ fn cmd_sign(args: &Args) -> Result<(), String> {
 #[cfg(target_os = "macos")]
 mod mac_sign {
     use crate::crypto::to_hex;
-    use crate::dylib::Lib;
+    use crate::dylib::{self, CfFns};
     use std::ffi::{CString, c_char, c_int, c_void};
     use std::path::Path;
-    use std::sync::atomic::{AtomicPtr, Ordering};
+    use std::sync::atomic::AtomicPtr;
 
     unsafe extern "C" {
         fn listxattr(path: *const c_char, namebuf: *mut c_char, size: usize, options: c_int) -> isize;
@@ -1114,34 +1082,33 @@ mod mac_sign {
         }
         names.truncate(got as usize);
 
-        let mut lines = Vec::new();
+        let mut out = String::new();
         for raw_name in names.split(|&b| b == 0).filter(|s| !s.is_empty()) {
-            let name = String::from_utf8_lossy(raw_name);
             let Ok(cname) = CString::new(raw_name) else {
                 continue;
             };
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&String::from_utf8_lossy(raw_name));
+            out.push(':');
             let vsz = unsafe { getxattr(cpath.as_ptr(), cname.as_ptr(), std::ptr::null_mut(), 0, 0, 0) };
-            let val_str = if vsz > 0 && vsz <= 65536 {
+            if vsz > 0 && vsz <= 65536 {
                 let mut vbuf = vec![0u8; vsz as usize];
                 let vn = unsafe {
                     getxattr(cpath.as_ptr(), cname.as_ptr(), vbuf.as_mut_ptr().cast(), vbuf.len(), 0, 0)
                 };
                 if vn > 0 {
                     vbuf.truncate(vn as usize);
-                    format_xattr_value(&vbuf)
-                } else {
-                    String::new()
+                    let val_str = format_xattr_value(&vbuf);
+                    if !val_str.is_empty() {
+                        out.push(' ');
+                        out.push_str(&val_str);
+                    }
                 }
-            } else {
-                String::new()
-            };
-            if val_str.is_empty() {
-                lines.push(format!("{name}:"));
-            } else {
-                lines.push(format!("{name}: {val_str}"));
             }
         }
-        lines.join("\n")
+        out
     }
 
     fn format_xattr_value(bytes: &[u8]) -> String {
@@ -1153,178 +1120,151 @@ mod mac_sign {
         to_hex(bytes)
     }
 
+    #[repr(C)]
     struct SecFns {
         static_code_create: unsafe extern "C" fn(*const c_void, u32, *mut *const c_void) -> i32,
         copy_signing_info: unsafe extern "C" fn(*const c_void, u32, *mut *const c_void) -> i32,
         cert_subject_summary: unsafe extern "C" fn(*const c_void) -> *const c_void,
-
-        cf_url_from_fs: unsafe extern "C" fn(*const c_void, *const u8, isize, u8) -> *const c_void,
-        cf_str_create: unsafe extern "C" fn(*const c_void, *const u8, isize, u32, u8) -> *const c_void,
-        cf_str_get_cstr: unsafe extern "C" fn(*const c_void, *mut u8, isize, u32) -> u8,
-        cf_dict_get: unsafe extern "C" fn(*const c_void, *const c_void) -> *const c_void,
-        cf_array_count: unsafe extern "C" fn(*const c_void) -> isize,
-        cf_array_at: unsafe extern "C" fn(*const c_void, isize) -> *const c_void,
-        cf_num_get_val: unsafe extern "C" fn(*const c_void, isize, *mut c_void) -> u8,
-        cf_data_len: unsafe extern "C" fn(*const c_void) -> isize,
-        cf_data_ptr: unsafe extern "C" fn(*const c_void) -> *const u8,
-        cf_release: unsafe extern "C" fn(*const c_void),
     }
 
-    static SEC: AtomicPtr<SecFns> = AtomicPtr::new(std::ptr::null_mut());
+    const _: () = assert!(std::mem::size_of::<SecFns>() == 3 * std::mem::size_of::<*mut c_void>());
 
-    fn sec() -> Option<&'static SecFns> {
-        let p = SEC.load(Ordering::Acquire);
-        if !p.is_null() {
-            return Some(unsafe { &*p });
-        }
-        let sec = Lib::open("/System/Library/Frameworks/Security.framework/Security").ok()?;
-        let cf = Lib::open("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation").ok()?;
-        let fns = Box::into_raw(Box::new(unsafe {
-            SecFns {
-                static_code_create: sec.sym(b"SecStaticCodeCreateWithPath\0").ok()?,
-                copy_signing_info: sec.sym(b"SecCodeCopySigningInformation\0").ok()?,
-                cert_subject_summary: sec.sym(b"SecCertificateCopySubjectSummary\0").ok()?,
+    static SEC: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
-                cf_url_from_fs: cf.sym(b"CFURLCreateFromFileSystemRepresentation\0").ok()?,
-                cf_str_create: cf.sym(b"CFStringCreateWithBytes\0").ok()?,
-                cf_str_get_cstr: cf.sym(b"CFStringGetCString\0").ok()?,
-                cf_dict_get: cf.sym(b"CFDictionaryGetValue\0").ok()?,
-                cf_array_count: cf.sym(b"CFArrayGetCount\0").ok()?,
-                cf_array_at: cf.sym(b"CFArrayGetValueAtIndex\0").ok()?,
-                cf_num_get_val: cf.sym(b"CFNumberGetValue\0").ok()?,
-                cf_data_len: cf.sym(b"CFDataGetLength\0").ok()?,
-                cf_data_ptr: cf.sym(b"CFDataGetBytePtr\0").ok()?,
-                cf_release: cf.sym(b"CFRelease\0").ok()?,
-            }
-        }));
-        SEC.store(fns, Ordering::Release);
-        Some(unsafe { &*fns })
+    fn sec() -> Option<(&'static SecFns, &'static CfFns)> {
+        let cf = dylib::cf().ok()?;
+        let p = dylib::load_cached_table(
+            &SEC,
+            &["/System/Library/Frameworks/Security.framework/Security"],
+            b"SecStaticCodeCreateWithPath\0SecCodeCopySigningInformation\0SecCertificateCopySubjectSummary\0",
+            3,
+        )
+        .ok()?;
+        Some((unsafe { &*(p as *const SecFns) }, cf))
     }
 
-    const K_CF_UTF8: u32 = 0x0800_0100;
-    const K_CF_NUM_SINT64: isize = 4;
     const K_SEC_CS_SIGNING_INFO: u32 = 1 << 1;
 
-    fn cf_str(f: &SecFns, s: &str) -> *const c_void {
-        unsafe { (f.cf_str_create)(std::ptr::null(), s.as_ptr(), s.len() as isize, K_CF_UTF8, 0) }
-    }
-
-    fn read_cf_str(f: &SecFns, ptr: *const c_void) -> Option<String> {
-        if ptr.is_null() {
-            return None;
-        }
-        let mut buf = [0u8; 512];
-        if unsafe { (f.cf_str_get_cstr)(ptr, buf.as_mut_ptr(), buf.len() as isize, K_CF_UTF8) } == 0 {
-            return None;
-        }
-        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        Some(String::from_utf8_lossy(&buf[..end]).into_owned())
-    }
-
-    fn dict_str(f: &SecFns, dict: *const c_void, key: &str) -> Option<String> {
-        let k = cf_str(f, key);
-        let v = unsafe { (f.cf_dict_get)(dict, k) };
-        let res = read_cf_str(f, v);
-        unsafe { (f.cf_release)(k) };
+    fn dict_str(cf: &CfFns, dict: *const c_void, key: &str) -> Option<String> {
+        let k = cf.cf_str(key);
+        let v = unsafe { (cf.dict_get)(dict, k) };
+        let res = cf.read_str(v);
+        unsafe { (cf.release)(k) };
         res
     }
 
-    fn dict_i64(f: &SecFns, dict: *const c_void, key: &str) -> Option<i64> {
-        let k = cf_str(f, key);
-        let v = unsafe { (f.cf_dict_get)(dict, k) };
-        let mut out = 0i64;
-        let ok = !v.is_null()
-            && unsafe { (f.cf_num_get_val)(v, K_CF_NUM_SINT64, (&mut out as *mut i64).cast()) } != 0;
-        unsafe { (f.cf_release)(k) };
-        ok.then_some(out)
+    fn dict_i64(cf: &CfFns, dict: *const c_void, key: &str) -> Option<i64> {
+        let k = cf.cf_str(key);
+        let v = unsafe { (cf.dict_get)(dict, k) };
+        let res = cf.read_i64(v);
+        unsafe { (cf.release)(k) };
+        res
+    }
+
+    fn push_kv(out: &mut String, key: &str, val: &str) {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(key);
+        out.push('=');
+        out.push_str(val);
     }
 
     pub fn codesign_info(path: &str) -> Option<(bool, String)> {
         if !Path::new(path).exists() {
             return Some((false, format!("{path}: No such file or directory")));
         }
-        let f = sec()?;
+        let (f, cf) = sec()?;
         let is_dir = Path::new(path).is_dir() as u8;
-        let url = unsafe { (f.cf_url_from_fs)(std::ptr::null(), path.as_ptr(), path.len() as isize, is_dir) };
+        let url = unsafe { (cf.url_from_fs)(std::ptr::null(), path.as_ptr(), path.len() as isize, is_dir) };
         if url.is_null() {
             return None;
         }
         let mut sc: *const c_void = std::ptr::null();
         let s1 = unsafe { (f.static_code_create)(url, 0, &mut sc) };
-        unsafe { (f.cf_release)(url) };
+        unsafe { (cf.release)(url) };
         if s1 != 0 || sc.is_null() {
             return Some((false, format!("{path}: code object is not signed (OSStatus {s1})")));
         }
         let mut info: *const c_void = std::ptr::null();
         let s2 = unsafe { (f.copy_signing_info)(sc, K_SEC_CS_SIGNING_INFO, &mut info) };
-        unsafe { (f.cf_release)(sc) };
+        unsafe { (cf.release)(sc) };
         if s2 != 0 || info.is_null() {
             return Some((false, format!("{path}: code object is not signed (OSStatus {s2})")));
         }
 
-        let Some(ident) = dict_str(f, info, "identifier") else {
-            unsafe { (f.cf_release)(info) };
+        let Some(ident) = dict_str(cf, info, "identifier") else {
+            unsafe { (cf.release)(info) };
             return Some((false, format!("{path}: code object is not signed at all")));
         };
 
-        let mut lines = vec![format!("Executable={path}"), format!("Identifier={ident}")];
-        if let Some(fmt) = dict_str(f, info, "format") {
-            lines.push(format!("Format={fmt}"));
+        let mut out = String::new();
+        push_kv(&mut out, "Executable", path);
+        push_kv(&mut out, "Identifier", &ident);
+        if let Some(fmt) = dict_str(cf, info, "format") {
+            push_kv(&mut out, "Format", &fmt);
         }
-        let flags = dict_i64(f, info, "flags").unwrap_or(0);
+        let flags = dict_i64(cf, info, "flags").unwrap_or(0);
         let is_adhoc = (flags & 0x2) != 0;
         if flags != 0 {
-            lines.push(format!("Flags=0x{flags:x}{}", if is_adhoc { "(adhoc)" } else { "" }));
+            let fstr = if is_adhoc {
+                format!("0x{flags:x}(adhoc)")
+            } else {
+                format!("0x{flags:x}")
+            };
+            push_kv(&mut out, "Flags", &fstr);
         }
-        if let Some(src) = dict_str(f, info, "source") {
-            lines.push(format!("Source={src}"));
+        if let Some(src) = dict_str(cf, info, "source") {
+            push_kv(&mut out, "Source", &src);
         }
 
         // CDHash from kSecCodeInfoUnique ("unique")
-        let k_unique = cf_str(f, "unique");
-        let udata = unsafe { (f.cf_dict_get)(info, k_unique) };
+        let k_unique = cf.cf_str("unique");
+        let udata = unsafe { (cf.dict_get)(info, k_unique) };
         if !udata.is_null() {
-            let len = unsafe { (f.cf_data_len)(udata) };
-            let ptr = unsafe { (f.cf_data_ptr)(udata) };
+            let len = unsafe { (cf.data_get_length)(udata) };
+            let ptr = unsafe { (cf.data_get_byte_ptr)(udata) };
             if len > 0 && !ptr.is_null() {
                 let slice = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
-                lines.push(format!("CDHash={}", to_hex(slice)));
+                push_kv(&mut out, "CDHash", &to_hex(slice));
             }
         }
-        unsafe { (f.cf_release)(k_unique) };
+        unsafe { (cf.release)(k_unique) };
 
         // Signing certificate chain
-        let k_certs = cf_str(f, "certificates");
-        let certs = unsafe { (f.cf_dict_get)(info, k_certs) };
+        let k_certs = cf.cf_str("certificates");
+        let certs = unsafe { (cf.dict_get)(info, k_certs) };
         let mut has_certs = false;
         if !certs.is_null() {
-            let n = unsafe { (f.cf_array_count)(certs) };
+            let n = unsafe { (cf.array_count)(certs) };
             for i in 0..n {
-                let cert = unsafe { (f.cf_array_at)(certs, i) };
+                let cert = unsafe { (cf.array_at)(certs, i) };
                 if !cert.is_null() {
                     let sum = unsafe { (f.cert_subject_summary)(cert) };
-                    if let Some(s) = read_cf_str(f, sum) {
-                        lines.push(format!("Authority={s}"));
+                    if let Some(s) = cf.read_str(sum) {
+                        push_kv(&mut out, "Authority", &s);
                         has_certs = true;
                     }
                     if !sum.is_null() {
-                        unsafe { (f.cf_release)(sum) };
+                        unsafe { (cf.release)(sum) };
                     }
                 }
             }
         }
-        unsafe { (f.cf_release)(k_certs) };
+        unsafe { (cf.release)(k_certs) };
         if !has_certs && is_adhoc {
-            lines.push("Signature=adhoc".to_string());
+            push_kv(&mut out, "Signature", "adhoc");
         }
 
-        match dict_str(f, info, "teamid") {
-            Some(team) if !team.is_empty() => lines.push(format!("TeamIdentifier={team}")),
-            _ => lines.push("TeamIdentifier=not set".to_string()),
-        }
+        let team = dict_str(cf, info, "teamid");
+        push_kv(
+            &mut out,
+            "TeamIdentifier",
+            team.as_deref().filter(|s| !s.is_empty()).unwrap_or("not set"),
+        );
 
-        unsafe { (f.cf_release)(info) };
-        Some((true, lines.join("\n")))
+        unsafe { (cf.release)(info) };
+        Some((true, out))
     }
 }
 
@@ -1654,8 +1594,7 @@ fn cmd_sign_linux(path: &str, args: &Args) -> Result<(), String> {
         detail_parts.join("; ")
     };
 
-    print_json(
-        &Value::obj(vec![
+    args.emit_obj(vec![
             ("path", Value::str_val(path)),
             ("os", Value::str_val("linux")),
             ("signed", Value::Bool(signed)),
@@ -1665,9 +1604,7 @@ fn cmd_sign_linux(path: &str, args: &Args) -> Result<(), String> {
             ("kernel_module_sig", kmod.unwrap_or(Value::Null)),
             ("detached_sig", detached),
             ("package", pkg_val),
-        ]),
-        !args.has("minify"),
-    );
+        ]);
     Ok(())
 }
 

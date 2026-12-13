@@ -1,7 +1,7 @@
 //! Domain 2: Media Probing, Frame Extraction, Synthetic Test Fixtures & Audio/Video QA.
 //! Backed by system or ~/.dakun/tools cached ffmpeg/ffprobe + native img::make_grid.
 
-use crate::cli::{Args, print_json, run_cmd_capture};
+use crate::cli::{Args, run_cmd_capture};
 use crate::envmgr::resolve_tool;
 use crate::img;
 use crate::json::{self, Value};
@@ -29,7 +29,7 @@ pub fn dispatch(sub: &str, args: &Args) -> Result<(), String> {
             );
             Ok(())
         }
-        other => Err(format!("unknown media subcommand '{other}' (try 'dakun media help')")),
+        other => Err(crate::cli::unknown_sub("media", other)),
     }
 }
 
@@ -50,7 +50,7 @@ fn cmd_probe(args: &Args) -> Result<(), String> {
     if !args.has("raw") {
         match probe_native(path) {
             Ok(Some(out)) => {
-                print_json(&out, !args.has("minify"));
+                args.emit_json(&out);
                 return Ok(());
             }
             Err(e) => return Err(e),
@@ -75,7 +75,7 @@ fn cmd_probe(args: &Args) -> Result<(), String> {
     }
     let raw = json::parse(&stdout)?;
     if args.has("raw") {
-        print_json(&raw, !args.has("minify"));
+        args.emit_json(&raw);
         return Ok(());
     }
 
@@ -109,25 +109,14 @@ fn cmd_probe(args: &Args) -> Result<(), String> {
                 ("type", Value::str_val(kind)),
                 ("codec", Value::str_val(codec)),
             ];
-            if kind == "video" {
-                if let Some(w) = s.get("width") {
-                    item.push(("width", w.clone()));
-                }
-                if let Some(h) = s.get("height") {
-                    item.push(("height", h.clone()));
-                }
-                if let Some(fps) = s.get("r_frame_rate") {
-                    item.push(("fps", fps.clone()));
-                }
-                if let Some(pf) = s.get("pix_fmt") {
-                    item.push(("pix_fmt", pf.clone()));
-                }
-            } else if kind == "audio" {
-                if let Some(sr) = s.get("sample_rate") {
-                    item.push(("sample_rate", sr.clone()));
-                }
-                if let Some(ch) = s.get("channels") {
-                    item.push(("channels", ch.clone()));
+            let keys: &[&str] = match kind {
+                "video" => &["width", "height", "r_frame_rate", "pix_fmt"],
+                "audio" => &["sample_rate", "channels"],
+                _ => &[],
+            };
+            for &k in keys {
+                if let Some(v) = s.get(k) {
+                    item.push((if k == "r_frame_rate" { "fps" } else { k }, v.clone()));
                 }
             }
             streams_summary.push(Value::obj(item));
@@ -143,7 +132,7 @@ fn cmd_probe(args: &Args) -> Result<(), String> {
         streams_summary,
         fmt.and_then(|f| f.get("tags")).cloned().unwrap_or(Value::Null),
     );
-    print_json(&out, !args.has("minify"));
+    args.emit_json(&out);
     Ok(())
 }
 
@@ -240,21 +229,18 @@ fn cmd_frames(args: &Args) -> Result<(), String> {
         Value::Null
     };
 
-    print_json(
-        &Value::obj(vec![
+    args.emit_obj(vec![
             ("ok", Value::Bool(true)),
             ("count", Value::uint(extracted.len() as u64)),
             ("frames", Value::Array(extracted.into_iter().map(Value::String).collect())),
             ("grid", grid_out),
-        ]),
-        !args.has("minify"),
-    );
+        ]);
     Ok(())
 }
 
 fn cmd_fixture(args: &Args) -> Result<(), String> {
     let kind = args.req_pos(0, "video|audio|silence")?;
-    let out_path = args.opt("out").ok_or_else(|| "missing --out <file>".to_string())?;
+    let out_path = args.req_opt("out", "file")?;
     let dur = args.opt("duration").unwrap_or("3");
     let ffmpeg = require_ffmpeg()?;
 
@@ -288,16 +274,13 @@ fn cmd_fixture(args: &Args) -> Result<(), String> {
         return Err(format!("ffmpeg fixture failed: {}", stderr.trim()));
     }
     let size = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
-    print_json(
-        &Value::obj(vec![
+    args.emit_obj(vec![
             ("ok", Value::Bool(true)),
             ("kind", Value::str_val(kind)),
             ("duration_sec", Value::str_val(dur)),
             ("out", Value::str_val(out_path)),
             ("size_bytes", Value::uint(size)),
-        ]),
-        !args.has("minify"),
-    );
+        ]);
     Ok(())
 }
 
@@ -316,13 +299,10 @@ fn cmd_analyze(args: &Args) -> Result<(), String> {
             .unwrap_or("")
             .trim()
             .to_string();
-        print_json(
-            &Value::obj(vec![
+        args.emit_obj(vec![
                 ("metric", Value::str_val("ssim")),
                 ("summary", Value::str_val(line)),
-            ]),
-            !args.has("minify"),
-        );
+            ]);
         return Ok(());
     }
 
@@ -336,14 +316,11 @@ fn cmd_analyze(args: &Args) -> Result<(), String> {
             .filter(|l| l.contains("black_start"))
             .map(|l| Value::str_val(l.trim()))
             .collect();
-        print_json(
-            &Value::obj(vec![
+        args.emit_obj(vec![
                 ("metric", Value::str_val("blackdetect")),
                 ("count", Value::uint(events.len() as u64)),
                 ("events", Value::Array(events)),
-            ]),
-            !args.has("minify"),
-        );
+            ]);
         return Ok(());
     }
 
@@ -357,14 +334,11 @@ fn cmd_analyze(args: &Args) -> Result<(), String> {
             .filter(|l| l.contains("silence_start") || l.contains("silence_end"))
             .map(|l| Value::str_val(l.trim()))
             .collect();
-        print_json(
-            &Value::obj(vec![
+        args.emit_obj(vec![
                 ("metric", Value::str_val("silencedetect")),
                 ("count", Value::uint(events.len() as u64)),
                 ("events", Value::Array(events)),
-            ]),
-            !args.has("minify"),
-        );
+            ]);
         return Ok(());
     }
 
@@ -383,20 +357,17 @@ fn cmd_analyze(args: &Args) -> Result<(), String> {
             max_db = Value::str_val(rest.trim());
         }
     }
-    print_json(
-        &Value::obj(vec![
+    args.emit_obj(vec![
             ("metric", Value::str_val("volumedetect")),
             ("mean_volume", mean_db),
             ("max_volume", max_db),
-        ]),
-        !args.has("minify"),
-    );
+        ]);
     Ok(())
 }
 
 fn cmd_trim(args: &Args) -> Result<(), String> {
     let inp = args.req_pos(0, "input")?;
-    let out_path = args.opt("out").ok_or_else(|| "missing --out <file>".to_string())?;
+    let out_path = args.req_opt("out", "file")?;
     let start = args.opt("start").unwrap_or("0");
     let dur = args.opt("duration").unwrap_or("5");
     let ffmpeg = require_ffmpeg()?;
@@ -407,16 +378,13 @@ fn cmd_trim(args: &Args) -> Result<(), String> {
     if code != 0 {
         return Err(format!("ffmpeg trim failed: {}", stderr.trim()));
     }
-    print_json(
-        &Value::obj(vec![("ok", Value::Bool(true)), ("out", Value::str_val(out_path))]),
-        !args.has("minify"),
-    );
+    args.emit_obj(vec![("ok", Value::Bool(true)), ("out", Value::str_val(out_path))]);
     Ok(())
 }
 
 fn cmd_transcode(args: &Args) -> Result<(), String> {
     let inp = args.req_pos(0, "input")?;
-    let out_path = args.opt("out").ok_or_else(|| "missing --out <file>".to_string())?;
+    let out_path = args.req_opt("out", "file")?;
     let ffmpeg = require_ffmpeg()?;
 
     let (code, _, stderr) = if out_path.to_ascii_lowercase().ends_with(".gif") {
@@ -449,14 +417,11 @@ fn cmd_transcode(args: &Args) -> Result<(), String> {
         return Err(format!("ffmpeg transcode failed: {}", stderr.trim()));
     }
     let size = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
-    print_json(
-        &Value::obj(vec![
+    args.emit_obj(vec![
             ("ok", Value::Bool(true)),
             ("out", Value::str_val(out_path)),
             ("size_bytes", Value::uint(size)),
-        ]),
-        !args.has("minify"),
-    );
+        ]);
     Ok(())
 }
 
@@ -514,31 +479,64 @@ fn build_probe_json(
 }
 
 fn u16_le(b: &[u8], o: usize) -> u16 {
-    u16::from_le_bytes([b[o], b[o + 1]])
+    u16::from_le_bytes(b[o..o + 2].try_into().unwrap())
 }
 
 fn u32_le(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
 }
 
 fn u16_be(b: &[u8], o: usize) -> u16 {
-    u16::from_be_bytes([b[o], b[o + 1]])
+    u16::from_be_bytes(b[o..o + 2].try_into().unwrap())
 }
 
 fn u32_be(b: &[u8], o: usize) -> u32 {
-    u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+    u32::from_be_bytes(b[o..o + 4].try_into().unwrap())
 }
 
 fn u64_be(b: &[u8], o: usize) -> u64 {
-    u64::from_be_bytes([
-        b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7],
+    u64::from_be_bytes(b[o..o + 8].try_into().unwrap())
+}
+
+#[inline(never)]
+fn lookup_fourcc(table: &'static str, fourcc: &[u8]) -> Option<&'static str> {
+    for entry in table.split(';') {
+        if entry.as_bytes().get(0..4) == Some(fourcc) {
+            return Some(&entry[4..]);
+        }
+    }
+    None
+}
+
+#[inline(never)]
+fn make_audio_stream(codec: &str, sample_rate: u32, channels: u32) -> Value {
+    Value::obj(vec![
+        ("type", Value::str_val("audio")),
+        ("codec", Value::str_val(codec)),
+        ("sample_rate", Value::String(sample_rate.to_string())),
+        ("channels", Value::uint(channels as u64)),
     ])
 }
 
+#[inline(never)]
 fn read_exact_vec(file: &mut File, len: usize) -> Option<Vec<u8>> {
     let mut buf = vec![0u8; len];
     file.read_exact(&mut buf).ok()?;
     Some(buf)
+}
+
+#[inline(never)]
+fn finish_native_probe(
+    path: &str,
+    format: &str,
+    duration: f64,
+    file_size: u64,
+    streams: Vec<Value>,
+    tags: Vec<(&'static str, Value)>,
+) -> Value {
+    let tags_val = if tags.is_empty() { Value::Null } else { Value::obj(tags) };
+    let bit_rate = ((file_size as f64) * 8.0 / duration) as u64;
+    build_probe_json(path, format, duration, file_size, bit_rate, streams, tags_val)
 }
 
 fn probe_wav(file: &mut File, path: &str, file_size: u64) -> Option<Value> {
@@ -613,14 +611,7 @@ fn probe_wav(file: &mut File, path: &str, file_size: u64) -> Option<Value> {
                         if end > buf.len() {
                             break;
                         }
-                        let key = match &buf[i..i + 4] {
-                            b"ISFT" => Some("encoder"),
-                            b"INAM" => Some("title"),
-                            b"IART" => Some("artist"),
-                            b"ICMT" => Some("comment"),
-                            _ => None,
-                        };
-                        if let Some(k) = key
+                        if let Some(k) = lookup_fourcc("ISFTencoder;INAMtitle;IARTartist;ICMTcomment", &buf[i..i + 4])
                             && let Ok(s) = std::str::from_utf8(&buf[i + 8..end])
                         {
                             let trimmed = s.trim_end_matches('\0');
@@ -653,27 +644,8 @@ fn probe_wav(file: &mut File, path: &str, file_size: u64) -> Option<Value> {
     if !duration.is_finite() || duration <= 0.0 {
         return None;
     }
-    let stream = Value::obj(vec![
-        ("type", Value::str_val("audio")),
-        ("codec", Value::str_val(codec)),
-        ("sample_rate", Value::String(sample_rate.to_string())),
-        ("channels", Value::uint(channels as u64)),
-    ]);
-    let tags_val = if tags.is_empty() {
-        Value::Null
-    } else {
-        Value::obj(tags)
-    };
-    let bit_rate = ((file_size as f64) * 8.0 / duration) as u64;
-    Some(build_probe_json(
-        path,
-        "wav",
-        duration,
-        file_size,
-        bit_rate,
-        vec![stream],
-        tags_val,
-    ))
+    let stream = make_audio_stream(codec, sample_rate, channels as u32);
+    Some(finish_native_probe(path, "wav", duration, file_size, vec![stream], tags))
 }
 
 fn next_box<'a>(buf: &'a [u8], pos: &mut usize) -> Option<([u8; 4], &'a [u8])> {
@@ -744,10 +716,7 @@ fn format_fps(num: u64, den: u64) -> String {
         let g2 = gcd_u64(scaled, 1000);
         (scaled / g2, 1000 / g2)
     };
-    let mut s = n.to_string();
-    s.push('/');
-    s.push_str(&d.to_string());
-    s
+    format!("{n}/{d}")
 }
 
 fn read_desc_len(b: &[u8], i: &mut usize) -> Option<usize> {
@@ -847,46 +816,19 @@ fn find_esds(children: &[u8]) -> Option<&[u8]> {
     None
 }
 
-fn map_video_fourcc(fourcc: &[u8; 4]) -> Option<&'static str> {
-    Some(match fourcc {
-        b"avc1" | b"avc3" => "h264",
-        b"hvc1" | b"hev1" => "hevc",
-        b"vp09" => "vp9",
-        b"vp08" => "vp8",
-        b"av01" => "av1",
-        b"mp4v" => "mpeg4",
-        b"apch" | b"apcn" | b"apcs" | b"apco" | b"ap4h" | b"ap4x" => "prores",
-        b"jpeg" | b"mjpa" | b"mjpb" => "mjpeg",
-        _ => return None,
-    })
-}
+const VIDEO_FOURCCS: &str = "avc1h264;avc3h264;hvc1hevc;hev1hevc;vp09vp9;vp08vp8;av01av1;mp4vmpeg4;\
+apchprores;apcnprores;apcsprores;apcoprores;ap4hprores;ap4xprores;jpegmjpeg;mjpamjpeg;mjpbmjpeg";
 
-fn map_audio_fourcc(fourcc: &[u8; 4]) -> Option<&'static str> {
-    Some(match fourcc {
-        b"mp4a" => "aac",
-        b".mp3" => "mp3",
-        b"Opus" => "opus",
-        b"fLaC" => "flac",
-        b"ac-3" => "ac3",
-        b"ec-3" => "eac3",
-        b"alac" => "alac",
-        b"sowt" => "pcm_s16le",
-        b"twos" => "pcm_s16be",
-        b"raw " => "pcm_u8",
-        b"fl32" => "pcm_f32be",
-        b"in24" => "pcm_s24be",
-        b"in32" => "pcm_s32be",
-        b"ulaw" => "pcm_mulaw",
-        b"alaw" => "pcm_alaw",
-        _ => return None,
-    })
-}
+const AUDIO_FOURCCS: &str = "mp4aaac;.mp3mp3;Opusopus;fLaCflac;ac-3ac3;ec-3eac3;alacalac;\
+sowtpcm_s16le;twospcm_s16be;raw pcm_u8;fl32pcm_f32be;in24pcm_s24be;in32pcm_s32be;ulawpcm_mulaw;alawpcm_alaw";
+
+const HANDLER_KINDS: &str = "videvideo;sounaudio;subtsubtitle;sbtlsubtitle;textsubtitle;tmcddata;metadata;hintdata;datadata";
 
 fn parse_mp4_trak(trak: &[u8]) -> Option<Value> {
     let mdia = find_box(trak, b"mdia")?;
     let mut mdhd_timescale = 0u32;
     let mut mdhd_duration = 0u64;
-    let mut handler: Option<[u8; 4]> = None;
+    let mut handler: Option<&[u8]> = None;
     let mut minf: Option<&[u8]> = None;
 
     let mut pos = 0;
@@ -897,21 +839,13 @@ fn parse_mp4_trak(trak: &[u8]) -> Option<Value> {
                 mdhd_timescale = ts;
                 mdhd_duration = dur;
             }
-            b"hdlr" if body.len() >= 12 => {
-                handler = Some([body[8], body[9], body[10], body[11]]);
-            }
+            b"hdlr" if body.len() >= 12 => handler = Some(&body[8..12]),
             b"minf" => minf = Some(body),
             _ => {}
         }
     }
 
-    let kind = match &handler? {
-        b"vide" => "video",
-        b"soun" => "audio",
-        b"subt" | b"sbtl" | b"text" => "subtitle",
-        b"tmcd" | b"meta" | b"hint" | b"data" => "data",
-        _ => return None,
-    };
+    let kind = lookup_fourcc(HANDLER_KINDS, handler?)?;
 
     let stbl = find_box(minf?, b"stbl")?;
     let mut stsd: Option<&[u8]> = None;
@@ -932,14 +866,13 @@ fn parse_mp4_trak(trak: &[u8]) -> Option<Value> {
     if stsd.len() < 8 {
         return None;
     }
-    let entry_count = u32_be(stsd, 4);
-    if entry_count == 0 {
+    if u32_be(stsd, 4) == 0 {
         if kind == "video" || kind == "audio" {
             return None;
         }
         return Some(Value::obj(vec![
             ("type", Value::str_val(kind)),
-            ("codec", Value::str_val("")),
+            ("codec", Value::String(String::new())),
         ]));
     }
     if stsd.len() < 16 {
@@ -950,11 +883,11 @@ fn parse_mp4_trak(trak: &[u8]) -> Option<Value> {
         return None;
     }
     let entry = &stsd[8..8 + entry_size];
-    let fourcc = [entry[4], entry[5], entry[6], entry[7]];
+    let fourcc = &entry[4..8];
 
     match kind {
         "video" => {
-            let codec = map_video_fourcc(&fourcc)?;
+            let codec = lookup_fourcc(VIDEO_FOURCCS, fourcc)?;
             if entry.len() < 36 {
                 return None;
             }
@@ -1035,13 +968,12 @@ fn parse_mp4_trak(trak: &[u8]) -> Option<Value> {
                 1 if entry.len() >= 52 => (u16_be(entry, 24) as u32, u16_be(entry, 32) as u32, 52usize),
                 2 if entry.len() >= 72 => {
                     let sr = f64::from_be_bytes(entry[40..48].try_into().ok()?) as u32;
-                    let ch = u32_be(entry, 48);
-                    (ch, sr, 72usize)
+                    (u32_be(entry, 48), sr, 72usize)
                 }
                 _ => return None,
             };
-            let mut codec = map_audio_fourcc(&fourcc)?;
-            if &fourcc == b"mp4a"
+            let mut codec = lookup_fourcc(AUDIO_FOURCCS, fourcc)?;
+            if fourcc == b"mp4a"
                 && child_off < entry.len()
                 && let Some(esds) = find_esds(&entry[child_off..])
             {
@@ -1064,19 +996,12 @@ fn parse_mp4_trak(trak: &[u8]) -> Option<Value> {
             if sample_rate == 0 || channels == 0 {
                 return None;
             }
-            Some(Value::obj(vec![
-                ("type", Value::str_val("audio")),
-                ("codec", Value::str_val(codec)),
-                ("sample_rate", Value::String(sample_rate.to_string())),
-                ("channels", Value::uint(channels as u64)),
-            ]))
+            Some(make_audio_stream(codec, sample_rate, channels))
         }
         _ => {
-            let codec = match &fourcc {
-                b"tx3g" => "mov_text".to_string(),
-                b"wvtt" => "webvtt".to_string(),
-                _ => std::str::from_utf8(&fourcc).unwrap_or("").trim().to_string(),
-            };
+            let codec = lookup_fourcc("tx3gmov_text;wvttwebvtt", fourcc)
+                .map(str::to_string)
+                .unwrap_or_else(|| std::str::from_utf8(fourcc).unwrap_or("").trim().to_string());
             Some(Value::obj(vec![
                 ("type", Value::str_val(kind)),
                 ("codec", Value::String(codec)),
@@ -1192,21 +1117,7 @@ fn probe_mp4(file: &mut File, path: &str, file_size: u64) -> Option<Value> {
     if !duration.is_finite() || duration <= 0.0 || streams.is_empty() {
         return None;
     }
-    let tags_val = if tags.is_empty() {
-        Value::Null
-    } else {
-        Value::obj(tags)
-    };
-    let bit_rate = ((file_size as f64) * 8.0 / duration) as u64;
-    Some(build_probe_json(
-        path,
-        "mov,mp4,m4a,3gp,3g2,mj2",
-        duration,
-        file_size,
-        bit_rate,
-        streams,
-        tags_val,
-    ))
+    Some(finish_native_probe(path, "mov,mp4,m4a,3gp,3g2,mj2", duration, file_size, streams, tags))
 }
 
 #[cfg(test)]

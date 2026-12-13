@@ -27,7 +27,7 @@ mod screen;
 mod script;
 mod sys;
 
-use cli::{Args, print_json, write_stderr_line, write_stdout_bytes};
+use cli::{Args, write_stderr_line, write_stdout_bytes};
 use json::Value;
 
 const VERSION_LINE: &[u8] = concat!("dakun ", env!("CARGO_PKG_VERSION"), "\n").as_bytes();
@@ -187,7 +187,7 @@ fn run_app(raw: &[String]) -> i32 {
         }
         let err = Value::obj(vec![
             ("ok", Value::Bool(false)),
-            ("error", Value::str_val(msg)),
+            ("error", Value::String(msg)),
         ]);
         write_stderr_line(&err.to_compact_string());
         return 1;
@@ -214,43 +214,13 @@ fn dispatch_domain(
 
 fn cmd_schema(args: &Args) -> Result<(), String> {
     let filter = args.pos(0);
-    let domains: &[(&str, &str, &[&str])] = &[
-        ("bench", "Built-in Command Benchmarker (min/p50/p95/p99/mean/stddev)", &["bench"]),
-        ("run", "Managed Start-Wait-Test-Teardown & Hard Timeout Runner", &["run"]),
-        ("log", "Smart Log Error Extractor & Deduplicator", &["log"]),
-        ("img", "Visual QA & Image Toolkit (+ SVG/Icon Rasterizer)", &["info", "resize", "crop", "diff", "blank", "grid", "annotate", "raster"]),
-        ("media", "Media Probing, Frames & Test Fixtures", &["probe", "frames", "fixture", "analyze", "trim", "transcode"]),
-        ("screen", "Desktop Displays, Windows, Capture & Recording", &["displays", "windows", "focus", "move", "capture", "record"]),
-        ("data", "JSON/YAML/TOML/CSV/Plist, SQLite, UTF-8 & Math", &["json", "diff", "convert", "sqlite", "utf8", "calc"]),
-        ("sys", "Processes, Ports, Disk Usage, Hardware & OS Diagnostics", &["ports", "free-port", "ps", "kill", "du", "info", "settings", "doctor"]),
-        ("net", "HTTP Probing, HTML Extract, Range Server, Port Wait & CDP", &["fetch", "probe", "extract", "serve", "wait", "cdp"]),
-        ("bin", "Archives (ZIP/TAR/ASAR/APK/7z) & Binary Forensics", &["list", "unpack", "pack", "info", "strings", "hash", "sign"]),
-        ("env", "Portable Tool Cache (~/.dakun/tools), Dotenv Audit & Doctor", &["list", "which", "ensure", "dotenv", "path", "doctor"]),
-        ("script", "Saved Reusable Scripts (~/.dakun/scripts & ./.dakun/scripts)", &["save", "run", "list", "show", "rm"]),
-    ];
-
-    let entries: Vec<Value> = domains
-        .iter()
-        .filter(|(id, _, _)| filter.is_none_or(|f| f == *id))
-        .map(|(id, desc, cmds)| {
-            Value::obj(vec![
-                ("domain", Value::str_val(*id)),
-                ("description", Value::str_val(*desc)),
-                (
-                    "commands",
-                    Value::Array(cmds.iter().map(|c| Value::str_val(*c)).collect()),
-                ),
-            ])
-        })
-        .collect();
-
-    print_json(
-        &Value::obj(vec![
-            ("name", Value::str_val("dakun")),
-            ("version", Value::str_val(env!("CARGO_PKG_VERSION"))),
-            ("domains", Value::Array(entries)),
-        ]),
-        !args.has("minify"),
-    );
+    let mut val = json::parse(std::str::from_utf8(LIST_COMPACT).unwrap_or("{}"))?;
+    if let Some(f) = filter
+        && let Value::Object(fields) = &mut val
+        && let Some((_, Value::Array(domains))) = fields.iter_mut().find(|(k, _)| k == "domains")
+    {
+        domains.retain(|d| d.get("domain").and_then(|v| v.as_str()) == Some(f));
+    }
+    args.emit_json(&val);
     Ok(())
 }

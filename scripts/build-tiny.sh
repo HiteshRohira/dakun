@@ -18,9 +18,12 @@ if [[ "$TARGET" == *windows-msvc* ]]; then
   STD_FEATURES="optimize_for_size,compiler-builtins-mem"
   EXT=".exe"
 else
-  FLAGS="-C force-unwind-tables=no -C panic=immediate-abort -Z unstable-options"
+  FLAGS="-C force-unwind-tables=no -C panic=immediate-abort -Z unstable-options -Z location-detail=none -Z fmt-debug=none -C llvm-args=--machine-outliner-reruns=4"
   if [[ "$TARGET" == *apple-darwin* ]]; then
-    FLAGS="$FLAGS -C link-arg=-Wl,-dead_strip -C link-arg=-Wl,-order_file,$ORDER_FILE"
+    FLAGS="$FLAGS -C link-arg=-Wl,-dead_strip -C link-arg=-Wl,-order_file,$ORDER_FILE -C link-arg=-Wl,-no_function_starts -C link-arg=-Wl,-no_data_const"
+    if [[ "$TARGET" == aarch64-apple-darwin ]]; then
+      FLAGS="$FLAGS -C link-arg=-Wl,-fixup_chains"
+    fi
   elif [[ "$TARGET" == *unknown-linux* ]]; then
     FLAGS="$FLAGS -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--as-needed -C link-arg=-Wl,--build-id=none"
     if [[ "$TARGET" == *unknown-linux-musl* ]]; then

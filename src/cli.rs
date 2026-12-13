@@ -73,15 +73,18 @@ impl Args {
         }
     }
 
+    #[inline(never)]
     pub fn pos(&self, idx: usize) -> Option<&str> {
         self.positionals.get(idx).map(|s| s.as_str())
     }
 
+    #[inline(never)]
     pub fn req_pos(&self, idx: usize, name: &str) -> Result<&str, String> {
         self.pos(idx)
             .ok_or_else(|| format!("missing required argument <{name}>"))
     }
 
+    #[inline(never)]
     pub fn opt(&self, key: &str) -> Option<&str> {
         self.flags
             .iter()
@@ -89,6 +92,13 @@ impl Args {
             .map(|(_, v)| v.as_str())
     }
 
+    #[inline(never)]
+    pub fn req_opt(&self, key: &str, placeholder: &str) -> Result<&str, String> {
+        self.opt(key)
+            .ok_or_else(|| format!("missing --{key} <{placeholder}>"))
+    }
+
+    #[inline(never)]
     pub fn opt_usize(&self, key: &str, default: usize) -> Result<usize, String> {
         match self.opt(key) {
             Some(v) => v
@@ -98,6 +108,7 @@ impl Args {
         }
     }
 
+    #[inline(never)]
     pub fn opt_u32(&self, key: &str, default: u32) -> Result<u32, String> {
         match self.opt(key) {
             Some(v) => v
@@ -107,6 +118,7 @@ impl Args {
         }
     }
 
+    #[inline(never)]
     pub fn opt_f64(&self, key: &str, default: f64) -> Result<f64, String> {
         match self.opt(key) {
             Some(v) => v
@@ -116,66 +128,46 @@ impl Args {
         }
     }
 
+    #[inline(never)]
     pub fn has(&self, key: &str) -> bool {
         self.bools.iter().any(|b| b == key) || self.flags.iter().any(|(k, _)| k == key)
     }
-}
 
-fn short_to_long(ch: &str) -> &str {
-    match ch {
-        "o" => "out",
-        "f" => "force",
-        "p" => "pretty",
-        "q" => "quiet",
-        "h" => "help",
-        "v" => "verbose",
-        "w" => "width",
-        "H" => "header",
-        "X" => "method",
-        "d" => "data",
-        "t" => "timeout",
-        "n" => "limit",
-        "m" => "match",
-        "r" => "raw",
-        "i" => "in-place",
-        "c" => "cols",
-        _ => ch,
+    #[inline(never)]
+    pub fn emit_json(&self, val: &Value) {
+        print_json(val, !self.has("minify"));
+    }
+
+    #[inline(never)]
+    pub fn emit_obj(&self, pairs: Vec<(&str, Value)>) {
+        let val = Value::obj(pairs);
+        print_json(&val, !self.has("minify"));
     }
 }
 
+#[inline(never)]
+pub fn unknown_sub(domain: &str, other: &str) -> String {
+    format!("unknown {domain} subcommand '{other}' (try 'dakun {domain} help')")
+}
+
+fn short_to_long(ch: &str) -> &str {
+    const MAP: &str = "o=out;f=force;p=pretty;q=quiet;h=help;v=verbose;w=width;H=header;\
+X=method;d=data;t=timeout;n=limit;m=match;r=raw;i=in-place;c=cols";
+    for pair in MAP.split(';') {
+        if let Some((s, l)) = pair.split_once('=')
+            && s == ch
+        {
+            return l;
+        }
+    }
+    ch
+}
+
 fn is_bool_flag(k: &str) -> bool {
-    matches!(
-        k,
-        "json"
-            | "pretty"
-            | "minify"
-            | "raw"
-            | "quiet"
-            | "force"
-            | "help"
-            | "verbose"
-            | "sort-keys"
-            | "jsonl"
-            | "in-place"
-            | "fix"
-            | "verify"
-            | "utf16"
-            | "no-bom"
-            | "crlf"
-            | "lf"
-            | "loudness"
-            | "silence"
-            | "black"
-            | "all"
-            | "version"
-            | "headers-only"
-            | "no-follow"
-            | "no-fail"
-            | "args"
-            | "full"
-            | "local"
-            | "global"
-    )
+    const FLAGS: &str = "json|pretty|minify|raw|quiet|force|help|verbose|sort-keys|jsonl|in-place|\
+fix|verify|utf16|no-bom|crlf|lf|loudness|silence|black|all|version|headers-only|no-follow|no-fail|\
+args|full|local|global|ensure";
+    FLAGS.split('|').any(|f| f == k)
 }
 
 pub fn sleep_ms(ms: u64) {
