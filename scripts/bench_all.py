@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Exhaustive benchmarker for every dakun command.
 
-Usage: python3 scripts/bench_all.py <work_dir> <dakun_binary> <out.json> [runs=50]
+Usage: python3 scripts/bench_all.py <work_dir> <dakun_binary> <out.json> [runs=50] [--include-live-screen]
 Builds local fixtures in <work_dir> (needs ffmpeg for media), starts local HTTP and mock CDP servers,
 then runs every command <runs> times (+3 warmup) and writes min/p50/p95/max/mean/stddev/failures.
 """
 
+import argparse
 import base64
 import hashlib
 import http.server
@@ -26,10 +27,26 @@ import time
 import zipfile
 from pathlib import Path
 
-SCRATCH = Path(sys.argv[1])
-BINARY = sys.argv[2]
-OUT_JSON = Path(sys.argv[3])
-RUNS = int(sys.argv[4]) if len(sys.argv) > 4 else 50
+def parse_args():
+    ap = argparse.ArgumentParser(description="Exhaustive benchmarker for every dakun command.")
+    ap.add_argument("work_dir", type=Path)
+    ap.add_argument("dakun_binary")
+    ap.add_argument("out_json", type=Path)
+    ap.add_argument("runs", nargs="?", type=int, default=50)
+    ap.add_argument(
+        "--include-live-screen",
+        action="store_true",
+        help="Also run a short live screen record (0.5s) and verify the resulting MP4 with media probe",
+    )
+    return ap.parse_args()
+
+
+ARGS = parse_args()
+SCRATCH = ARGS.work_dir
+BINARY = ARGS.dakun_binary
+OUT_JSON = ARGS.out_json
+RUNS = ARGS.runs
+INCLUDE_LIVE_SCREEN = ARGS.include_live_screen
 WARMUP = 3
 IS_WIN = sys.platform == "win32"
 
@@ -364,6 +381,172 @@ def bench_sys_kill(binary, runs=RUNS, warmup=WARMUP):
     return summarize(times, failures)
 
 
+def pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def bench_run_wait_then(binary, web_dir: Path, runs=RUNS, warmup=WARMUP):
+    bin_abs = str(Path(binary).resolve())
+    def one():
+        port = pick_free_port()
+        url = f"http://127.0.0.1:{port}/index.html"
+        then_cmd = f'"{bin_abs}" net probe {url} --minify'
+        argv = [
+            binary, "run",
+            "--wait", url,
+            "--wait-timeout", "5",
+            "--timeout", "5",
+            "--then", then_cmd,
+            "--minify",
+            "--",
+            bin_abs, "net", "serve", str(web_dir), "--port", str(port),
+        ]
+        t0 = time.perf_counter()
+        p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        dt = (time.perf_counter() - t0) * 1000.0
+        ok = False
+        if p.returncode == 0:
+            try:
+                data = json.loads(p.stdout.decode("utf-8", errors="replace"))
+                ok = data.get("ok") is True and data.get("exit_code") == 0
+            except Exception:
+                ok = False
+        return dt, ok
+
+    for _ in range(warmup):
+        one()
+    times = []
+    failures = 0
+    for _ in range(runs):
+        dt, ok = one()
+        times.append(dt)
+        if not ok:
+            failures += 1
+    return summarize(times, failures)
+
+
+def bench_sys_kill_port(binary, runs=RUNS, warmup=WARMUP):
+    listener_code = (
+        "import socket, time; "
+        "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM); "
+        "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); "
+        "s.bind(('127.0.0.1', 0)); "
+        "s.listen(1); "
+        "print(s.getsockname()[1], flush=True); "
+        "time.sleep(30)"
+    )
+    def one():
+        victim = subprocess.Popen(
+            [sys.executable, "-c", listener_code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            port_line = victim.stdout.readline().decode("ascii", errors="replace").strip()
+            port = int(port_line)
+        except Exception:
+            victim.kill()
+            victim.wait()
+            return 0.0, False
+        t0 = time.perf_counter()
+        p = subprocess.run(
+            [binary, "sys", "kill", f":{port}", "--force", "--minify"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        dt = (time.perf_counter() - t0) * 1000.0
+        try:
+            victim.wait(timeout=2)
+            exited = True
+        except Exception:
+            victim.kill()
+            victim.wait()
+            exited = False
+        ok = False
+        if p.returncode == 0 and exited:
+            try:
+                data = json.loads(p.stdout.decode("utf-8", errors="replace"))
+                ok = victim.pid in (data.get("killed_pids") or [])
+            except Exception:
+                ok = False
+        return dt, ok
+
+    for _ in range(warmup):
+        one()
+    times = []
+    failures = 0
+    for _ in range(runs):
+        dt, ok = one()
+        times.append(dt)
+        if not ok:
+            failures += 1
+    return summarize(times, failures)
+
+
+def bench_script_rm(binary, script_lang, script_body, runs=RUNS, warmup=WARMUP):
+    save_argv = [binary, "script", "save", "bench_rm", "--lang", script_lang, "--body", script_body, "--force"]
+    rm_argv = [binary, "script", "rm", "bench_rm", "--minify"]
+    def one():
+        subprocess.run(save_argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        t0 = time.perf_counter()
+        p = subprocess.run(rm_argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        dt = (time.perf_counter() - t0) * 1000.0
+        return dt, p.returncode == 0
+
+    for _ in range(warmup):
+        one()
+    times = []
+    failures = 0
+    for _ in range(runs):
+        dt, ok = one()
+        times.append(dt)
+        if not ok:
+            failures += 1
+    return summarize(times, failures)
+
+
+def bench_live_screen_record(binary, out_dir: Path, runs=RUNS):
+    rec_runs = max(1, min(runs, 3))
+    rec_path = out_dir / "live_rec.mp4"
+    times = []
+    failures = 0
+    for _ in range(rec_runs):
+        if rec_path.exists():
+            rec_path.unlink()
+        t0 = time.perf_counter()
+        p = subprocess.run(
+            [binary, "screen", "record", "-o", str(rec_path), "--duration", "0.5", "--fps", "10", "--minify"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        dt = (time.perf_counter() - t0) * 1000.0
+        times.append(dt)
+        ok = False
+        if p.returncode == 0 and rec_path.exists() and rec_path.stat().st_size > 0:
+            probe = subprocess.run(
+                [binary, "media", "probe", str(rec_path), "--minify"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            if probe.returncode == 0:
+                try:
+                    info = json.loads(probe.stdout.decode("utf-8", errors="replace"))
+                    vstreams = [s for s in info.get("streams", []) if s.get("type") == "video"]
+                    ok = (
+                        info.get("duration_sec", 0) > 0
+                        and len(vstreams) >= 1
+                        and vstreams[0].get("width", 0) > 0
+                        and vstreams[0].get("height", 0) > 0
+                    )
+                except Exception:
+                    ok = False
+        if not ok:
+            failures += 1
+    return summarize(times, failures)
+
+
 def main():
     setup_fixtures(BINARY)
     httpd, http_port = start_http_server(FIX / "www")
@@ -388,6 +571,9 @@ def main():
     add("meta", "list", "dakun list", [b, "list", "--minify"])
     add("top", "bench", "dakun bench", [b, "bench", "--runs", "1", "--warmup", "0", "--minify", "--", *noop_cmd])
     add("top", "run", "dakun run", [b, "run", "--timeout", "5", "--minify", "--", *noop_cmd])
+    st_rwt = bench_run_wait_then(b, FIX / "www")
+    results.append({"domain": "top", "command": "run --wait --then", "label": "dakun run --wait --then", **st_rwt})
+    print(f"  [{'top':6s}] {'run --wait --then':18s} mean={st_rwt['mean_ms']:7.2f}ms  p50={st_rwt['p50_ms']:7.2f}ms  min={st_rwt['min_ms']:7.2f}ms  fail={st_rwt['failures']}", flush=True)
     add("top", "log", "dakun log", [b, "log", str(FIX / "app.log"), "--minify"])
 
     # img (8)
@@ -400,8 +586,9 @@ def main():
     add("img", "img annotate", "img annotate", [b, "img", "annotate", str(FIX / "a.png"), "-o", str(OUT / "ann.png"), "--box", "10,10,40,40:OK", "--point", "64,64", "--minify"])
     add("img", "img raster", "img raster", [b, "img", "raster", str(FIX / "icon.svg"), "-o", str(OUT / "icon.png"), "--size", "64", "--minify"])
 
-    # media (6)
-    add("media", "media probe", "media probe", [b, "media", "probe", str(FIX / "clip.mp4"), "--minify"])
+    # media (7)
+    add("media", "media probe", "media probe (mp4)", [b, "media", "probe", str(FIX / "clip.mp4"), "--minify"])
+    add("media", "media probe (wav)", "media probe (wav)", [b, "media", "probe", str(FIX / "tone.wav"), "--minify"])
     add("media", "media frames", "media frames", [b, "media", "frames", str(FIX / "clip.mp4"), "--at", "0,0.2", "-o", str(OUT / "frames"), "--grid", str(OUT / "frames_grid.png"), "--width", "80", "--minify"])
     add("media", "media fixture", "media fixture", [b, "media", "fixture", "audio", "-o", str(OUT / "fix_audio.wav"), "--duration", "0.1", "--minify"])
     add("media", "media analyze", "media analyze", [b, "media", "analyze", str(FIX / "tone.wav"), "--minify"])
@@ -414,9 +601,13 @@ def main():
     add("screen", "screen displays", "screen displays", [b, "screen", "displays", "--minify"])
     add("screen", "screen windows", "screen windows", [b, "screen", "windows", "--minify"])
     add("screen", "screen focus", "screen focus", [b, "screen", "focus", screen_focus_target, "--minify"])
-    add("screen", "screen move", "screen move", [b, "screen", "move", screen_move_target, "--box", "0,0,100,100", "--minify"], expect_ok=False, note="safe non-destructive target")
+    add("screen", "screen move (missing)", "screen move (missing)", [b, "screen", "move", screen_move_target, "--box", "0,0,100,100", "--minify"], expect_ok=False, note="error-path benchmark (nonexistent target)")
     add("screen", "screen capture", "screen capture", [b, "screen", "capture", "-o", str(OUT / "cap.png"), "--box", "0,0,64,64", "--minify"])
-    add("screen", "screen record", "screen record", [b, "screen", "record", "--help"], note="safe non-recording dispatch check")
+    add("screen", "screen record", "screen record (help)", [b, "screen", "record", "--help"], note="safe non-recording dispatch check")
+    if INCLUDE_LIVE_SCREEN:
+        st_rec = bench_live_screen_record(b, OUT)
+        results.append({"domain": "screen", "command": "screen record (live)", "label": "screen record (live 0.5s + probe)", **st_rec})
+        print(f"  [{'screen':6s}] {'screen record live':18s} mean={st_rec['mean_ms']:7.2f}ms  p50={st_rec['p50_ms']:7.2f}ms  min={st_rec['min_ms']:7.2f}ms  fail={st_rec['failures']}", flush=True)
 
     # data (6)
     add("data", "data json", "data json", [b, "data", "json", ".items | length", str(FIX / "a.json"), "--minify"])
@@ -431,8 +622,11 @@ def main():
     add("sys", "sys free-port", "sys free-port", [b, "sys", "free-port", "--minify"])
     add("sys", "sys ps", "sys ps", [b, "sys", "ps", "--limit", "20", "--minify"])
     st_kill = bench_sys_kill(b)
-    results.append({"domain": "sys", "command": "sys kill", "label": "sys kill", **st_kill})
+    results.append({"domain": "sys", "command": "sys kill", "label": "sys kill (pid)", **st_kill})
     print(f"  [{'sys':6s}] {'sys kill':18s} mean={st_kill['mean_ms']:7.2f}ms  p50={st_kill['p50_ms']:7.2f}ms  min={st_kill['min_ms']:7.2f}ms  fail={st_kill['failures']}", flush=True)
+    st_kill_port = bench_sys_kill_port(b)
+    results.append({"domain": "sys", "command": "sys kill :port", "label": "sys kill (:port)", **st_kill_port})
+    print(f"  [{'sys':6s}] {'sys kill :port':18s} mean={st_kill_port['mean_ms']:7.2f}ms  p50={st_kill_port['p50_ms']:7.2f}ms  min={st_kill_port['min_ms']:7.2f}ms  fail={st_kill_port['failures']}", flush=True)
     add("sys", "sys du", "sys du", [b, "sys", "du", str(FIX), "--minify"])
     add("sys", "sys info", "sys info", [b, "sys", "info", "--minify"])
     if IS_WIN:
@@ -464,7 +658,7 @@ def main():
     sign_target = r"C:\Windows\System32\notepad.exe" if IS_WIN else "/bin/ls"
     add("bin", "bin sign", "bin sign", [b, "bin", "sign", sign_target, "--minify"])
 
-    # script (4)
+    # script (5)
     os.environ["DAKUN_SCRIPTS_DIR"] = str(SCRATCH / "bench_scripts")
     script_lang, script_body = ("cmd", '@echo {"ok":true}') if IS_WIN else ("sh", 'echo \'{"ok":true}\'')
     subprocess.run([b, "script", "save", "bench", "--lang", script_lang, "--body", script_body, "--force"],
@@ -473,6 +667,9 @@ def main():
     add("script", "script list", "script list", [b, "script", "list", "--minify"])
     add("script", "script show", "script show", [b, "script", "show", "bench", "--minify"])
     add("script", "script run", "script run", [b, "script", "run", "bench", "--minify"])
+    st_rm = bench_script_rm(b, script_lang, script_body)
+    results.append({"domain": "script", "command": "script rm", "label": "script rm", **st_rm})
+    print(f"  [{'script':6s}] {'script rm':18s} mean={st_rm['mean_ms']:7.2f}ms  p50={st_rm['p50_ms']:7.2f}ms  min={st_rm['min_ms']:7.2f}ms  fail={st_rm['failures']}", flush=True)
 
     # env (6)
     add("env", "env list", "env list", [b, "env", "list", "--minify"])

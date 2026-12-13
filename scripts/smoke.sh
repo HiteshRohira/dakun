@@ -33,6 +33,12 @@ echo '{"a":[1,2,4]}' > "$T/b.json"
 t json     "$D" data json .a "$T/a.json"
 t jdiff    "$D" data diff "$T/a.json" "$T/b.json"
 t convert  "$D" data convert "$T/a.json" --to yaml
+printf '\357\273\277hello\r\nworld\r\n' > "$T/bom.txt"
+t utf8fix  sh -c "out=\$(\"$D\" data utf8 \"$T/bom.txt\" -o \"$T/clean.txt\" --fix --minify) && echo \"\$out\" | grep -q '\"has_bom\":true' && echo \"\$out\" | grep -q '\"written\":true'"
+if command -v sqlite3 >/dev/null 2>&1; then
+  sqlite3 "$T/smoke.db" "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items VALUES (1, 'dakun');"
+  t sqlite sh -c "\"$D\" data sqlite \"$T/smoke.db\" \"SELECT id, name FROM items;\" --minify | grep -q '\"name\":\"dakun\"'"
+fi
 t hash     "$D" bin hash "$D"
 t bininfo  "$D" bin info "$D"
 t strings  "$D" bin strings "$D" --limit 3
@@ -263,6 +269,24 @@ P=$("$D" sys free-port --raw)
 "$D" net wait "127.0.0.1:$P" --timeout 10 >/dev/null 2>&1
 t ports    sh -c "\"$D\" sys ports --port $P --minify | grep -q '\"port\":$P'"
 t killport sh -c "\"$D\" sys kill :$P --minify | grep -q 'killed_pids\":\[[0-9]'"
+
+# Managed server lifecycle: run --wait --then + guaranteed teardown.
+PW=$("$D" sys free-port --raw)
+if command -v cygpath >/dev/null 2>&1; then D_RUN=$(cygpath -wa "$D"); else D_RUN="$D_ABS"; fi
+t runwait  env D="$D" D_RUN="$D_RUN" T="$T" PW="$PW" sh -c 'out=$("$D" run --wait "http://127.0.0.1:$PW/a.json" --wait-timeout 10 --timeout 10 --then "\"$D_RUN\" net probe http://127.0.0.1:$PW/a.json --minify" --minify -- "$D_RUN" net serve "$T" --port "$PW") && echo "$out" | grep -q "\"ok\":true" && echo "$out" | grep -q "\"exit_code\":0" && "$D" sys ports --port "$PW" --minify | grep -q "\"count\":0"'
+
+# Media probe: native WAV fast-path (works with zero external tools) + MP4/WAV fixtures when ffmpeg is present.
+echo 'UklGRoQAAABXQVZFZm10IBAAAAABAAEAgLsAAAB3AQACABAAZGF0YWAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=' | b64dec > "$T/tiny.wav"
+t wavnat   env D="$D_ABS" T="$T" sh -c 'out=$(PATH="" "$D" media probe "$T/tiny.wav" --minify) && echo "$out" | grep -q "\"format\":\"wav\"" && echo "$out" | grep -q "\"codec\":\"pcm_s16le\"" && echo "$out" | grep -q "\"sample_rate\":\"48000\"" && echo "$out" | grep -q "\"channels\":1"'
+if command -v ffmpeg >/dev/null 2>&1; then
+  t mp4fix   "$D" media fixture video -o "$T/clip.mp4" --duration 0.5 --size 160x120 --fps 10 --minify
+  t mp4nat   env D="$D_ABS" T="$T" sh -c 'out=$(PATH="" "$D" media probe "$T/clip.mp4" --minify) && echo "$out" | grep -q "\"codec\":\"h264\"" && echo "$out" | grep -q "\"width\":160" && echo "$out" | grep -q "\"height\":120" && echo "$out" | grep -q "\"fps\":\"10/1\"" && echo "$out" | grep -q "\"codec\":\"aac\""'
+  t wavfix   "$D" media fixture audio -o "$T/tone.wav" --duration 0.2 --minify
+  t wavfixp  env D="$D_ABS" T="$T" sh -c 'out=$(PATH="" "$D" media probe "$T/tone.wav" --minify) && echo "$out" | grep -q "\"format\":\"wav\"" && echo "$out" | grep -q "\"duration_sec\":0.2"'
+  if command -v ffprobe >/dev/null 2>&1; then
+    t mp4raw sh -c "\"$D\" media probe \"$T/clip.mp4\" --raw --minify | grep -q '\"codec_name\":\"h264\"'"
+  fi
+fi
 
 echo "pass=$pass fail=$fail"
 rm -rf "$T"
