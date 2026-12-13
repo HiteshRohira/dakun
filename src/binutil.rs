@@ -1018,15 +1018,20 @@ fn cmd_sign(args: &Args) -> Result<(), String> {
     let path = args.req_pos(0, "file")?;
     #[cfg(target_os = "macos")]
     {
-        let (code, stdout, stderr) = run_cmd_capture("codesign", &["-dv", "--verbose=2", path])?;
-        let (_, xattr_out, _) = run_cmd_capture("xattr", &["-l", path]).unwrap_or((1, String::new(), String::new()));
-        let combined = format!("{stdout}{stderr}");
+        let (signed, details) = match mac_sign::codesign_info(path) {
+            Some(v) => v,
+            None => {
+                let (code, stdout, stderr) = run_cmd_capture("codesign", &["-dv", "--verbose=2", path])?;
+                (code == 0, format!("{stdout}{stderr}").trim().to_string())
+            }
+        };
+        let xattr_out = mac_sign::read_xattrs(path);
         let out = Value::obj(vec![
             ("path", Value::str_val(path)),
             ("os", Value::str_val("macos")),
-            ("signed", Value::Bool(code == 0)),
-            ("details", Value::str_val(combined.trim())),
-            ("xattrs", Value::str_val(xattr_out.trim())),
+            ("signed", Value::Bool(signed)),
+            ("details", Value::str_val(details)),
+            ("xattrs", Value::str_val(xattr_out)),
         ]);
         print_json(&out, !args.has("minify"));
         Ok(())
@@ -1072,6 +1077,276 @@ fn cmd_sign(args: &Args) -> Result<(), String> {
         );
         Ok(())
     }
+}
+
+#[cfg(target_os = "macos")]
+mod mac_sign {
+    use crate::crypto::to_hex;
+    use crate::dylib::Lib;
+    use std::ffi::{CString, c_char, c_int, c_void};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicPtr, Ordering};
+
+    unsafe extern "C" {
+        fn listxattr(path: *const c_char, namebuf: *mut c_char, size: usize, options: c_int) -> isize;
+        fn getxattr(
+            path: *const c_char,
+            name: *const c_char,
+            value: *mut c_void,
+            size: usize,
+            position: u32,
+            options: c_int,
+        ) -> isize;
+    }
+
+    pub fn read_xattrs(path: &str) -> String {
+        let Ok(cpath) = CString::new(path) else {
+            return String::new();
+        };
+        let sz = unsafe { listxattr(cpath.as_ptr(), std::ptr::null_mut(), 0, 0) };
+        if sz <= 0 || sz > 65536 {
+            return String::new();
+        }
+        let mut names = vec![0u8; sz as usize];
+        let got = unsafe { listxattr(cpath.as_ptr(), names.as_mut_ptr().cast(), names.len(), 0) };
+        if got <= 0 {
+            return String::new();
+        }
+        names.truncate(got as usize);
+
+        let mut lines = Vec::new();
+        for raw_name in names.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+            let name = String::from_utf8_lossy(raw_name);
+            let Ok(cname) = CString::new(raw_name) else {
+                continue;
+            };
+            let vsz = unsafe { getxattr(cpath.as_ptr(), cname.as_ptr(), std::ptr::null_mut(), 0, 0, 0) };
+            let val_str = if vsz > 0 && vsz <= 65536 {
+                let mut vbuf = vec![0u8; vsz as usize];
+                let vn = unsafe {
+                    getxattr(cpath.as_ptr(), cname.as_ptr(), vbuf.as_mut_ptr().cast(), vbuf.len(), 0, 0)
+                };
+                if vn > 0 {
+                    vbuf.truncate(vn as usize);
+                    format_xattr_value(&vbuf)
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            if val_str.is_empty() {
+                lines.push(format!("{name}:"));
+            } else {
+                lines.push(format!("{name}: {val_str}"));
+            }
+        }
+        lines.join("\n")
+    }
+
+    fn format_xattr_value(bytes: &[u8]) -> String {
+        if let Ok(s) = std::str::from_utf8(bytes)
+            && !s.bytes().any(|b| b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')))
+        {
+            return s.trim().to_string();
+        }
+        to_hex(bytes)
+    }
+
+    struct SecFns {
+        static_code_create: unsafe extern "C" fn(*const c_void, u32, *mut *const c_void) -> i32,
+        copy_signing_info: unsafe extern "C" fn(*const c_void, u32, *mut *const c_void) -> i32,
+        cert_subject_summary: unsafe extern "C" fn(*const c_void) -> *const c_void,
+
+        cf_url_from_fs: unsafe extern "C" fn(*const c_void, *const u8, isize, u8) -> *const c_void,
+        cf_str_create: unsafe extern "C" fn(*const c_void, *const u8, isize, u32, u8) -> *const c_void,
+        cf_str_get_cstr: unsafe extern "C" fn(*const c_void, *mut u8, isize, u32) -> u8,
+        cf_dict_get: unsafe extern "C" fn(*const c_void, *const c_void) -> *const c_void,
+        cf_array_count: unsafe extern "C" fn(*const c_void) -> isize,
+        cf_array_at: unsafe extern "C" fn(*const c_void, isize) -> *const c_void,
+        cf_num_get_val: unsafe extern "C" fn(*const c_void, isize, *mut c_void) -> u8,
+        cf_data_len: unsafe extern "C" fn(*const c_void) -> isize,
+        cf_data_ptr: unsafe extern "C" fn(*const c_void) -> *const u8,
+        cf_release: unsafe extern "C" fn(*const c_void),
+    }
+
+    static SEC: AtomicPtr<SecFns> = AtomicPtr::new(std::ptr::null_mut());
+
+    fn sec() -> Option<&'static SecFns> {
+        let p = SEC.load(Ordering::Acquire);
+        if !p.is_null() {
+            return Some(unsafe { &*p });
+        }
+        let sec = Lib::open("/System/Library/Frameworks/Security.framework/Security").ok()?;
+        let cf = Lib::open("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation").ok()?;
+        let fns = Box::into_raw(Box::new(unsafe {
+            SecFns {
+                static_code_create: sec.sym(b"SecStaticCodeCreateWithPath\0").ok()?,
+                copy_signing_info: sec.sym(b"SecCodeCopySigningInformation\0").ok()?,
+                cert_subject_summary: sec.sym(b"SecCertificateCopySubjectSummary\0").ok()?,
+
+                cf_url_from_fs: cf.sym(b"CFURLCreateFromFileSystemRepresentation\0").ok()?,
+                cf_str_create: cf.sym(b"CFStringCreateWithBytes\0").ok()?,
+                cf_str_get_cstr: cf.sym(b"CFStringGetCString\0").ok()?,
+                cf_dict_get: cf.sym(b"CFDictionaryGetValue\0").ok()?,
+                cf_array_count: cf.sym(b"CFArrayGetCount\0").ok()?,
+                cf_array_at: cf.sym(b"CFArrayGetValueAtIndex\0").ok()?,
+                cf_num_get_val: cf.sym(b"CFNumberGetValue\0").ok()?,
+                cf_data_len: cf.sym(b"CFDataGetLength\0").ok()?,
+                cf_data_ptr: cf.sym(b"CFDataGetBytePtr\0").ok()?,
+                cf_release: cf.sym(b"CFRelease\0").ok()?,
+            }
+        }));
+        SEC.store(fns, Ordering::Release);
+        Some(unsafe { &*fns })
+    }
+
+    const K_CF_UTF8: u32 = 0x0800_0100;
+    const K_CF_NUM_SINT64: isize = 4;
+    const K_SEC_CS_SIGNING_INFO: u32 = 1 << 1;
+
+    fn cf_str(f: &SecFns, s: &str) -> *const c_void {
+        unsafe { (f.cf_str_create)(std::ptr::null(), s.as_ptr(), s.len() as isize, K_CF_UTF8, 0) }
+    }
+
+    fn read_cf_str(f: &SecFns, ptr: *const c_void) -> Option<String> {
+        if ptr.is_null() {
+            return None;
+        }
+        let mut buf = [0u8; 512];
+        if unsafe { (f.cf_str_get_cstr)(ptr, buf.as_mut_ptr(), buf.len() as isize, K_CF_UTF8) } == 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        Some(String::from_utf8_lossy(&buf[..end]).into_owned())
+    }
+
+    fn dict_str(f: &SecFns, dict: *const c_void, key: &str) -> Option<String> {
+        let k = cf_str(f, key);
+        let v = unsafe { (f.cf_dict_get)(dict, k) };
+        let res = read_cf_str(f, v);
+        unsafe { (f.cf_release)(k) };
+        res
+    }
+
+    fn dict_i64(f: &SecFns, dict: *const c_void, key: &str) -> Option<i64> {
+        let k = cf_str(f, key);
+        let v = unsafe { (f.cf_dict_get)(dict, k) };
+        let mut out = 0i64;
+        let ok = !v.is_null()
+            && unsafe { (f.cf_num_get_val)(v, K_CF_NUM_SINT64, (&mut out as *mut i64).cast()) } != 0;
+        unsafe { (f.cf_release)(k) };
+        ok.then_some(out)
+    }
+
+    pub fn codesign_info(path: &str) -> Option<(bool, String)> {
+        if !Path::new(path).exists() {
+            return Some((false, format!("{path}: No such file or directory")));
+        }
+        let f = sec()?;
+        let is_dir = Path::new(path).is_dir() as u8;
+        let url = unsafe { (f.cf_url_from_fs)(std::ptr::null(), path.as_ptr(), path.len() as isize, is_dir) };
+        if url.is_null() {
+            return None;
+        }
+        let mut sc: *const c_void = std::ptr::null();
+        let s1 = unsafe { (f.static_code_create)(url, 0, &mut sc) };
+        unsafe { (f.cf_release)(url) };
+        if s1 != 0 || sc.is_null() {
+            return Some((false, format!("{path}: code object is not signed (OSStatus {s1})")));
+        }
+        let mut info: *const c_void = std::ptr::null();
+        let s2 = unsafe { (f.copy_signing_info)(sc, K_SEC_CS_SIGNING_INFO, &mut info) };
+        unsafe { (f.cf_release)(sc) };
+        if s2 != 0 || info.is_null() {
+            return Some((false, format!("{path}: code object is not signed (OSStatus {s2})")));
+        }
+
+        let Some(ident) = dict_str(f, info, "identifier") else {
+            unsafe { (f.cf_release)(info) };
+            return Some((false, format!("{path}: code object is not signed at all")));
+        };
+
+        let mut lines = vec![format!("Executable={path}"), format!("Identifier={ident}")];
+        if let Some(fmt) = dict_str(f, info, "format") {
+            lines.push(format!("Format={fmt}"));
+        }
+        let flags = dict_i64(f, info, "flags").unwrap_or(0);
+        let is_adhoc = (flags & 0x2) != 0;
+        if flags != 0 {
+            lines.push(format!("Flags=0x{flags:x}{}", if is_adhoc { "(adhoc)" } else { "" }));
+        }
+        if let Some(src) = dict_str(f, info, "source") {
+            lines.push(format!("Source={src}"));
+        }
+
+        // CDHash from kSecCodeInfoUnique ("unique")
+        let k_unique = cf_str(f, "unique");
+        let udata = unsafe { (f.cf_dict_get)(info, k_unique) };
+        if !udata.is_null() {
+            let len = unsafe { (f.cf_data_len)(udata) };
+            let ptr = unsafe { (f.cf_data_ptr)(udata) };
+            if len > 0 && !ptr.is_null() {
+                let slice = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+                lines.push(format!("CDHash={}", to_hex(slice)));
+            }
+        }
+        unsafe { (f.cf_release)(k_unique) };
+
+        // Signing certificate chain
+        let k_certs = cf_str(f, "certificates");
+        let certs = unsafe { (f.cf_dict_get)(info, k_certs) };
+        let mut has_certs = false;
+        if !certs.is_null() {
+            let n = unsafe { (f.cf_array_count)(certs) };
+            for i in 0..n {
+                let cert = unsafe { (f.cf_array_at)(certs, i) };
+                if !cert.is_null() {
+                    let sum = unsafe { (f.cert_subject_summary)(cert) };
+                    if let Some(s) = read_cf_str(f, sum) {
+                        lines.push(format!("Authority={s}"));
+                        has_certs = true;
+                    }
+                    if !sum.is_null() {
+                        unsafe { (f.cf_release)(sum) };
+                    }
+                }
+            }
+        }
+        unsafe { (f.cf_release)(k_certs) };
+        if !has_certs && is_adhoc {
+            lines.push("Signature=adhoc".to_string());
+        }
+
+        match dict_str(f, info, "teamid") {
+            Some(team) if !team.is_empty() => lines.push(format!("TeamIdentifier={team}")),
+            _ => lines.push("TeamIdentifier=not set".to_string()),
+        }
+
+        unsafe { (f.cf_release)(info) };
+        Some((true, lines.join("\n")))
+    }
+}
+
+/// Scan a dpkg info directory (`*.list` files) for an exact line matching any candidate path.
+/// Returns `Ok(Some((pkg_raw, matched_path)))`, `Ok(None)` if directory was readable with no match,
+/// or `Err(())` if the directory could not be read (caller should fall back to `dpkg -S`).
+#[cfg(any(target_os = "linux", test))]
+fn scan_dpkg_info_lists(info_dir: &Path, candidates: &[String]) -> Result<Option<(String, String)>, ()> {
+    let rd = std::fs::read_dir(info_dir).map_err(|_| ())?;
+    let cand_bytes: Vec<&[u8]> = candidates.iter().map(|s| s.as_bytes()).collect();
+    for entry in rd.flatten() {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else { continue };
+        let Some(pkg_raw) = name.strip_suffix(".list") else { continue };
+        let Ok(raw) = std::fs::read(entry.path()) else { continue };
+        for line in raw.split(|&b| b == b'\n') {
+            if let Some(pos) = cand_bytes.iter().position(|&c| line == c) {
+                return Ok(Some((pkg_raw.to_string(), candidates[pos].clone())));
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(target_os = "linux")]
@@ -1226,24 +1501,42 @@ fn cmd_sign_linux(path: &str, args: &Args) -> Result<(), String> {
         && rest.starts_with('/') {
             candidates.push(rest.to_string());
         }
-    if let Some(dpkg) = crate::envmgr::resolve_tool("dpkg") {
-        // `dpkg -S` prints `pkg[:arch][, pkg2[:arch]]: /path`; the owner must name exactly our file.
-        let owner = candidates.iter().find_map(|cand| {
-            let (code, stdout, _) = run_cmd_capture(&dpkg, &["-S", cand]).ok()?;
-            if code != 0 {
-                return None;
-            }
-            stdout.lines().find_map(|line| {
-                if line.starts_with("diversion ") {
-                    return None;
-                }
-                let (pkgs, file) = line.split_once(": ")?;
-                (file.trim() == cand).then(|| {
-                    let first = pkgs.split(',').next().unwrap_or(pkgs).trim().to_string();
-                    (first, cand.clone())
+    let dpkg_info_dir = Path::new("/var/lib/dpkg/info");
+    let has_dpkg = dpkg_info_dir.is_dir() || crate::envmgr::resolve_tool("dpkg").is_some();
+    if has_dpkg {
+        // Fast path: scan /var/lib/dpkg/info/*.list directly (zero subprocesses); only fall back to
+        // `dpkg -S` if the directory isn't readable or `/var/lib/dpkg/diversions` mentions a candidate.
+        let direct = scan_dpkg_info_lists(dpkg_info_dir, &candidates);
+        let need_dpkg_fallback = match &direct {
+            Ok(Some(_)) => false,
+            Ok(None) => std::fs::read_to_string("/var/lib/dpkg/diversions")
+                .map(|d| candidates.iter().any(|c| d.lines().any(|l| l == c)))
+                .unwrap_or(false),
+            Err(()) => true,
+        };
+        let owner = match direct {
+            Ok(Some(hit)) => Some(hit),
+            _ if need_dpkg_fallback => crate::envmgr::resolve_tool("dpkg").and_then(|dpkg| {
+                // `dpkg -S` prints `pkg[:arch][, pkg2[:arch]]: /path`; the owner must name exactly our file.
+                candidates.iter().find_map(|cand| {
+                    let (code, stdout, _) = run_cmd_capture(&dpkg, &["-S", cand]).ok()?;
+                    if code != 0 {
+                        return None;
+                    }
+                    stdout.lines().find_map(|line| {
+                        if line.starts_with("diversion ") {
+                            return None;
+                        }
+                        let (pkgs, file) = line.split_once(": ")?;
+                        (file.trim() == cand).then(|| {
+                            let first = pkgs.split(',').next().unwrap_or(pkgs).trim().to_string();
+                            (first, cand.clone())
+                        })
+                    })
                 })
-            })
-        });
+            }),
+            _ => None,
+        };
         if let Some((pkg_raw, owned_file)) = owner {
             let pkg = pkg_raw.split(':').next().unwrap_or(&pkg_raw).to_string();
             let rel = owned_file.trim_start_matches('/');
@@ -1273,7 +1566,7 @@ fn cmd_sign_linux(path: &str, args: &Args) -> Result<(), String> {
                     }
                     Err(e) => (false, format!("cannot read '{canon}': {e}")),
                 }
-            } else {
+            } else if let Some(dpkg) = crate::envmgr::resolve_tool("dpkg") {
                 match run_cmd_capture(&dpkg, &["--verify", &pkg_raw]) {
                     Ok((vcode, vout, verr)) => {
                         let mismatch: Vec<&str> =
@@ -1284,6 +1577,8 @@ fn cmd_sign_linux(path: &str, args: &Args) -> Result<(), String> {
                     }
                     Err(e) => (false, e),
                 }
+            } else {
+                (false, "dpkg not found for verification".to_string())
             };
             if verified {
                 signed = true;
@@ -1439,5 +1734,59 @@ mod tests {
 
         let libs = parse_pe_imports(&data, pe_off, opt_size, 2);
         assert_eq!(libs, vec!["REAL.DLL".to_string()]);
+    }
+
+    #[test]
+    fn scan_dpkg_info_lists_matches_exact_path_only() {
+        let dir = std::env::temp_dir().join(format!("dakun_dpkg_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("zlib1g:amd64.list"), "/usr/lib/x86_64-linux-gnu/libz.so.1\n").unwrap();
+        std::fs::write(dir.join("coreutils.list"), "/usr/bin/ls\n").unwrap();
+        std::fs::write(dir.join("ignored.md5sums"), "deadbeef  usr/bin/ls\n").unwrap();
+
+        let hit = scan_dpkg_info_lists(&dir, &["/usr/lib/x86_64-linux-gnu/libz.so.1".to_string()]).unwrap();
+        assert_eq!(
+            hit,
+            Some(("zlib1g:amd64".to_string(), "/usr/lib/x86_64-linux-gnu/libz.so.1".to_string()))
+        );
+        // Substring or relative path must NOT match
+        assert_eq!(scan_dpkg_info_lists(&dir, &["ls".to_string()]).unwrap(), None);
+        assert_eq!(scan_dpkg_info_lists(&dir, &["/tmp/ls".to_string()]).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_sign_detects_signed_and_unsigned_and_xattrs() {
+        let (signed, details) = mac_sign::codesign_info("/bin/ls").expect("Security.framework loaded");
+        assert!(signed, "expected /bin/ls to be signed, got: {details}");
+        assert!(details.contains("Identifier=com.apple.ls"), "details: {details}");
+        assert!(details.contains("Authority="), "details: {details}");
+
+        let (unsigned, udetails) = mac_sign::codesign_info("/etc/hosts").expect("Security.framework loaded");
+        assert!(!unsigned, "expected /etc/hosts to be unsigned, got: {udetails}");
+
+        let tmp = std::env::temp_dir().join(format!("dakun_xattr_test_{}", std::process::id()));
+        std::fs::write(&tmp, b"hello").unwrap();
+        let cpath = std::ffi::CString::new(tmp.to_string_lossy().as_bytes()).unwrap();
+        let cname = std::ffi::CString::new("com.dakun.test").unwrap();
+        unsafe extern "C" {
+            fn setxattr(
+                path: *const std::ffi::c_char,
+                name: *const std::ffi::c_char,
+                value: *const std::ffi::c_void,
+                size: usize,
+                position: u32,
+                options: std::ffi::c_int,
+            ) -> std::ffi::c_int;
+        }
+        let val = b"ok-value";
+        let rc = unsafe { setxattr(cpath.as_ptr(), cname.as_ptr(), val.as_ptr().cast(), val.len(), 0, 0) };
+        if rc == 0 {
+            let x = mac_sign::read_xattrs(&tmp.to_string_lossy());
+            assert!(x.contains("com.dakun.test: ok-value"), "xattrs: {x}");
+        }
+        let _ = std::fs::remove_file(&tmp);
     }
 }

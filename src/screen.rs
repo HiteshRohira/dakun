@@ -263,6 +263,318 @@ mod mac_cg {
         }
         out
     }
+
+    // --- Fast libproc PID lookup + lazy ApplicationServices Accessibility FFI ---
+
+    unsafe extern "C" {
+        fn proc_listallpids(buffer: *mut c_void, buffersize: i32) -> i32;
+        fn proc_name(pid: i32, buffer: *mut c_void, buffersize: u32) -> i32;
+        fn proc_pidpath(pid: i32, buffer: *mut c_void, buffersize: u32) -> i32;
+    }
+
+    fn cstr_from_buf(buf: &[u8]) -> &str {
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        std::str::from_utf8(&buf[..end]).unwrap_or("")
+    }
+
+    fn app_bundle_name(path: &str) -> Option<&str> {
+        let before = path.rsplit_once(".app/Contents/MacOS/")?.0;
+        let name = before.rsplit('/').next().unwrap_or(before);
+        if name.is_empty() { None } else { Some(name) }
+    }
+
+    /// Find running macOS PIDs matching `query` (exact/substring on `.app` bundle or process name).
+    /// Prioritizes main app bundles over Helper/XPC/extension processes and lower PIDs (parent first).
+    fn find_app_pids(query: &str) -> Vec<i32> {
+        let q = query.trim().trim_end_matches(".app").to_ascii_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let est = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
+        if est <= 0 {
+            return Vec::new();
+        }
+        let mut pids = vec![0i32; (est as usize) + 128];
+        let count = unsafe {
+            proc_listallpids(
+                pids.as_mut_ptr().cast(),
+                (pids.len() * std::mem::size_of::<i32>()) as i32,
+            )
+        };
+        if count <= 0 {
+            return Vec::new();
+        }
+        pids.truncate((count as usize).min(pids.len()));
+
+        let mut matches: Vec<(u8, i32)> = Vec::new();
+        let mut name_buf = [0u8; 256];
+        let mut path_buf = [0u8; 4096];
+
+        for &pid in &pids {
+            if pid <= 0 {
+                continue;
+            }
+            name_buf[0] = 0;
+            let nlen = unsafe { proc_name(pid, name_buf.as_mut_ptr().cast(), name_buf.len() as u32) };
+            let pname = if nlen > 0 { cstr_from_buf(&name_buf) } else { "" };
+
+            path_buf[0] = 0;
+            let plen = unsafe { proc_pidpath(pid, path_buf.as_mut_ptr().cast(), path_buf.len() as u32) };
+            let ppath = if plen > 0 { cstr_from_buf(&path_buf) } else { "" };
+
+            let is_helper = ppath.contains("/Helpers/")
+                || ppath.contains(".appex/")
+                || ppath.contains(".xpc/")
+                || pname.contains("Helper");
+            let bundle = app_bundle_name(ppath);
+            let bundle_lc = bundle.map(|s| s.to_ascii_lowercase());
+            let name_lc = pname.to_ascii_lowercase();
+
+            let prio = if !is_helper && bundle_lc.as_deref() == Some(q.as_str()) {
+                Some(0)
+            } else if !is_helper && !name_lc.is_empty() && name_lc == q {
+                Some(1)
+            } else if !is_helper
+                && (bundle_lc.as_deref().is_some_and(|b| b.contains(&q))
+                    || (!name_lc.is_empty() && name_lc.contains(&q)))
+            {
+                Some(2)
+            } else if !name_lc.is_empty() && (name_lc == q || name_lc.contains(&q)) {
+                Some(3)
+            } else {
+                None
+            };
+            if let Some(p) = prio {
+                matches.push((p, pid));
+            }
+        }
+        matches.sort_unstable();
+        matches.into_iter().map(|(_, pid)| pid).collect()
+    }
+
+    struct AxFns {
+        is_trusted: unsafe extern "C" fn() -> u8,
+        create_app: unsafe extern "C" fn(i32) -> *const c_void,
+        copy_attr: unsafe extern "C" fn(*const c_void, *const c_void, *mut *const c_void) -> i32,
+        set_attr: unsafe extern "C" fn(*const c_void, *const c_void, *const c_void) -> i32,
+        perform_action: unsafe extern "C" fn(*const c_void, *const c_void) -> i32,
+        value_create: unsafe extern "C" fn(u32, *const c_void) -> *const c_void,
+        cf_str_create: unsafe extern "C" fn(*const c_void, *const u8, isize, u32, u8) -> *const c_void,
+        cf_array_count: unsafe extern "C" fn(*const c_void) -> isize,
+        cf_array_at: unsafe extern "C" fn(*const c_void, isize) -> *const c_void,
+        cf_release: unsafe extern "C" fn(*const c_void),
+        cf_bool_true: *const c_void,
+    }
+
+    static AX: AtomicPtr<AxFns> = AtomicPtr::new(std::ptr::null_mut());
+
+    fn ax() -> Option<&'static AxFns> {
+        let p = AX.load(Ordering::Acquire);
+        if !p.is_null() {
+            return Some(unsafe { &*p });
+        }
+        let app_svc = Lib::open("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices").ok()?;
+        let cf = Lib::open("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation").ok()?;
+        let bool_ptr: *const *const c_void = unsafe { cf.sym(b"kCFBooleanTrue\0").ok()? };
+        let fns = Box::into_raw(Box::new(unsafe {
+            AxFns {
+                is_trusted: app_svc.sym(b"AXIsProcessTrusted\0").ok()?,
+                create_app: app_svc.sym(b"AXUIElementCreateApplication\0").ok()?,
+                copy_attr: app_svc.sym(b"AXUIElementCopyAttributeValue\0").ok()?,
+                set_attr: app_svc.sym(b"AXUIElementSetAttributeValue\0").ok()?,
+                perform_action: app_svc.sym(b"AXUIElementPerformAction\0").ok()?,
+                value_create: app_svc.sym(b"AXValueCreate\0").ok()?,
+                cf_str_create: cf.sym(b"CFStringCreateWithBytes\0").ok()?,
+                cf_array_count: cf.sym(b"CFArrayGetCount\0").ok()?,
+                cf_array_at: cf.sym(b"CFArrayGetValueAtIndex\0").ok()?,
+                cf_release: cf.sym(b"CFRelease\0").ok()?,
+                cf_bool_true: *bool_ptr,
+            }
+        }));
+        AX.store(fns, Ordering::Release);
+        Some(unsafe { &*fns })
+    }
+
+    const K_AX_VALUE_CGPOINT_TYPE: u32 = 1;
+    const K_AX_VALUE_CGSIZE_TYPE: u32 = 2;
+
+    fn ax_cf_str(f: &AxFns, s: &str) -> *const c_void {
+        unsafe {
+            (f.cf_str_create)(
+                std::ptr::null(),
+                s.as_ptr(),
+                s.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            )
+        }
+    }
+
+    /// Find the first accessible window element of `app_el`, returning `(window_ref, owner_to_release)`.
+    /// `owner_to_release` is either the window itself (from AXFocusedWindow/AXMainWindow) or the AXWindows array.
+    unsafe fn ax_first_window(
+        f: &AxFns,
+        app_el: *const c_void,
+        k_focused: *const c_void,
+        k_main: *const c_void,
+        k_windows: *const c_void,
+    ) -> Result<(*const c_void, *const c_void), i32> {
+        let mut last_err = 0i32;
+        for key in [k_focused, k_main] {
+            let mut win: *const c_void = std::ptr::null();
+            let err = unsafe { (f.copy_attr)(app_el, key, &mut win) };
+            if err == 0 && !win.is_null() {
+                return Ok((win, win));
+            }
+            last_err = err;
+        }
+        let mut arr: *const c_void = std::ptr::null();
+        let err = unsafe { (f.copy_attr)(app_el, k_windows, &mut arr) };
+        if err == 0 && !arr.is_null() {
+            let count = unsafe { (f.cf_array_count)(arr) };
+            if count > 0 {
+                let win = unsafe { (f.cf_array_at)(arr, 0) };
+                if !win.is_null() {
+                    return Ok((win, arr));
+                }
+            }
+            unsafe { (f.cf_release)(arr) };
+            return Err(0);
+        }
+        Err(if err != 0 { err } else { last_err })
+    }
+
+    pub fn move_window(app: &str, x: i32, y: i32, w: i32, h: i32) -> Result<i32, String> {
+        if w <= 0 || h <= 0 {
+            return Err("window width and height must be positive".to_string());
+        }
+        let mut pids = find_app_pids(app);
+        if pids.is_empty() && app.chars().all(|c| c.is_ascii_digit())
+            && let Ok(wid) = app.parse::<i64>()
+        {
+            for win in windows(None) {
+                if win.get("window_id").and_then(|v| v.as_f64()).map(|n| n as i64) == Some(wid)
+                    && let Some(p) = win.get("pid").and_then(|v| v.as_f64())
+                {
+                    pids.push(p as i32);
+                    break;
+                }
+            }
+        }
+        if pids.is_empty() {
+            return Err(format!("no running application matching '{app}'"));
+        }
+        let f = ax().ok_or_else(|| "failed to load macOS Accessibility framework".to_string())?;
+        if unsafe { (f.is_trusted)() } == 0 {
+            return Err(
+                "macOS Accessibility permission required (grant access in System Settings > Privacy & Security > Accessibility)"
+                    .to_string(),
+            );
+        }
+
+        let k_focused = ax_cf_str(f, "AXFocusedWindow");
+        let k_main = ax_cf_str(f, "AXMainWindow");
+        let k_windows = ax_cf_str(f, "AXWindows");
+        let k_pos = ax_cf_str(f, "AXPosition");
+        let k_size = ax_cf_str(f, "AXSize");
+
+        let pt = CGPoint { x: x as f64, y: y as f64 };
+        let sz = CGSize { width: w as f64, height: h as f64 };
+        let pos_val = unsafe { (f.value_create)(K_AX_VALUE_CGPOINT_TYPE, (&pt as *const CGPoint).cast()) };
+        let size_val = unsafe { (f.value_create)(K_AX_VALUE_CGSIZE_TYPE, (&sz as *const CGSize).cast()) };
+
+        let mut moved_pid: Option<i32> = None;
+        let mut last_err = 0i32;
+
+        if !pos_val.is_null() && !size_val.is_null() {
+            for &pid in pids.iter().take(8) {
+                let app_el = unsafe { (f.create_app)(pid) };
+                if app_el.is_null() {
+                    continue;
+                }
+                match unsafe { ax_first_window(f, app_el, k_focused, k_main, k_windows) } {
+                    Ok((win, owner)) => {
+                        let e1 = unsafe { (f.set_attr)(win, k_pos, pos_val) };
+                        let e2 = unsafe { (f.set_attr)(win, k_size, size_val) };
+                        unsafe { (f.cf_release)(owner) };
+                        unsafe { (f.cf_release)(app_el) };
+                        if e1 == 0 && e2 == 0 {
+                            moved_pid = Some(pid);
+                            break;
+                        }
+                        last_err = if e1 != 0 { e1 } else { e2 };
+                    }
+                    Err(e) => {
+                        unsafe { (f.cf_release)(app_el) };
+                        if e != 0 {
+                            last_err = e;
+                        }
+                    }
+                }
+            }
+        }
+
+        unsafe {
+            for r in [k_focused, k_main, k_windows, k_pos, k_size, pos_val, size_val] {
+                if !r.is_null() {
+                    (f.cf_release)(r);
+                }
+            }
+        }
+
+        if let Some(pid) = moved_pid {
+            Ok(pid)
+        } else if last_err != 0 {
+            Err(format!("move failed for '{app}' (AXError {last_err})"))
+        } else {
+            Err(format!("no accessible window found for '{app}'"))
+        }
+    }
+
+    pub fn focus_running(app: &str) -> Option<i32> {
+        let pids = find_app_pids(app);
+        if pids.is_empty() {
+            return None;
+        }
+        let f = ax()?;
+        if unsafe { (f.is_trusted)() } == 0 {
+            return None;
+        }
+        let k_focused = ax_cf_str(f, "AXFocusedWindow");
+        let k_main = ax_cf_str(f, "AXMainWindow");
+        let k_windows = ax_cf_str(f, "AXWindows");
+        let k_frontmost = ax_cf_str(f, "AXFrontmost");
+        let k_raise = ax_cf_str(f, "AXRaise");
+
+        let mut focused_pid = None;
+        for &pid in pids.iter().take(8) {
+            let app_el = unsafe { (f.create_app)(pid) };
+            if app_el.is_null() {
+                continue;
+            }
+            if let Ok((win, owner)) = unsafe { ax_first_window(f, app_el, k_focused, k_main, k_windows) } {
+                let e = unsafe { (f.set_attr)(app_el, k_frontmost, f.cf_bool_true) };
+                let _ = unsafe { (f.perform_action)(win, k_raise) };
+                unsafe { (f.cf_release)(owner) };
+                unsafe { (f.cf_release)(app_el) };
+                if e == 0 {
+                    focused_pid = Some(pid);
+                    break;
+                }
+            } else {
+                unsafe { (f.cf_release)(app_el) };
+            }
+        }
+
+        unsafe {
+            for r in [k_focused, k_main, k_windows, k_frontmost, k_raise] {
+                if !r.is_null() {
+                    (f.cf_release)(r);
+                }
+            }
+        }
+        focused_pid
+    }
 }
 
 // --- Native Windows Win32 FFI (zero PowerShell / C# Add-Type overhead!) ---
@@ -1426,9 +1738,17 @@ fn cmd_focus(args: &Args) -> Result<(), String> {
     let app = args.req_pos(0, "app_or_title")?;
     #[cfg(target_os = "macos")]
     {
-        if let Ok((0, _, _)) = run_cmd_capture("open", &["-a", app]) {
+        if mac_cg::focus_running(app).is_some() {
             print_json(&Value::obj(vec![("ok", Value::Bool(true)), ("app", Value::str_val(app))]), !args.has("minify"));
             return Ok(());
+        }
+        let (code, _, stderr) = run_cmd_capture("open", &["-a", app])?;
+        if code == 0 {
+            print_json(&Value::obj(vec![("ok", Value::Bool(true)), ("app", Value::str_val(app))]), !args.has("minify"));
+            return Ok(());
+        }
+        if stderr.contains("Unable to find application named") {
+            return Err(format!("focus failed: {}", stderr.trim()));
         }
         let script = format!("tell application \"{}\" to activate", app.replace('"', "\\\""));
         let (code, _, stderr) = run_cmd_capture("osascript", &["-e", &script])?;
@@ -1481,15 +1801,15 @@ fn cmd_move(args: &Args) -> Result<(), String> {
     let (x, y, w, h) = (parts[0], parts[1], parts[2], parts[3]);
     #[cfg(target_os = "macos")]
     {
-        let script = format!(
-            "tell application \"System Events\" to tell process \"{}\" to set {{position of window 1, size of window 1}} to {{{{{x}, {y}}}, {{{w}, {h}}}}}",
-            app.replace('"', "\\\"")
+        let pid = mac_cg::move_window(app, x, y, w, h)?;
+        print_json(
+            &Value::obj(vec![
+                ("ok", Value::Bool(true)),
+                ("app", Value::str_val(app)),
+                ("pid", Value::int(pid as i64)),
+            ]),
+            !args.has("minify"),
         );
-        let (code, _, stderr) = run_cmd_capture("osascript", &["-e", &script])?;
-        if code != 0 {
-            return Err(format!("move failed: {}", stderr.trim()));
-        }
-        print_json(&Value::obj(vec![("ok", Value::Bool(true)), ("app", Value::str_val(app))]), !args.has("minify"));
         Ok(())
     }
     #[cfg(target_os = "windows")]
@@ -1582,7 +1902,14 @@ fn cmd_record(args: &Args) -> Result<(), String> {
     {
         let ffmpeg = resolve_tool("ffmpeg")
             .ok_or_else(|| "ffmpeg required for screen recording (run 'dakun env ensure ffmpeg')".to_string())?;
-        let input = args.opt("display").unwrap_or("1:none");
+        let detected;
+        let input = match args.opt("display") {
+            Some(d) => d,
+            None => {
+                detected = detect_avfoundation_screen(&ffmpeg);
+                &detected
+            }
+        };
         let (code, _, stderr) = run_cmd_capture(
             &ffmpeg,
             &[
@@ -1628,4 +1955,58 @@ fn cmd_record(args: &Args) -> Result<(), String> {
         !args.has("minify"),
     );
     Ok(())
+}
+
+/// Parse the first `Capture screen` device index from `ffmpeg -f avfoundation -list_devices true -i ""` stderr.
+#[cfg(any(target_os = "macos", test))]
+fn parse_avfoundation_screen_index(stderr: &str) -> Option<String> {
+    let mut in_video = false;
+    for line in stderr.lines() {
+        if line.contains("AVFoundation video devices:") {
+            in_video = true;
+            continue;
+        }
+        if line.contains("AVFoundation audio devices:") {
+            break;
+        }
+        if in_video && let Some(prefix) = line.split("Capture screen").next()
+            && prefix.len() < line.len()
+            && let Some(open) = prefix.rfind('[')
+            && let Some(close_rel) = prefix[open + 1..].find(']')
+        {
+            let idx = prefix[open + 1..open + 1 + close_rel].trim();
+            if !idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit()) {
+                return Some(format!("{idx}:none"));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn detect_avfoundation_screen(ffmpeg: &str) -> String {
+    run_cmd_capture(ffmpeg, &["-f", "avfoundation", "-list_devices", "true", "-i", ""])
+        .ok()
+        .and_then(|(_, _, stderr)| parse_avfoundation_screen_index(&stderr))
+        .unwrap_or_else(|| "1:none".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_avfoundation_capture_screen_index() {
+        let sample = "\
+[AVFoundation indev @ 0x7c63014180] AVFoundation video devices:
+[AVFoundation indev @ 0x7c63014180] [0] FaceTime HD Camera
+[AVFoundation indev @ 0x7c63014180] [1] iPhone Camera
+[AVFoundation indev @ 0x7c63014180] [2] iPhone Desk View Camera
+[AVFoundation indev @ 0x7c63014180] [3] Capture screen 0
+[AVFoundation indev @ 0x7c63014180] AVFoundation audio devices:
+[AVFoundation indev @ 0x7c63014180] [0] Capture screen audio
+";
+        assert_eq!(parse_avfoundation_screen_index(sample).as_deref(), Some("3:none"));
+        assert_eq!(parse_avfoundation_screen_index("no devices here"), None);
+    }
 }

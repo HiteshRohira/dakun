@@ -1,6 +1,6 @@
 //! Domain 5: Cross-Platform Processes, Ports, System Hardware Info, OS Settings & Doctor.
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(not(target_os = "windows"))]
 use crate::cli::run_cmd_capture;
 use crate::cli::{Args, print_json};
 use crate::envmgr;
@@ -54,9 +54,11 @@ fn cmd_free_port(args: &Args) -> Result<(), String> {
 pub fn list_ports(filter_port: Option<u16>) -> Result<Vec<Value>, String> {
     #[cfg(target_os = "linux")]
     let rows = linux_listeners(filter_port);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    let rows = mac_proc::listeners(filter_port);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let mut rows = Vec::new();
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         let (code, stdout, _) = run_cmd_capture("lsof", &["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"])?;
         if code == 0 || !stdout.is_empty() {
@@ -220,7 +222,9 @@ fn cmd_ps(args: &Args) -> Result<(), String> {
     {
         #[cfg(target_os = "linux")]
         let rows = linux_procs();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        let rows = mac_proc::procs(me, filter.as_deref(), in_args, limit);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let rows: Vec<ProcRow> = {
             let (_, stdout, _) = run_cmd_capture("ps", &["-axo", "pid=,ppid=,rss=,%cpu=,comm=,args="])?;
             stdout
@@ -460,12 +464,15 @@ fn cmd_kill(args: &Args) -> Result<(), String> {
     } else if let Ok(pid) = target.parse::<u64>() {
         pids.push(pid);
     } else {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             // Same semantics as `pgrep -f`: match anywhere in the full command line,
             // excluding dakun itself, its children, and its ancestor chain.
             let me = crate::cli::get_pid() as u64;
+            #[cfg(target_os = "linux")]
             let procs = linux_procs();
+            #[cfg(target_os = "macos")]
+            let procs = mac_proc::procs_for_kill();
             let mut excluded = vec![me];
             if let Some(mut cur) = procs.iter().find(|p| p.pid == me) {
                 for p in &procs {
@@ -490,7 +497,7 @@ fn cmd_kill(args: &Args) -> Result<(), String> {
                 }
             }
         }
-        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
         {
             let me = crate::cli::get_pid() as u64;
             let mut excluded = vec![me];
@@ -803,12 +810,520 @@ fn mac_sysctl_u64(name: &[u8]) -> Option<u64> {
 struct ProcRow {
     pid: u64,
     ppid: u64,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     starttime: u64,
     rss_kb: u64,
     cpu: f64,
     name: String,
     cmd: String,
+}
+
+/// Native macOS `libproc` + `sysctl` implementation for `sys ports`, `sys ps`, and `sys kill` (zero subprocesses).
+#[cfg(target_os = "macos")]
+mod mac_proc {
+    use super::ProcRow;
+    use crate::json::Value;
+    use std::ffi::{c_int, c_void};
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const PROC_PIDLISTFDS: c_int = 1;
+    const PROC_PIDTASKINFO: c_int = 4;
+    const PROC_PIDFDSOCKETINFO: c_int = 3;
+    const PROX_FDTYPE_SOCKET: u32 = 2;
+    const SOCKINFO_TCP: c_int = 2;
+    const TSI_S_LISTEN: c_int = 1;
+    const AF_INET: c_int = 2;
+    const AF_INET6: c_int = 30;
+    const CTL_KERN: c_int = 1;
+    const KERN_PROC: c_int = 14;
+    const KERN_PROC_ALL: c_int = 0;
+    const KERN_PROCARGS2: c_int = 49;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ProcFdInfo {
+        proc_fd: i32,
+        proc_fdtype: u32,
+    }
+
+    #[repr(C)]
+    struct InSockInfo {
+        insi_fport: i32,
+        insi_lport: i32,
+        insi_gencnt: u64,
+        insi_flags: u32,
+        insi_flow: u32,
+        insi_vflag: u8,
+        insi_ip_ttl: u8,
+        _pad0: u16,
+        rfu_1: u32,
+        insi_faddr: [u8; 16],
+        insi_laddr: [u8; 16],
+        insi_v4_tos: u8,
+        _pad1: [u8; 3],
+        insi_v6_hlim: u8,
+        _pad2: [u8; 3],
+        insi_v6_cksum: i32,
+        insi_v6_ifindex: u16,
+        insi_v6_hops: i16,
+    }
+
+    #[repr(C)]
+    struct TcpSockInfo {
+        tcpsi_ini: InSockInfo,
+        tcpsi_state: i32,
+        tcpsi_timer: [i32; 4],
+        tcpsi_mss: i32,
+        tcpsi_flags: u32,
+        rfu_1: u32,
+        tcpsi_tp: u64,
+    }
+
+    #[repr(C)]
+    struct SocketFdInfo {
+        _pfi: [u8; 24],
+        _soi_stat: [u8; 136],
+        soi_so: u64,
+        soi_pcb: u64,
+        soi_type: i32,
+        soi_protocol: i32,
+        soi_family: i32,
+        _soi_misc: [u8; 20],
+        _soi_rcv: [u8; 24],
+        _soi_snd: [u8; 24],
+        soi_kind: i32,
+        rfu_1: u32,
+        pri_tcp: TcpSockInfo,
+        _proto_tail: [u8; 408],
+    }
+
+    #[repr(C)]
+    struct ProcTaskInfo {
+        pti_virtual_size: u64,
+        pti_resident_size: u64,
+        pti_total_user: u64,
+        pti_total_system: u64,
+        pti_threads_user: u64,
+        pti_threads_system: u64,
+        pti_policy: i32,
+        pti_faults: i32,
+        pti_pageins: i32,
+        pti_cow_faults: i32,
+        pti_messages_sent: i32,
+        pti_messages_received: i32,
+        pti_syscalls_mach: i32,
+        pti_syscalls_unix: i32,
+        pti_csw: i32,
+        pti_threadnum: i32,
+        pti_numrunning: i32,
+        pti_priority: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct KinfoProc {
+        start_tv_sec: i64,
+        start_tv_usec: i32,
+        _pad_tv: i32,
+        _pad1: [u8; 24],
+        p_pid: i32,
+        _pad2: [u8; 199],
+        p_comm: [u8; 17],
+        _pad3: [u8; 300],
+        e_ppid: i32,
+        _pad4: [u8; 84],
+    }
+
+    #[repr(C)]
+    struct MachTimebaseInfo {
+        numer: u32,
+        denom: u32,
+    }
+
+    unsafe extern "C" {
+        fn proc_listallpids(buffer: *mut c_void, buffersize: c_int) -> c_int;
+        fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *mut c_void, buffersize: c_int) -> c_int;
+        fn proc_pidfdinfo(pid: c_int, fd: c_int, flavor: c_int, buffer: *mut c_void, buffersize: c_int) -> c_int;
+        fn proc_name(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
+        fn proc_pidpath(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
+        fn sysctl(
+            name: *const c_int,
+            namelen: u32,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *const c_void,
+            newlen: usize,
+        ) -> c_int;
+        fn mach_timebase_info(info: *mut MachTimebaseInfo) -> c_int;
+    }
+
+    fn cstr_lossy(buf: &[u8]) -> String {
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        String::from_utf8_lossy(&buf[..end]).into_owned()
+    }
+
+    fn get_proc_name(pid: i32) -> String {
+        let mut buf = [0u8; 256];
+        let n = unsafe { proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+        if n > 0 {
+            let s = cstr_lossy(&buf);
+            if !s.is_empty() {
+                return s;
+            }
+        }
+        let mut pbuf = [0u8; 4096];
+        let pn = unsafe { proc_pidpath(pid, pbuf.as_mut_ptr().cast(), pbuf.len() as u32) };
+        if pn > 0 {
+            let p = cstr_lossy(&pbuf);
+            return p.rsplit('/').next().unwrap_or(&p).to_string();
+        }
+        String::new()
+    }
+
+    /// List listening TCP sockets natively via `libproc` (matches `lsof -nP -iTCP -sTCP:LISTEN`).
+    pub fn listeners(filter_port: Option<u16>) -> Vec<Value> {
+        let est = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
+        if est <= 0 {
+            return Vec::new();
+        }
+        let mut pids = vec![0i32; (est as usize) + 128];
+        let npids = unsafe {
+            proc_listallpids(
+                pids.as_mut_ptr().cast(),
+                (pids.len() * std::mem::size_of::<i32>()) as c_int,
+            )
+        };
+        if npids <= 0 {
+            return Vec::new();
+        }
+        pids.truncate((npids as usize).min(pids.len()));
+        pids.sort_unstable();
+
+        let fd_sz = std::mem::size_of::<ProcFdInfo>();
+        let sock_sz = std::mem::size_of::<SocketFdInfo>() as c_int;
+        let mut fds = vec![ProcFdInfo { proc_fd: 0, proc_fdtype: 0 }; 256];
+        let mut out = Vec::new();
+
+        for pid in pids {
+            if pid <= 0 {
+                continue;
+            }
+            let cap_bytes = (fds.len() * fd_sz) as c_int;
+            let mut got = unsafe { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(), cap_bytes) };
+            if got <= 0 {
+                continue;
+            }
+            if got >= cap_bytes {
+                let need = unsafe { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+                if need > cap_bytes {
+                    let count = (need as usize / fd_sz) + 64;
+                    fds.resize(count, ProcFdInfo { proc_fd: 0, proc_fdtype: 0 });
+                    got = unsafe {
+                        proc_pidinfo(
+                            pid,
+                            PROC_PIDLISTFDS,
+                            0,
+                            fds.as_mut_ptr().cast(),
+                            (fds.len() * fd_sz) as c_int,
+                        )
+                    };
+                    if got <= 0 {
+                        continue;
+                    }
+                }
+            }
+            let nfds = (got as usize / fd_sz).min(fds.len());
+            let mut pname: Option<String> = None;
+
+            for fd in &fds[..nfds] {
+                if fd.proc_fdtype != PROX_FDTYPE_SOCKET {
+                    continue;
+                }
+                let mut si: SocketFdInfo = unsafe { std::mem::zeroed() };
+                let r = unsafe {
+                    proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDSOCKETINFO, (&mut si as *mut SocketFdInfo).cast(), sock_sz)
+                };
+                if r != sock_sz || si.soi_kind != SOCKINFO_TCP || si.pri_tcp.tcpsi_state != TSI_S_LISTEN {
+                    continue;
+                }
+                let port = u16::from_be(si.pri_tcp.tcpsi_ini.insi_lport as u16);
+                if filter_port.is_some_and(|fp| fp != port) {
+                    continue;
+                }
+                let addr = match si.soi_family {
+                    AF_INET => {
+                        let b = &si.pri_tcp.tcpsi_ini.insi_laddr[12..16];
+                        let ip = Ipv4Addr::new(b[0], b[1], b[2], b[3]);
+                        if ip.is_unspecified() { format!("*:{port}") } else { format!("{ip}:{port}") }
+                    }
+                    AF_INET6 => {
+                        let ip = Ipv6Addr::from(si.pri_tcp.tcpsi_ini.insi_laddr);
+                        if ip.is_unspecified() { format!("*:{port}") } else { format!("[{ip}]:{port}") }
+                    }
+                    _ => continue,
+                };
+                let proc_str = pname.get_or_insert_with(|| get_proc_name(pid));
+                out.push(Value::obj(vec![
+                    ("pid", Value::uint(pid as u64)),
+                    ("process", Value::str_val(proc_str.as_str())),
+                    ("address", Value::str_val(addr)),
+                    ("port", Value::uint(port as u64)),
+                ]));
+            }
+        }
+        out
+    }
+
+    fn all_kinfo_procs() -> Vec<KinfoProc> {
+        let mib = [CTL_KERN, KERN_PROC, KERN_PROC_ALL];
+        let elem_sz = std::mem::size_of::<KinfoProc>();
+        for _ in 0..3 {
+            let mut sz: usize = 0;
+            if unsafe { sysctl(mib.as_ptr(), 3, std::ptr::null_mut(), &mut sz, std::ptr::null(), 0) } != 0 || sz == 0 {
+                return Vec::new();
+            }
+            let cap = (sz / elem_sz) + 64;
+            let mut buf: Vec<KinfoProc> = vec![unsafe { std::mem::zeroed() }; cap];
+            let mut actual = cap * elem_sz;
+            if unsafe { sysctl(mib.as_ptr(), 3, buf.as_mut_ptr().cast(), &mut actual, std::ptr::null(), 0) } == 0 {
+                buf.truncate((actual / elem_sz).min(buf.len()));
+                buf.sort_unstable_by_key(|k| k.p_pid);
+                return buf;
+            }
+        }
+        Vec::new()
+    }
+
+    /// Parse macOS `KERN_PROCARGS2` buffer into `(exec_path, joined_argv)`.
+    fn parse_procargs2(buf: &[u8]) -> Option<(String, String)> {
+        if buf.len() < 4 {
+            return None;
+        }
+        let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        if argc <= 0 {
+            return None;
+        }
+        let rest = &buf[4..];
+        let exec_end = rest.iter().position(|&b| b == 0)?;
+        let exec_path = String::from_utf8_lossy(&rest[..exec_end]).into_owned();
+        let mut pos = exec_end;
+        while pos < rest.len() && rest[pos] == 0 {
+            pos += 1;
+        }
+        let mut args = Vec::with_capacity((argc as usize).min(32));
+        for _ in 0..argc {
+            if pos >= rest.len() {
+                break;
+            }
+            let end = rest[pos..].iter().position(|&b| b == 0).map(|i| pos + i).unwrap_or(rest.len());
+            if end > pos {
+                args.push(String::from_utf8_lossy(&rest[pos..end]).into_owned());
+            }
+            pos = end + 1;
+        }
+        let cmd = if args.is_empty() { exec_path.clone() } else { args.join(" ") };
+        Some((exec_path, cmd))
+    }
+
+    fn fetch_cmd(pid: i32, comm: &str, args_buf: &mut [u8], path_buf: &mut [u8]) -> (Option<String>, String) {
+        let mib = [CTL_KERN, KERN_PROCARGS2, pid];
+        let mut len = args_buf.len();
+        if unsafe { sysctl(mib.as_ptr(), 3, args_buf.as_mut_ptr().cast(), &mut len, std::ptr::null(), 0) } == 0
+            && let Some((exec_path, cmd)) = parse_procargs2(&args_buf[..len])
+        {
+            return (Some(exec_path), cmd);
+        }
+        let pn = unsafe { proc_pidpath(pid, path_buf.as_mut_ptr().cast(), path_buf.len() as u32) };
+        if pn > 0 {
+            let p = cstr_lossy(path_buf);
+            if !p.is_empty() {
+                return (Some(p.clone()), p);
+            }
+        }
+        (None, comm.to_string())
+    }
+
+    fn resolve_full_name(pid: i32, comm: &str, exec_path: Option<&str>) -> String {
+        if comm.len() < 15 {
+            return comm.to_string();
+        }
+        if let Some(p) = exec_path
+            && let Some(base) = p.rsplit('/').next()
+            && !base.is_empty()
+            && base.starts_with(comm)
+        {
+            return base.to_string();
+        }
+        let pn = get_proc_name(pid);
+        if pn.len() > comm.len() { pn } else { comm.to_string() }
+    }
+
+    pub fn procs(me: u64, filter: Option<&str>, in_args: bool, limit: usize) -> Vec<ProcRow> {
+        let kinfos = all_kinfo_procs();
+        let mut tb = MachTimebaseInfo { numer: 1, denom: 1 };
+        unsafe { mach_timebase_info(&mut tb) };
+        let ns_per_tick = tb.numer as f64 / tb.denom.max(1) as f64;
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+
+        let task_sz = std::mem::size_of::<ProcTaskInfo>() as c_int;
+        let mut args_buf = vec![0u8; 8192];
+        let mut path_buf = [0u8; 4096];
+        let mut out = Vec::with_capacity(limit.min(kinfos.len()));
+
+        for kp in &kinfos {
+            if kp.p_pid <= 0 {
+                continue;
+            }
+            let pid = kp.p_pid as u64;
+            let ppid = kp.e_ppid.max(0) as u64;
+            if me != 0 && (pid == me || ppid == me) {
+                continue;
+            }
+            let comm = cstr_lossy(&kp.p_comm);
+
+            // Fast pre-filter by process name before expensive per-PID syscalls when `--args` is off.
+            if let Some(f) = filter
+                && !in_args
+                && !comm.to_ascii_lowercase().contains(f)
+            {
+                if comm.len() < 15 {
+                    continue;
+                }
+                let full = get_proc_name(kp.p_pid);
+                if !full.to_ascii_lowercase().contains(f) {
+                    continue;
+                }
+            }
+
+            let (exec_path, cmd) = fetch_cmd(kp.p_pid, &comm, &mut args_buf, &mut path_buf);
+            let name = resolve_full_name(kp.p_pid, &comm, exec_path.as_deref());
+
+            if let Some(f) = filter {
+                let hit = name.to_ascii_lowercase().contains(f)
+                    || (in_args && cmd.to_ascii_lowercase().contains(f));
+                if !hit {
+                    continue;
+                }
+            }
+
+            let mut ti: ProcTaskInfo = unsafe { std::mem::zeroed() };
+            let got = unsafe {
+                proc_pidinfo(kp.p_pid, PROC_PIDTASKINFO, 0, (&mut ti as *mut ProcTaskInfo).cast(), task_sz)
+            };
+            let (rss_kb, cpu) = if got == task_sz {
+                let rss = ti.pti_resident_size / 1024;
+                let cpu_secs = ti.pti_total_user.saturating_add(ti.pti_total_system) as f64 * ns_per_tick / 1e9;
+                let start_secs = kp.start_tv_sec as f64 + kp.start_tv_usec as f64 / 1e6;
+                let elapsed = now_secs - start_secs;
+                let pct = if elapsed > 0.0 { (cpu_secs / elapsed * 1000.0).round() / 10.0 } else { 0.0 };
+                (rss, pct)
+            } else {
+                (0, 0.0)
+            };
+
+            out.push(ProcRow {
+                pid,
+                ppid,
+                starttime: kp.start_tv_sec.max(0) as u64,
+                rss_kb,
+                cpu,
+                name,
+                cmd,
+            });
+            if out.len() >= limit {
+                break;
+            }
+        }
+        out
+    }
+
+    pub fn procs_for_kill() -> Vec<ProcRow> {
+        let kinfos = all_kinfo_procs();
+        let mut args_buf = vec![0u8; 8192];
+        let mut path_buf = [0u8; 4096];
+        let mut out = Vec::with_capacity(kinfos.len());
+        for kp in &kinfos {
+            if kp.p_pid <= 0 {
+                continue;
+            }
+            let comm = cstr_lossy(&kp.p_comm);
+            let (exec_path, cmd) = fetch_cmd(kp.p_pid, &comm, &mut args_buf, &mut path_buf);
+            let name = resolve_full_name(kp.p_pid, &comm, exec_path.as_deref());
+            out.push(ProcRow {
+                pid: kp.p_pid as u64,
+                ppid: kp.e_ppid.max(0) as u64,
+                starttime: kp.start_tv_sec.max(0) as u64,
+                rss_kb: 0,
+                cpu: 0.0,
+                name,
+                cmd,
+            });
+        }
+        out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::mem::{offset_of, size_of};
+
+        #[test]
+        fn mac_proc_struct_layouts_match_sdk() {
+            assert_eq!(size_of::<ProcFdInfo>(), 8);
+            assert_eq!(size_of::<InSockInfo>(), 80);
+            assert_eq!(offset_of!(InSockInfo, insi_lport), 4);
+            assert_eq!(offset_of!(InSockInfo, insi_vflag), 24);
+            assert_eq!(offset_of!(InSockInfo, insi_faddr), 32);
+            assert_eq!(offset_of!(InSockInfo, insi_laddr), 48);
+            assert_eq!(size_of::<TcpSockInfo>(), 120);
+            assert_eq!(offset_of!(TcpSockInfo, tcpsi_state), 80);
+            assert_eq!(size_of::<SocketFdInfo>(), 792);
+            assert_eq!(offset_of!(SocketFdInfo, soi_family), 184);
+            assert_eq!(offset_of!(SocketFdInfo, soi_kind), 256);
+            assert_eq!(offset_of!(SocketFdInfo, pri_tcp), 264);
+            assert_eq!(size_of::<ProcTaskInfo>(), 96);
+            assert_eq!(offset_of!(ProcTaskInfo, pti_resident_size), 8);
+            assert_eq!(offset_of!(ProcTaskInfo, pti_total_user), 16);
+            assert_eq!(offset_of!(ProcTaskInfo, pti_total_system), 24);
+            assert_eq!(size_of::<KinfoProc>(), 648);
+            assert_eq!(offset_of!(KinfoProc, start_tv_sec), 0);
+            assert_eq!(offset_of!(KinfoProc, start_tv_usec), 8);
+            assert_eq!(offset_of!(KinfoProc, p_pid), 40);
+            assert_eq!(offset_of!(KinfoProc, p_comm), 243);
+            assert_eq!(offset_of!(KinfoProc, e_ppid), 560);
+        }
+
+        #[test]
+        fn mac_listeners_finds_bound_tcp_port() {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+            let port = listener.local_addr().unwrap().port();
+            let rows = listeners(Some(port));
+            assert!(
+                rows.iter().any(|r| {
+                    r.get("port").and_then(|v| v.as_f64()) == Some(port as f64)
+                        && r.get("address").and_then(|v| v.as_str()) == Some(&format!("127.0.0.1:{port}"))
+                }),
+                "expected listener on 127.0.0.1:{port}, got {rows:?}"
+            );
+            drop(listener);
+        }
+
+        #[test]
+        fn mac_procs_finds_launchd_and_self_when_unfiltered() {
+            let rows = procs(0, None, false, 200);
+            assert!(!rows.is_empty());
+            assert!(rows.iter().any(|r| r.pid == 1 && r.name == "launchd"));
+            let me = crate::cli::get_pid() as u64;
+            let me_rows = procs(0, None, false, usize::MAX);
+            let cur = me_rows.iter().find(|r| r.pid == me).expect("current process in proc list");
+            assert!(cur.rss_kb > 0);
+            assert!(!cur.cmd.is_empty());
+        }
+    }
 }
 
 /// Linux: process table from /proc (no procps needed). CPU% is lifetime average, like `ps`.
