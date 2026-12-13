@@ -1600,22 +1600,16 @@ fn cmd_focus(args: &Args) -> Result<(), String> {
     let app = args.req_pos(0, "app_or_title")?;
     #[cfg(target_os = "macos")]
     {
-        if mac_cg::focus_running(app).is_some() {
-            args.emit_obj(vec![("ok", Value::Bool(true)), ("app", Value::str_val(app))]);
-            return Ok(());
-        }
         let (code, _, stderr) = run_cmd_capture("open", &["-a", app])?;
-        if code == 0 {
-            args.emit_obj(vec![("ok", Value::Bool(true)), ("app", Value::str_val(app))]);
-            return Ok(());
-        }
-        if stderr.contains("Unable to find application named") {
-            return Err(format!("focus failed: {}", stderr.trim()));
-        }
-        let script = format!("tell application \"{}\" to activate", app.replace('"', "\\\""));
-        let (code, _, stderr) = run_cmd_capture("osascript", &["-e", &script])?;
-        if code != 0 {
-            return Err(format!("focus failed: {}", stderr.trim()));
+        if code != 0 && mac_cg::focus_running(app).is_none() {
+            if stderr.contains("Unable to find application named") {
+                return Err(format!("focus failed: {}", stderr.trim()));
+            }
+            let script = format!("tell application \"{}\" to activate", app.replace('"', "\\\""));
+            let (code, _, stderr) = run_cmd_capture("osascript", &["-e", &script])?;
+            if code != 0 {
+                return Err(format!("focus failed: {}", stderr.trim()));
+            }
         }
         args.emit_obj(vec![("ok", Value::Bool(true)), ("app", Value::str_val(app))]);
         Ok(())
